@@ -55,7 +55,7 @@ pub fn parse_spec_scenarios(root: &Path) -> Result<Vec<String>, StrictCheckError
             continue;
         };
         let token = rest
-            .split(|c: char| c == ':' || c.is_whitespace())
+            .split(|ch: char| ch == ':' || ch.is_whitespace())
             .next()
             .unwrap_or("");
         if is_scenario_id(token) {
@@ -71,7 +71,7 @@ pub fn is_scenario_id(token: &str) -> bool {
     let Some(digits) = token.strip_prefix("SR-") else {
         return false;
     };
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, StrictCheckError> {
@@ -87,7 +87,7 @@ pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, S
         if !path.is_file() {
             continue;
         }
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
         if file_name.ends_with(".json") {
@@ -132,7 +132,13 @@ pub fn validate_review(
     scenario_ids: &[String],
 ) -> Vec<String> {
     let mut errors = Vec::new();
+    validate_review_metadata(review, &mut errors);
+    validate_review_files(root, review, expected_test_files, &mut errors);
+    validate_review_scenarios(review, scenario_ids, &mut errors);
+    errors
+}
 
+fn validate_review_metadata(review: &ReviewFile, errors: &mut Vec<String>) {
     if review.schema != 1 {
         errors.push(format!("review schema must be 1, got {}", review.schema));
     }
@@ -153,7 +159,14 @@ pub fn validate_review(
             review.problems.len()
         ));
     }
+}
 
+fn validate_review_files(
+    root: &Path,
+    review: &ReviewFile,
+    expected_test_files: &BTreeMap<String, String>,
+    errors: &mut Vec<String>,
+) {
     for (rel_path, review_hash) in &review.files {
         if rel_path.contains('\\') || rel_path.contains("..") || rel_path.starts_with('/') {
             errors.push(format!("review contains invalid file path `{rel_path}`"));
@@ -190,12 +203,21 @@ pub fn validate_review(
             }
         }
     }
+}
 
+fn validate_review_scenarios(
+    review: &ReviewFile,
+    scenario_ids: &[String],
+    errors: &mut Vec<String>,
+) {
     for scenario_id in scenario_ids {
-        let matching = review.scenarios.iter().find(|s| s.id == *scenario_id);
+        let matching = review
+            .scenarios
+            .iter()
+            .find(|scenario| scenario.id == *scenario_id);
         match matching {
-            Some(sc) if sc.ok && !sc.tests.is_empty() => {}
-            Some(sc) if !sc.ok => {
+            Some(scenario) if scenario.ok && !scenario.tests.is_empty() => {}
+            Some(scenario) if !scenario.ok => {
                 errors.push(format!(
                     "scenario `{scenario_id}` is marked ok=false in review"
                 ));
@@ -212,8 +234,6 @@ pub fn validate_review(
             }
         }
     }
-
-    errors
 }
 
 #[cfg(test)]

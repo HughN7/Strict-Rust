@@ -21,12 +21,21 @@ const ALLOWED_CLIPPY_KEYS: &[&str] = &[
     "disallowed-types",
 ];
 
+const FORBIDDEN_BUILD_KEYS: &[&str] = &[
+    "rustflags",
+    "rustc-wrapper",
+    "rustc-workspace-wrapper",
+    "rustc",
+];
+
 #[must_use]
 pub fn check_policy(root: &Path, lock_mismatch_severity: Option<Severity>) -> Vec<Finding> {
     let mut findings = Vec::new();
     check_member_lints(root, &mut findings);
-    check_cargo_configs(root, &mut findings);
-    check_clippy_config(root, &mut findings);
+    check_repo_cargo_configs(root, &mut findings);
+    check_external_cargo_configs(root, &mut findings);
+    check_nested_clippy_files(root, &mut findings);
+    check_root_clippy_keys(root, &mut findings);
     check_toolchain_pin(root, &mut findings);
     if let Some(severity) = lock_mismatch_severity {
         check_lock_hashes(root, severity, &mut findings);
@@ -36,156 +45,87 @@ pub fn check_policy(root: &Path, lock_mismatch_severity: Option<Severity>) -> Ve
 
 fn check_member_lints(root: &Path, findings: &mut Vec<Finding>) {
     let members = match discover_workspace_members(root) {
-        Ok(m) => m,
+        Ok(list) => list,
         Err(err) => {
-            findings.push(Finding::error(
-                "SR-P-LINTS-INHERIT",
-                Some(String::from("Cargo.toml")),
-                None,
-                None,
-                format!("could not enumerate workspace members: {err}"),
-                "ensure root Cargo.toml is valid TOML with valid [workspace].members globs",
-            ));
+            findings.push(
+                Finding::error(
+                    "SR-P-LINTS-INHERIT",
+                    format!("could not enumerate workspace members: {err}"),
+                    "ensure root Cargo.toml is valid TOML with valid [workspace].members globs",
+                )
+                .with_file("Cargo.toml"),
+            );
             return;
         }
     };
 
     for member in members {
-        let manifest_path = member.join("Cargo.toml");
-        let rel = normalize_rel_path(root, &manifest_path)
-            .unwrap_or_else(|| String::from("Cargo.toml"));
-        let content = match fs::read_to_string(&manifest_path) {
-            Ok(c) => c,
-            Err(err) => {
-                findings.push(Finding::error(
-                    "SR-P-LINTS-INHERIT",
-                    Some(rel),
-                    None,
-                    None,
-                    format!("could not read member manifest: {err}"),
-                    "ensure the member Cargo.toml is readable",
-                ));
-                continue;
-            }
-        };
-        let value: toml::Value = match toml::from_str(&content) {
-            Ok(v) => v,
-            Err(err) => {
-                findings.push(Finding::error(
-                    "SR-P-LINTS-INHERIT",
-                    Some(rel),
-                    None,
-                    None,
-                    format!("could not parse member Cargo.toml: {err}"),
-                    "fix TOML syntax in the member manifest",
-                ));
-                continue;
-            }
-        };
-
-        let Some(lints_table) = value.get("lints").and_then(toml::Value::as_table) else {
-            findings.push(Finding::error(
-                "SR-P-LINTS-INHERIT",
-                Some(rel),
-                None,
-                None,
-                "workspace member is missing `[lints] workspace = true`",
-                "add `[lints]\\nworkspace = true` to the member Cargo.toml",
-            ));
-            continue;
-        };
-
-        let inherits_workspace = lints_table
-            .get("workspace")
-            .and_then(toml::Value::as_bool)
-            == Some(true);
-        if !inherits_workspace {
-            findings.push(Finding::error(
-                "SR-P-LINTS-INHERIT",
-                Some(rel.clone()),
-                None,
-                None,
-                "workspace member does not set `[lints] workspace = true`",
-                "set `[lints]\\nworkspace = true` in the member Cargo.toml",
-            ));
-        }
-
-        for key in lints_table.keys() {
-            if key != "workspace" {
-                findings.push(Finding::error(
-                    "SR-P-LINTS-LOCAL",
-                    Some(rel.clone()),
-                    None,
-                    None,
-                    format!("workspace member defines local lint table key `[lints.{key}]`"),
-                    "remove local lint overrides and inherit only `[lints] workspace = true`",
-                ));
-            }
-        }
+        check_single_member_manifest(root, &member, findings);
     }
 }
 
-fn check_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
-    // 1. No .cargo/config or .cargo/config.toml anywhere inside the repo.
-    for entry in WalkDir::new(root)
+fn check_single_member_manifest(root: &Path, member: &Path, findings: &mut Vec<Finding>) {
+    let manifest_path = member.join("Cargo.toml");
+    let rel =
+        normalize_rel_path(root, &manifest_path).unwrap_or_else(|| String::from("Cargo.toml"));
+    let content = match fs::read_to_string(&manifest_path) {
+        Ok(text) => text,
+        Err(err) => {
+            findings.push(Finding::error("SR-P-LINTS-INHERIT", format!("could not read member manifest: {err}"), "ensure the member Cargo.toml is readable").with_file(rel));
+            return;
+        }
+    };
+    let value: toml::Value = match toml::from_str(&content) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            findings.push(Finding::error("SR-P-LINTS-INHERIT", format!("could not parse member Cargo.toml: {err}"), "fix TOML syntax in the member manifest").with_file(rel));
+            return;
+        }
+    };
+    let Some(lints_table) = value.get("lints").and_then(toml::Value::as_table) else {
+        findings.push(Finding::error("SR-P-LINTS-INHERIT", "workspace member is missing `[lints] workspace = true`", "add `[lints]\\nworkspace = true` to the member Cargo.toml").with_file(rel));
+        return;
+    };
+    if lints_table.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+        findings.push(Finding::error("SR-P-LINTS-INHERIT", "workspace member does not set `[lints] workspace = true`", "set `[lints]\\nworkspace = true` in the member Cargo.toml").with_file(rel.clone()));
+    }
+    for key in lints_table.keys().filter(|key| key.as_str() != "workspace") {
+        findings.push(Finding::error("SR-P-LINTS-LOCAL", format!("workspace member defines local lint table key `[lints.{key}]`"), "remove local lint overrides and inherit only `[lints] workspace = true`").with_file(rel.clone()));
+    }
+}
+
+fn check_repo_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
+    let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
             name != ".git" && name != "target"
-        })
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
+        });
+
+    for entry_result in walker {
+        let Ok(entry) = entry_result else {
+            continue;
         };
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file() || !is_cargo_config_file(entry.path()) {
             continue;
         }
         let path = entry.path();
-        if is_cargo_config_file(path) {
-            let rel = normalize_rel_path(root, path)
-                .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
-            findings.push(Finding::error(
+        let rel = normalize_rel_path(root, path)
+            .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
+        findings.push(
+            Finding::error(
                 "SR-P-CARGO-CONFIG",
-                Some(rel),
-                None,
-                None,
                 "cargo config file is forbidden inside the repository",
                 "remove `.cargo/config` and `.cargo/config.toml` from the repository",
-            ));
-        }
-    }
-
-    // 2. Check strict ancestor directories and CARGO_HOME for forbidden keys.
-    let mut external_configs = BTreeSet::new();
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    for ancestor in canonical_root.ancestors().skip(1) {
-        for candidate in [
-            ancestor.join(".cargo").join("config"),
-            ancestor.join(".cargo").join("config.toml"),
-        ] {
-            if candidate.is_file() {
-                external_configs.insert(candidate);
-            }
-        }
-    }
-
-    if let Some(cargo_home) = cargo_home_dir() {
-        for candidate in [cargo_home.join("config"), cargo_home.join("config.toml")] {
-            if candidate.is_file() {
-                external_configs.insert(candidate);
-            }
-        }
-    }
-
-    for config_path in external_configs {
-        check_external_cargo_config(&config_path, findings);
+            )
+            .with_file(rel),
+        );
     }
 }
 
 fn is_cargo_config_file(path: &Path) -> bool {
-    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     if file_name != "config" && file_name != "config.toml" {
@@ -193,8 +133,31 @@ fn is_cargo_config_file(path: &Path) -> bool {
     }
     path.parent()
         .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
+        .and_then(|name| name.to_str())
         == Some(".cargo")
+}
+
+fn check_external_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
+    let mut external_configs = BTreeSet::new();
+    let canonical_root = match fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(_) => root.to_path_buf(),
+    };
+    for ancestor in canonical_root.ancestors().skip(1) {
+        let candidates = [
+            ancestor.join(".cargo").join("config"),
+            ancestor.join(".cargo").join("config.toml"),
+        ];
+        external_configs.extend(candidates.into_iter().filter(|candidate| candidate.is_file()));
+    }
+    if let Some(cargo_home) = cargo_home_dir() {
+        let candidates = [cargo_home.join("config"), cargo_home.join("config.toml")];
+        external_configs.extend(candidates.into_iter().filter(|candidate| candidate.is_file()));
+    }
+
+    for config_path in external_configs {
+        check_external_cargo_config(&config_path, findings);
+    }
 }
 
 fn cargo_home_dir() -> Option<PathBuf> {
@@ -210,162 +173,125 @@ fn cargo_home_dir() -> Option<PathBuf> {
 fn check_external_cargo_config(config_path: &Path, findings: &mut Vec<Finding>) {
     let display_path = config_path.to_string_lossy().replace('\\', "/");
     let content = match fs::read_to_string(config_path) {
-        Ok(c) => c,
+        Ok(text) => text,
         Err(err) => {
-            findings.push(Finding::error(
-                "SR-P-CARGO-CONFIG",
-                Some(display_path),
-                None,
-                None,
-                format!("could not read ancestor or CARGO_HOME cargo config: {err}"),
-                "remove or fix permissions on the offending cargo config file",
-            ));
+            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("could not read ancestor or CARGO_HOME cargo config: {err}"), "remove or fix permissions on the offending cargo config file").with_file(display_path));
             return;
         }
     };
     let value: toml::Value = match toml::from_str(&content) {
-        Ok(v) => v,
+        Ok(parsed) => parsed,
         Err(err) => {
-            findings.push(Finding::error(
-                "SR-P-CARGO-CONFIG",
-                Some(display_path),
-                None,
-                None,
-                format!("could not parse ancestor or CARGO_HOME cargo config: {err}"),
-                "fix or remove the offending cargo config file",
-            ));
+            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("could not parse ancestor or CARGO_HOME cargo config: {err}"), "fix or remove the offending cargo config file").with_file(display_path));
             return;
         }
     };
-
     if let Some(build) = value.get("build").and_then(toml::Value::as_table) {
-        for forbidden in [
-            "rustflags",
-            "rustc-wrapper",
-            "rustc-workspace-wrapper",
-            "rustc",
-        ] {
-            if build.contains_key(forbidden) {
-                findings.push(Finding::error(
-                    "SR-P-CARGO-CONFIG",
-                    Some(display_path.clone()),
-                    None,
-                    None,
-                    format!("external cargo config sets forbidden key `build.{forbidden}`"),
-                    "remove rustflags/rustc overrides from ancestor and CARGO_HOME cargo configs",
-                ));
-            }
+        for forbidden in FORBIDDEN_BUILD_KEYS.iter().filter(|key| build.contains_key(**key)) {
+            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("external cargo config sets forbidden key `build.{forbidden}`"), "remove rustflags/rustc overrides from ancestor and CARGO_HOME cargo configs").with_file(display_path.clone()));
         }
     }
-
-    if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
-        for (triple, cfg) in targets {
-            if let Some(table) = cfg.as_table() {
-                for forbidden in ["rustflags", "linker"] {
-                    if table.contains_key(forbidden) {
-                        findings.push(Finding::error(
-                            "SR-P-CARGO-CONFIG",
-                            Some(display_path.clone()),
-                            None,
-                            None,
-                            format!(
-                                "external cargo config sets forbidden key `target.{triple}.{forbidden}`"
-                            ),
-                            "remove target rustflags/linker overrides from ancestor and CARGO_HOME cargo configs",
-                        ));
-                    }
-                }
-            }
+    let Some(targets) = value.get("target").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for (triple, cfg) in targets {
+        let Some(table) = cfg.as_table() else {
+            continue;
+        };
+        for forbidden in ["rustflags", "linker"].into_iter().filter(|key| table.contains_key(*key)) {
+            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("external cargo config sets forbidden key `target.{triple}.{forbidden}`"), "remove target rustflags/linker overrides from ancestor and CARGO_HOME cargo configs").with_file(display_path.clone()));
         }
     }
 }
 
-fn check_clippy_config(root: &Path, findings: &mut Vec<Finding>) {
-    for entry in WalkDir::new(root)
+fn check_nested_clippy_files(root: &Path, findings: &mut Vec<Finding>) {
+    let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
             name != ".git" && name != "target"
-        })
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
+        });
+
+    for entry_result in walker {
+        let Ok(entry) = entry_result else {
+            continue;
         };
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some(name) = path.file_name().and_then(|file_name| file_name.to_str()) else {
             continue;
         };
         if name == ".clippy.toml" || (name == "clippy.toml" && path.parent() != Some(root)) {
             let rel = normalize_rel_path(root, path)
                 .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
-            findings.push(Finding::error(
-                "SR-P-CLIPPY-KEYS",
-                Some(rel),
-                None,
-                None,
-                format!("unexpected clippy config file `{name}` outside workspace root"),
-                "keep only the root `clippy.toml` and remove nested or hidden clippy configs",
-            ));
+            findings.push(
+                Finding::error(
+                    "SR-P-CLIPPY-KEYS",
+                    format!("unexpected clippy config file `{name}` outside workspace root"),
+                    "keep only the root `clippy.toml` and remove nested or hidden clippy configs",
+                )
+                .with_file(rel),
+            );
         }
     }
+}
 
+fn check_root_clippy_keys(root: &Path, findings: &mut Vec<Finding>) {
     let root_clippy = root.join("clippy.toml");
     let content = match fs::read_to_string(&root_clippy) {
-        Ok(c) => c,
+        Ok(text) => text,
         Err(err) => {
-            findings.push(Finding::error(
-                "SR-P-CLIPPY-KEYS",
-                Some(String::from("clippy.toml")),
-                None,
-                None,
-                format!("missing or unreadable root clippy.toml: {err}"),
-                "restore the template `clippy.toml` at the workspace root",
-            ));
+            findings.push(
+                Finding::error(
+                    "SR-P-CLIPPY-KEYS",
+                    format!("missing or unreadable root clippy.toml: {err}"),
+                    "restore the template `clippy.toml` at the workspace root",
+                )
+                .with_file("clippy.toml"),
+            );
             return;
         }
     };
     let value: toml::Value = match toml::from_str(&content) {
-        Ok(v) => v,
+        Ok(parsed) => parsed,
         Err(err) => {
-            findings.push(Finding::error(
-                "SR-P-CLIPPY-KEYS",
-                Some(String::from("clippy.toml")),
-                None,
-                None,
-                format!("failed to parse clippy.toml: {err}"),
-                "fix TOML syntax in root `clippy.toml`",
-            ));
+            findings.push(
+                Finding::error(
+                    "SR-P-CLIPPY-KEYS",
+                    format!("failed to parse clippy.toml: {err}"),
+                    "fix TOML syntax in root `clippy.toml`",
+                )
+                .with_file("clippy.toml"),
+            );
             return;
         }
     };
 
     let Some(table) = value.as_table() else {
-        findings.push(Finding::error(
-            "SR-P-CLIPPY-KEYS",
-            Some(String::from("clippy.toml")),
-            None,
-            None,
-            "clippy.toml root must be a TOML table",
-            "restore the template `clippy.toml` at the workspace root",
-        ));
+        findings.push(
+            Finding::error(
+                "SR-P-CLIPPY-KEYS",
+                "clippy.toml root must be a TOML table",
+                "restore the template `clippy.toml` at the workspace root",
+            )
+            .with_file("clippy.toml"),
+        );
         return;
     };
 
     for key in table.keys() {
         if !ALLOWED_CLIPPY_KEYS.contains(&key.as_str()) {
-            findings.push(Finding::error(
-                "SR-P-CLIPPY-KEYS",
-                Some(String::from("clippy.toml")),
-                None,
-                None,
-                format!("disallowed key `{key}` in clippy.toml"),
-                "remove unauthorized keys from `clippy.toml`; only SPEC section 5.2 keys are permitted",
-            ));
+            findings.push(
+                Finding::error(
+                    "SR-P-CLIPPY-KEYS",
+                    format!("disallowed key `{key}` in clippy.toml"),
+                    "remove unauthorized keys from `clippy.toml`; only SPEC section 5.2 keys are permitted",
+                )
+                .with_file("clippy.toml"),
+            );
         }
     }
 }
@@ -373,46 +299,46 @@ fn check_clippy_config(root: &Path, findings: &mut Vec<Finding>) {
 fn check_toolchain_pin(root: &Path, findings: &mut Vec<Finding>) {
     let path = root.join("rust-toolchain.toml");
     let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
+        Ok(text) => text,
         Err(err) => {
-            findings.push(Finding::error(
-                "SR-P-TOOLCHAIN",
-                Some(String::from("rust-toolchain.toml")),
-                None,
-                None,
-                format!("missing or unreadable rust-toolchain.toml: {err}"),
-                "create `rust-toolchain.toml` pinning an exact stable version (e.g. \"1.99.1\")",
-            ));
+            findings.push(
+                Finding::error(
+                    "SR-P-TOOLCHAIN",
+                    format!("missing or unreadable rust-toolchain.toml: {err}"),
+                    "create `rust-toolchain.toml` pinning an exact stable version (e.g. \"1.99.1\")",
+                )
+                .with_file("rust-toolchain.toml"),
+            );
             return;
         }
     };
     let parsed: ToolchainFile = match toml::from_str(&content) {
-        Ok(p) => p,
+        Ok(toolchain) => toolchain,
         Err(err) => {
-            findings.push(Finding::error(
-                "SR-P-TOOLCHAIN",
-                Some(String::from("rust-toolchain.toml")),
-                None,
-                None,
-                format!("failed to parse rust-toolchain.toml: {err}"),
-                "set `[toolchain]\\nchannel = \"MAJOR.MINOR.PATCH\"`",
-            ));
+            findings.push(
+                Finding::error(
+                    "SR-P-TOOLCHAIN",
+                    format!("failed to parse rust-toolchain.toml: {err}"),
+                    "set `[toolchain]\\nchannel = \"MAJOR.MINOR.PATCH\"`",
+                )
+                .with_file("rust-toolchain.toml"),
+            );
             return;
         }
     };
 
     if !is_exact_stable_semver(&parsed.toolchain.channel) {
-        findings.push(Finding::error(
-            "SR-P-TOOLCHAIN",
-            Some(String::from("rust-toolchain.toml")),
-            None,
-            None,
-            format!(
-                "rust-toolchain.toml channel `{}` is not an exact stable version",
-                parsed.toolchain.channel
-            ),
-            "pin an exact stable release such as `channel = \"1.99.1\"`",
-        ));
+        findings.push(
+            Finding::error(
+                "SR-P-TOOLCHAIN",
+                format!(
+                    "rust-toolchain.toml channel `{}` is not an exact stable version",
+                    parsed.toolchain.channel
+                ),
+                "pin an exact stable release such as `channel = \"1.99.1\"`",
+            )
+            .with_file("rust-toolchain.toml"),
+        );
     }
 }
 
@@ -427,9 +353,9 @@ pub fn is_exact_stable_semver(channel: &str) -> bool {
     !major.is_empty()
         && !minor.is_empty()
         && !patch.is_empty()
-        && major.bytes().all(|b| b.is_ascii_digit())
-        && minor.bytes().all(|b| b.is_ascii_digit())
-        && patch.bytes().all(|b| b.is_ascii_digit())
+        && major.bytes().all(|byte| byte.is_ascii_digit())
+        && minor.bytes().all(|byte| byte.is_ascii_digit())
+        && patch.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn check_lock_hashes(root: &Path, severity: Severity, findings: &mut Vec<Finding>) {
@@ -438,7 +364,7 @@ fn check_lock_hashes(root: &Path, severity: Severity, findings: &mut Vec<Finding
         return;
     }
     let content = match fs::read_to_string(&lock_path) {
-        Ok(c) => c,
+        Ok(text) => text,
         Err(err) => {
             findings.push(Finding {
                 rule: String::from("SR-P-LOCK"),
@@ -447,13 +373,15 @@ fn check_lock_hashes(root: &Path, severity: Severity, findings: &mut Vec<Finding
                 line: None,
                 col: None,
                 message: format!("could not read strict-rust.lock: {err}"),
-                fix_hint: String::from("restore strict-rust.lock or have the human re-run `strict-check lock`"),
+                fix_hint: String::from(
+                    "restore strict-rust.lock or have the human re-run `strict-check lock`",
+                ),
             });
             return;
         }
     };
     let lock: LockFile = match toml::from_str(&content) {
-        Ok(l) => l,
+        Ok(parsed) => parsed,
         Err(err) => {
             findings.push(Finding {
                 rule: String::from("SR-P-LOCK"),
@@ -462,38 +390,59 @@ fn check_lock_hashes(root: &Path, severity: Severity, findings: &mut Vec<Finding
                 line: None,
                 col: None,
                 message: format!("could not parse strict-rust.lock: {err}"),
-                fix_hint: String::from("restore strict-rust.lock or have the human re-run `strict-check lock`"),
+                fix_hint: String::from(
+                    "restore strict-rust.lock or have the human re-run `strict-check lock`",
+                ),
             });
             return;
         }
     };
 
+    let mut lock_ctx = LockCheckCtx {
+        root,
+        severity,
+        findings,
+    };
     for (rel_path, expected_hash) in &lock.files {
-        let target = root.join(rel_path);
-        match sha256_file_normalized(&target) {
-            Ok(actual) if actual == *expected_hash => {}
-            Ok(_) => {
-                findings.push(Finding {
-                    rule: String::from("SR-P-LOCK"),
-                    severity,
-                    file: Some(rel_path.clone()),
-                    line: None,
-                    col: None,
-                    message: format!("protected file `{rel_path}` does not match strict-rust.lock hash"),
-                    fix_hint: String::from("revert changes to locked files or ask the human to re-lock after review"),
-                });
-            }
-            Err(_) => {
-                findings.push(Finding {
-                    rule: String::from("SR-P-LOCK"),
-                    severity,
-                    file: Some(rel_path.clone()),
-                    line: None,
-                    col: None,
-                    message: format!("protected file listed in strict-rust.lock is missing: `{rel_path}`"),
-                    fix_hint: String::from("restore the missing locked file"),
-                });
-            }
+        verify_single_lock_entry(&mut lock_ctx, rel_path, expected_hash);
+    }
+}
+
+struct LockCheckCtx<'a> {
+    root: &'a Path,
+    severity: Severity,
+    findings: &'a mut Vec<Finding>,
+}
+
+fn verify_single_lock_entry(ctx: &mut LockCheckCtx<'_>, rel_path: &str, expected_hash: &str) {
+    let target = ctx.root.join(rel_path);
+    match sha256_file_normalized(&target) {
+        Ok(actual) if actual == expected_hash => {}
+        Ok(_) => {
+            ctx.findings.push(Finding {
+                rule: String::from("SR-P-LOCK"),
+                severity: ctx.severity,
+                file: Some(rel_path.to_owned()),
+                line: None,
+                col: None,
+                message: format!("protected file `{rel_path}` does not match strict-rust.lock hash"),
+                fix_hint: String::from(
+                    "revert changes to locked files or ask the human to re-lock after review",
+                ),
+            });
+        }
+        Err(_) => {
+            ctx.findings.push(Finding {
+                rule: String::from("SR-P-LOCK"),
+                severity: ctx.severity,
+                file: Some(rel_path.to_owned()),
+                line: None,
+                col: None,
+                message: format!(
+                    "protected file listed in strict-rust.lock is missing: `{rel_path}`"
+                ),
+                fix_hint: String::from("restore the missing locked file"),
+            });
         }
     }
 }

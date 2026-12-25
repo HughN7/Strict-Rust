@@ -70,25 +70,23 @@ pub fn scrub_env_pairs(
         let key_str = key.to_string_lossy();
         let upper = key_str.to_ascii_uppercase();
 
-        if upper == "RUSTUP_TOOLCHAIN" {
-            let val_str = value.to_string_lossy();
-            let matches_expected = expected_toolchain.is_some_and(|exp| {
-                val_str == exp || val_str.starts_with(&format!("{exp}-"))
-            });
-            if matches_expected {
-                kept.push((key.clone(), value.clone()));
-            } else {
-                findings.push(Finding::warn(
-                    "SR-P-ENV",
-                    None,
-                    None,
-                    None,
-                    format!(
-                        "environment variable `{key_str}` (`{val_str}`) did not match rust-toolchain.toml and was dropped"
-                    ),
-                    "unset RUSTUP_TOOLCHAIN so the pinned rust-toolchain.toml controls the compiler",
-                ));
-            }
+        let val_str = value.to_string_lossy();
+        let is_toolchain = upper == "RUSTUP_TOOLCHAIN";
+        let matches_expected = is_toolchain
+            && expected_toolchain
+                .is_some_and(|exp| val_str == exp || val_str.starts_with(&format!("{exp}-")));
+        if matches_expected {
+            kept.push((key.clone(), value.clone()));
+            continue;
+        }
+        if is_toolchain {
+            findings.push(Finding::warn(
+                "SR-P-ENV",
+                format!(
+                    "environment variable `{key_str}` (`{val_str}`) did not match rust-toolchain.toml and was dropped"
+                ),
+                "unset RUSTUP_TOOLCHAIN so the pinned rust-toolchain.toml controls the compiler",
+            ));
             continue;
         }
 
@@ -100,9 +98,6 @@ pub fn scrub_env_pairs(
         if is_dangerous_key(&upper) {
             findings.push(Finding::warn(
                 "SR-P-ENV",
-                None,
-                None,
-                None,
                 format!("environment variable `{key_str}` was set and neutralized"),
                 "remove compiler/cargo override environment variables from the environment",
             ));
@@ -131,20 +126,16 @@ fn is_dangerous_key(upper: &str) -> bool {
     if DANGEROUS_EXACT.contains(&upper) {
         return true;
     }
-    if upper.starts_with("CARGO_TARGET_")
+    upper.starts_with("CARGO_TARGET_")
         && (upper.ends_with("_RUSTFLAGS") || upper.ends_with("_LINKER"))
-    {
-        return true;
-    }
-    false
 }
 
 #[must_use]
 pub fn get_env_value<'a>(vars: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
-    vars.iter().find_map(|(k, v)| {
-        let key_str = k.to_string_lossy();
+    vars.iter().find_map(|(key, value)| {
+        let key_str = key.to_string_lossy();
         if (cfg!(windows) && key_str.eq_ignore_ascii_case(name)) || key_str == name {
-            Some(v.as_os_str())
+            Some(value.as_os_str())
         } else {
             None
         }
@@ -155,8 +146,8 @@ pub fn get_env_value<'a>(vars: &'a [(OsString, OsString)], name: &str) -> Option
 mod tests {
     use super::*;
 
-    fn pair(k: &str, v: &str) -> (OsString, OsString) {
-        (OsString::from(k), OsString::from(v))
+    fn pair(key: &str, value: &str) -> (OsString, OsString) {
+        (OsString::from(key), OsString::from(value))
     }
 
     #[test]
@@ -172,7 +163,7 @@ mod tests {
         let scrubbed = scrub_env_pairs(&vars, Some("1.99.1"));
         assert_eq!(scrubbed.kept().len(), 1);
         assert_eq!(scrubbed.findings.len(), 4);
-        assert!(scrubbed.findings.iter().all(|f| f.rule == "SR-P-ENV"));
+        assert!(scrubbed.findings.iter().all(|finding| finding.rule == "SR-P-ENV"));
     }
 
     #[test]

@@ -32,18 +32,15 @@ impl Finding {
     #[must_use]
     pub fn error(
         rule: impl Into<String>,
-        file: Option<String>,
-        line: Option<u32>,
-        col: Option<u32>,
         message: impl Into<String>,
         fix_hint: impl Into<String>,
     ) -> Self {
         Self {
             rule: rule.into(),
             severity: Severity::Error,
-            file,
-            line,
-            col,
+            file: None,
+            line: None,
+            col: None,
             message: message.into(),
             fix_hint: fix_hint.into(),
         }
@@ -52,21 +49,37 @@ impl Finding {
     #[must_use]
     pub fn warn(
         rule: impl Into<String>,
-        file: Option<String>,
-        line: Option<u32>,
-        col: Option<u32>,
         message: impl Into<String>,
         fix_hint: impl Into<String>,
     ) -> Self {
         Self {
             rule: rule.into(),
             severity: Severity::Warn,
-            file,
-            line,
-            col,
+            file: None,
+            line: None,
+            col: None,
             message: message.into(),
             fix_hint: fix_hint.into(),
         }
+    }
+
+    #[must_use]
+    pub fn with_file(mut self, file: impl Into<String>) -> Self {
+        self.file = Some(file.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_opt_file(mut self, file: Option<String>) -> Self {
+        self.file = file;
+        self
+    }
+
+    #[must_use]
+    pub fn with_span(mut self, line: Option<u32>, col: Option<u32>) -> Self {
+        self.line = line;
+        self.col = col;
+        self
     }
 }
 
@@ -93,9 +106,6 @@ impl Report {
     pub fn not_implemented(command: &str, duration_ms: u64) -> Self {
         let finding = Finding::error(
             "SR-NOT-IMPLEMENTED",
-            None,
-            None,
-            None,
             format!("command `{command}` is not implemented yet"),
             "this subcommand will be implemented in a later milestone",
         );
@@ -104,9 +114,13 @@ impl Report {
 
     #[must_use]
     pub fn from_findings(command: &str, mut findings: Vec<Finding>, duration_ms: u64) -> Self {
-        findings.sort_by(|a, b| {
-            (&a.file, a.line, a.col, &a.rule, &a.message).cmp(&(
-                &b.file, b.line, b.col, &b.rule, &b.message,
+        findings.sort_by(|left, right| {
+            (&left.file, left.line, left.col, &left.rule, &left.message).cmp(&(
+                &right.file,
+                right.line,
+                right.col,
+                &right.rule,
+                &right.message,
             ))
         });
 
@@ -150,28 +164,32 @@ impl Report {
         }
 
         let mut out = String::new();
-        for finding in &self.findings {
-            let label = match finding.severity {
-                Severity::Error => "VIOLATION ",
-                Severity::Warn => "WARNING   ",
-            };
-            let loc = match (&finding.file, finding.line, finding.col) {
-                (Some(file), Some(line), Some(col)) => format!("{file}:{line}:{col}"),
-                (Some(file), Some(line), None) => format!("{file}:{line}"),
-                (Some(file), None, _) => file.clone(),
-                (None, _, _) => String::from("-"),
-            };
-            out.push_str(label);
-            out.push_str(&finding.rule);
-            out.push(' ');
-            out.push_str(&loc);
-            out.push(' ');
-            out.push_str(&finding.message);
-            out.push('\n');
-            out.push_str("FIX HINT  ");
-            out.push_str(&finding.fix_hint);
-            out.push('\n');
-        }
+        append_findings_text(&mut out, &self.findings);
         out
+    }
+}
+
+pub fn append_findings_text(out: &mut String, findings: &[Finding]) {
+    for finding in findings {
+        let label = match finding.severity {
+            Severity::Error => "VIOLATION ",
+            Severity::Warn => "WARNING   ",
+        };
+        let loc = match (&finding.file, finding.line, finding.col) {
+            (Some(file), Some(line), Some(col)) => format!("{file}:{line}:{col}"),
+            (Some(file), Some(line), None) => format!("{file}:{line}"),
+            (Some(file), None, _) => file.clone(),
+            (None, _, _) => String::from("-"),
+        };
+        out.push_str(label);
+        out.push_str(&finding.rule);
+        out.push(' ');
+        out.push_str(&loc);
+        out.push(' ');
+        out.push_str(&finding.message);
+        out.push('\n');
+        out.push_str("FIX HINT  ");
+        out.push_str(&finding.fix_hint);
+        out.push('\n');
     }
 }

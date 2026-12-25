@@ -38,219 +38,6 @@ const ROOT_RO_DIRS: &[&str] = &[
     ".git", ".cargo", ".github", ".claude", ".codex", ".agents", "spec", "review",
 ];
 
-pub fn build_container_invocation(
-    root: &Path,
-    role: Role,
-    engine: ContainerEngine,
-    child_cmd: &[String],
-) -> Result<ContainerInvocation, StrictCheckError> {
-    if child_cmd.is_empty() {
-        return Err(StrictCheckError::Config(String::from(
-            "no agent command provided after `--`",
-        )));
-    }
-
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut mounts = vec![MountSpec {
-        host_rel: String::from("."),
-        read_only: false,
-    }];
-
-    for dir in ROOT_RO_DIRS {
-        if root.join(dir).is_dir() {
-            mounts.push(MountSpec {
-                host_rel: String::from(*dir),
-                read_only: true,
-            });
-        }
-    }
-    for file in ROOT_RO_FILES {
-        if root.join(file).is_file() {
-            mounts.push(MountSpec {
-                host_rel: String::from(*file),
-                read_only: true,
-            });
-        }
-    }
-
-    let members = discover_workspace_members(root).unwrap_or_else(|_| Vec::new());
-    for member in members {
-        let Some(member_rel) = normalize_rel_path(root, &member) else {
-            continue;
-        };
-        let is_shim = member_rel.starts_with("crates/shim-");
-
-        // Mount entire crate dir read-only first so new sibling files (e.g. crates/x/Cargo.toml) cannot be created.
-        mounts.push(MountSpec {
-            host_rel: member_rel.clone(),
-            read_only: true,
-        });
-
-        match role {
-            Role::Builder => {
-                if !is_shim && member.join("src").is_dir() {
-                    mounts.push(MountSpec {
-                        host_rel: format!("{member_rel}/src"),
-                        read_only: false,
-                    });
-                    for test_file in find_tests_rs(&member.join("src")) {
-                        if let Some(rel) = normalize_rel_path(root, &test_file) {
-                            mounts.push(MountSpec {
-                                host_rel: rel,
-                                read_only: true,
-                            });
-                        }
-                    }
-                }
-            }
-            Role::Verifier => {
-                if member.join("tests").is_dir() {
-                    mounts.push(MountSpec {
-                        host_rel: format!("{member_rel}/tests"),
-                        read_only: false,
-                    });
-                }
-                if member.join("src").is_dir() {
-                    for test_file in find_tests_rs(&member.join("src")) {
-                        if let Some(rel) = normalize_rel_path(root, &test_file) {
-                            mounts.push(MountSpec {
-                                host_rel: rel,
-                                read_only: false,
-                            });
-                        }
-                    }
-                }
-            }
-            Role::Reviewer => {}
-        }
-    }
-
-    if matches!(role, Role::Verifier) {
-        if root.join("spec").is_dir() {
-            mounts.push(MountSpec {
-                host_rel: String::from("spec"),
-                read_only: false,
-            });
-        }
-        if root.join("proptest-regressions").is_dir() {
-            mounts.push(MountSpec {
-                host_rel: String::from("proptest-regressions"),
-                read_only: false,
-            });
-        }
-    }
-    if matches!(role, Role::Reviewer) {
-        if root.join("review").is_dir() {
-            mounts.push(MountSpec {
-                host_rel: String::from("review"),
-                read_only: false,
-            });
-        }
-        if root.join(".cargo/mutants.toml").is_file() {
-            mounts.push(MountSpec {
-                host_rel: String::from(".cargo/mutants.toml"),
-                read_only: false,
-            });
-        }
-    }
-
-    let root_str = canon_root.to_string_lossy().replace('\\', "/");
-    let (program, mut args) = match engine {
-        ContainerEngine::Docker | ContainerEngine::Podman => {
-            let bin = match engine {
-                ContainerEngine::Docker => "docker",
-                ContainerEngine::Podman => "podman",
-                ContainerEngine::Bwrap => "bwrap",
-            };
-            let mut a = vec![
-                String::from("run"),
-                String::from("--rm"),
-                String::from("--network=none"),
-                String::from("-w"),
-                String::from("/workspace"),
-            ];
-            for m in &mounts {
-                let host = if m.host_rel == "." {
-                    root_str.clone()
-                } else {
-                    format!("{root_str}/{}", m.host_rel)
-                };
-                let container = if m.host_rel == "." {
-                    String::from("/workspace")
-                } else {
-                    format!("/workspace/{}", m.host_rel)
-                };
-                let mode = if m.read_only { "ro" } else { "rw" };
-                a.push(String::from("-v"));
-                a.push(format!("{host}:{container}:{mode}"));
-            }
-            a.push(String::from("rust:1.99.1"));
-            (String::from(bin), a)
-        }
-        ContainerEngine::Bwrap => {
-            let mut a = vec![
-                String::from("--unshare-net"),
-                String::from("--ro-bind"),
-                String::from("/"),
-                String::from("/"),
-                String::from("--dev"),
-                String::from("/dev"),
-                String::from("--proc"),
-                String::from("/proc"),
-                String::from("--chdir"),
-                String::from("/workspace"),
-            ];
-            for m in &mounts {
-                let host = if m.host_rel == "." {
-                    root_str.clone()
-                } else {
-                    format!("{root_str}/{}", m.host_rel)
-                };
-                let container = if m.host_rel == "." {
-                    String::from("/workspace")
-                } else {
-                    format!("/workspace/{}", m.host_rel)
-                };
-                a.push(String::from(if m.read_only {
-                    "--ro-bind"
-                } else {
-                    "--bind"
-                }));
-                a.push(host);
-                a.push(container);
-            }
-            a.push(String::from("--"));
-            (String::from("bwrap"), a)
-        }
-    };
-
-    for part in child_cmd {
-        args.push(part.clone());
-    }
-
-    Ok(ContainerInvocation {
-        program,
-        args,
-        mounts,
-    })
-}
-
-fn find_tests_rs(src_dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in WalkDir::new(src_dir).follow_links(false) {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if entry.file_type().is_file()
-            && entry.file_name().to_str() == Some("tests.rs")
-        {
-            found.push(entry.path().to_path_buf());
-        }
-    }
-    found.sort();
-    found
-}
-
 #[must_use]
 pub fn run_container(
     root: &Path,
@@ -278,7 +65,7 @@ pub fn run_container(
             Ok(status) => {
                 let code = status
                     .code()
-                    .and_then(|c| u8::try_from(c).ok())
+                    .and_then(|raw_code| u8::try_from(raw_code).ok())
                     .unwrap_or(1);
                 RunOutput {
                     stdout: String::new(),
@@ -288,7 +75,10 @@ pub fn run_container(
             }
             Err(err) => RunOutput {
                 stdout: String::new(),
-                stderr: format!("strict-check run: failed to launch `{}`: {err}\n", invocation.program),
+                stderr: format!(
+                    "strict-check run: failed to launch `{}`: {err}\n",
+                    invocation.program
+                ),
                 exit_code: 1,
             },
         }
@@ -304,5 +94,241 @@ pub fn run_container(
             ),
             exit_code: 1,
         }
+    }
+}
+
+pub fn build_container_invocation(
+    root: &Path,
+    role: Role,
+    engine: ContainerEngine,
+    child_cmd: &[String],
+) -> Result<ContainerInvocation, StrictCheckError> {
+    if child_cmd.is_empty() {
+        return Err(StrictCheckError::Config(String::from(
+            "no agent command provided after `--`",
+        )));
+    }
+
+    let canon_root = match fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(_) => root.to_path_buf(),
+    };
+    let mut mounts = collect_root_mounts(root);
+    let members = discover_workspace_members(root)?;
+    for member in &members {
+        let Some(member_rel) = normalize_rel_path(root, member) else {
+            continue;
+        };
+        // Mount entire crate dir read-only first so new sibling files (e.g. crates/x/Cargo.toml) cannot be created.
+        mounts.push(MountSpec {
+            host_rel: member_rel.clone(),
+            read_only: true,
+        });
+        let test_files = find_tests_rs(&member.join("src"));
+        let member_ctx = MemberMountCtx {
+            root,
+            role,
+            member,
+            member_rel: &member_rel,
+            test_files: &test_files,
+        };
+        mounts.extend(build_member_role_mounts(&member_ctx));
+    }
+    collect_role_extra_mounts(root, role, &mut mounts);
+
+    let root_str = canon_root.to_string_lossy().replace('\\', "/");
+    let (program, mut args) = match engine {
+        ContainerEngine::Docker => (
+            String::from("docker"),
+            render_docker_args(&root_str, &mounts),
+        ),
+        ContainerEngine::Podman => (
+            String::from("podman"),
+            render_docker_args(&root_str, &mounts),
+        ),
+        ContainerEngine::Bwrap => (
+            String::from("bwrap"),
+            render_bwrap_args(&root_str, &mounts),
+        ),
+    };
+    args.extend(child_cmd.iter().cloned());
+
+    Ok(ContainerInvocation {
+        program,
+        args,
+        mounts,
+    })
+}
+
+fn collect_root_mounts(root: &Path) -> Vec<MountSpec> {
+    let mut mounts = vec![MountSpec {
+        host_rel: String::from("."),
+        read_only: false,
+    }];
+    for dir in ROOT_RO_DIRS {
+        if root.join(dir).is_dir() {
+            mounts.push(MountSpec {
+                host_rel: String::from(*dir),
+                read_only: true,
+            });
+        }
+    }
+    for file in ROOT_RO_FILES {
+        if root.join(file).is_file() {
+            mounts.push(MountSpec {
+                host_rel: String::from(*file),
+                read_only: true,
+            });
+        }
+    }
+    mounts
+}
+
+struct MemberMountCtx<'a> {
+    root: &'a Path,
+    role: Role,
+    member: &'a Path,
+    member_rel: &'a str,
+    test_files: &'a [PathBuf],
+}
+
+fn build_member_role_mounts(ctx: &MemberMountCtx<'_>) -> Vec<MountSpec> {
+    let mut mounts = Vec::new();
+    match ctx.role {
+        Role::Reviewer => {}
+        Role::Builder => {
+            if ctx.member_rel.starts_with("crates/shim-") || !ctx.member.join("src").is_dir() {
+                return mounts;
+            }
+            mounts.push(MountSpec {
+                host_rel: format!("{}/src", ctx.member_rel),
+                read_only: false,
+            });
+            mounts.extend(ctx.test_files.iter().filter_map(|test_file| {
+                normalize_rel_path(ctx.root, test_file).map(|host_rel| MountSpec {
+                    host_rel,
+                    read_only: true,
+                })
+            }));
+        }
+        Role::Verifier => {
+            if ctx.member.join("tests").is_dir() {
+                mounts.push(MountSpec {
+                    host_rel: format!("{}/tests", ctx.member_rel),
+                    read_only: false,
+                });
+            }
+            mounts.extend(ctx.test_files.iter().filter_map(|test_file| {
+                normalize_rel_path(ctx.root, test_file).map(|host_rel| MountSpec {
+                    host_rel,
+                    read_only: false,
+                })
+            }));
+        }
+    }
+    mounts
+}
+
+fn find_tests_rs(src_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in WalkDir::new(src_dir).follow_links(false) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.file_type().is_file() && entry.file_name().to_str() == Some("tests.rs") {
+            found.push(entry.path().to_path_buf());
+        }
+    }
+    found.sort();
+    found
+}
+
+fn collect_role_extra_mounts(root: &Path, role: Role, mounts: &mut Vec<MountSpec>) {
+    match role {
+        Role::Builder => {}
+        Role::Verifier => {
+            if root.join("spec").is_dir() {
+                mounts.push(MountSpec {
+                    host_rel: String::from("spec"),
+                    read_only: false,
+                });
+            }
+            if root.join("proptest-regressions").is_dir() {
+                mounts.push(MountSpec {
+                    host_rel: String::from("proptest-regressions"),
+                    read_only: false,
+                });
+            }
+        }
+        Role::Reviewer => {
+            if root.join("review").is_dir() {
+                mounts.push(MountSpec {
+                    host_rel: String::from("review"),
+                    read_only: false,
+                });
+            }
+            if root.join(".cargo/mutants.toml").is_file() {
+                mounts.push(MountSpec {
+                    host_rel: String::from(".cargo/mutants.toml"),
+                    read_only: false,
+                });
+            }
+        }
+    }
+}
+
+fn render_docker_args(root_str: &str, mounts: &[MountSpec]) -> Vec<String> {
+    let mut args = vec![
+        String::from("run"),
+        String::from("--rm"),
+        String::from("--network=none"),
+        String::from("-w"),
+        String::from("/workspace"),
+    ];
+    for mount in mounts {
+        let (host, container) = mount_paths(root_str, &mount.host_rel);
+        let mode = if mount.read_only { "ro" } else { "rw" };
+        args.push(String::from("-v"));
+        args.push(format!("{host}:{container}:{mode}"));
+    }
+    args.push(String::from("rust:1.99.1"));
+    args
+}
+
+fn render_bwrap_args(root_str: &str, mounts: &[MountSpec]) -> Vec<String> {
+    let mut args = vec![
+        String::from("--unshare-net"),
+        String::from("--ro-bind"),
+        String::from("/"),
+        String::from("/"),
+        String::from("--dev"),
+        String::from("/dev"),
+        String::from("--proc"),
+        String::from("/proc"),
+        String::from("--chdir"),
+        String::from("/workspace"),
+    ];
+    for mount in mounts {
+        let (host, container) = mount_paths(root_str, &mount.host_rel);
+        args.push(String::from(if mount.read_only {
+            "--ro-bind"
+        } else {
+            "--bind"
+        }));
+        args.push(host);
+        args.push(container);
+    }
+    args.push(String::from("--"));
+    args
+}
+
+fn mount_paths(root_str: &str, host_rel: &str) -> (String, String) {
+    if host_rel == "." {
+        (root_str.to_owned(), String::from("/workspace"))
+    } else {
+        (
+            format!("{root_str}/{host_rel}"),
+            format!("/workspace/{host_rel}"),
+        )
     }
 }

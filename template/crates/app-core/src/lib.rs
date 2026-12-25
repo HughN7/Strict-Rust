@@ -12,8 +12,8 @@ pub enum Error {
     InvalidCount(#[from] ParseIntError),
 }
 
-pub fn add(a: u32, b: u32) -> Result<u32, Error> {
-    a.checked_add(b).ok_or(Error::Overflow)
+pub fn add(left: u32, right: u32) -> Result<u32, Error> {
+    left.checked_add(right).ok_or(Error::Overflow)
 }
 
 pub fn parse_count(input: &str) -> Result<u32, Error> {

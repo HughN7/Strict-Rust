@@ -1,8 +1,152 @@
 use std::collections::BTreeMap;
 
 #[must_use]
+pub fn claude_adapter_files() -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::from(".claude/builder.settings.json"),
+        String::from(claude_builder_settings_json()),
+    );
+    files.insert(
+        String::from(".claude/verifier.settings.json"),
+        String::from(claude_verifier_settings_json()),
+    );
+    files.insert(
+        String::from(".claude/reviewer.settings.json"),
+        String::from(claude_reviewer_settings_json()),
+    );
+    files.insert(
+        String::from(".claude/agents/builder.md"),
+        String::from(claude_builder_agent_md()),
+    );
+    files.insert(
+        String::from(".claude/agents/verifier.md"),
+        String::from(claude_verifier_agent_md()),
+    );
+    files.insert(
+        String::from(".claude/agents/test-reviewer.md"),
+        String::from(claude_reviewer_agent_md()),
+    );
+    files.insert(
+        String::from(".agents/skills/strict-rust/SKILL.md"),
+        String::from(strict_rust_skill_md()),
+    );
+    files.insert(
+        String::from(".claude/skills/strict-rust/SKILL.md"),
+        String::from(strict_rust_skill_md()),
+    );
+    files
+}
+
+#[must_use]
+pub fn codex_adapter_files() -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::from(".codex/config.toml"),
+        String::from(CODEX_CONFIG_TOML),
+    );
+    files.insert(
+        String::from(".codex/rules/strict-rust.rules"),
+        String::from(CODEX_RULES),
+    );
+    files.insert(
+        String::from(".agents/skills/strict-rust/SKILL.md"),
+        String::from(strict_rust_skill_md()),
+    );
+    files
+}
+
+#[must_use]
+pub fn antigravity_adapter_files() -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::from(".agents/hooks.json"),
+        String::from(ANTIGRAVITY_HOOKS_JSON),
+    );
+    files.insert(
+        String::from(".agents/rules/strict-rust.md"),
+        String::from(ANTIGRAVITY_RULE_MD),
+    );
+    files.insert(
+        String::from(".agents/cli-settings.example.json"),
+        String::from(ANTIGRAVITY_CLI_SETTINGS_JSON),
+    );
+    files.insert(
+        String::from(".agents/agents/builder.md"),
+        String::from(claude_builder_agent_md()),
+    );
+    files.insert(
+        String::from(".agents/agents/verifier.md"),
+        String::from(claude_verifier_agent_md()),
+    );
+    files.insert(
+        String::from(".agents/agents/test-reviewer.md"),
+        String::from(claude_reviewer_agent_md()),
+    );
+    files.insert(
+        String::from(".agents/skills/strict-rust/SKILL.md"),
+        String::from(strict_rust_skill_md()),
+    );
+    files
+}
+
+#[must_use]
+pub fn ci_files() -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::from(".github/workflows/strict-rust.yml"),
+        String::from(include_str!(
+            "../../../template/.github/workflows/strict-rust.yml"
+        )),
+    );
+    files.insert(
+        String::from(".github/CODEOWNERS"),
+        String::from(include_str!("../../../template/.github/CODEOWNERS")),
+    );
+    files
+}
+
+#[must_use]
 pub fn template_agents_md() -> &'static str {
-    "# Agent rules for this Strict Rust project
+    TEMPLATE_AGENTS_MD
+}
+
+#[must_use]
+pub fn strict_rust_skill_md() -> &'static str {
+    STRICT_RUST_SKILL_MD
+}
+
+#[must_use]
+pub fn claude_builder_settings_json() -> &'static str {
+    CLAUDE_BUILDER_SETTINGS_JSON
+}
+
+#[must_use]
+pub fn claude_verifier_settings_json() -> &'static str {
+    CLAUDE_VERIFIER_SETTINGS_JSON
+}
+
+#[must_use]
+pub fn claude_reviewer_settings_json() -> &'static str {
+    CLAUDE_REVIEWER_SETTINGS_JSON
+}
+
+#[must_use]
+pub fn claude_builder_agent_md() -> &'static str {
+    CLAUDE_BUILDER_AGENT_MD
+}
+
+#[must_use]
+pub fn claude_verifier_agent_md() -> &'static str {
+    CLAUDE_VERIFIER_AGENT_MD
+}
+
+#[must_use]
+pub fn claude_reviewer_agent_md() -> &'static str {
+    CLAUDE_REVIEWER_AGENT_MD
+}
+
+const TEMPLATE_AGENTS_MD: &str = "# Agent rules for this Strict Rust project
 
 Behaviour scenarios live in `spec/behaviour.md`. Read them before changing code or tests.
 
@@ -18,12 +162,9 @@ Each role runs in its own separate session with its own settings:
 - No `unsafe`, `unwrap`, `expect`, `panic!`, indexing, unchecked arithmetic, `as` conversions, wildcard enum match arms, or `#[allow]`/`#[expect]` attributes.
 - No fenced code blocks in `///` or `//!` doc comments.
 - Run `strict-check fast` until green. On a missing dependency or a test you believe is wrong, stop and report instead of editing protected files.
-"
-}
+";
 
-#[must_use]
-pub fn strict_rust_skill_md() -> &'static str {
-    "---
+const STRICT_RUST_SKILL_MD: &str = "---
 name: strict-rust
 description: Follow the Strict Rust role boundaries, workflow, and fast/lock/verify commands in this repository.
 ---
@@ -47,12 +188,9 @@ Run each role in a separate session:
 ## Fixing violations
 - Read each finding's `rule`, `file`, `line`, `message`, and `fix_hint`.
 - Never suppress lints with `#[allow(...)]` or `#[expect(...)]`, never edit locked tests, and never modify policy configs as Builder.
-"
-}
+";
 
-#[must_use]
-pub fn claude_builder_settings_json() -> &'static str {
-    r#"{
+const CLAUDE_BUILDER_SETTINGS_JSON: &str = r#"{
   "permissions": {
     "disableBypassPermissionsMode": "disable",
     "allow": [
@@ -120,12 +258,9 @@ pub fn claude_builder_settings_json() -> &'static str {
     ]
   }
 }
-"#
-}
+"#;
 
-#[must_use]
-pub fn claude_verifier_settings_json() -> &'static str {
-    r#"{
+const CLAUDE_VERIFIER_SETTINGS_JSON: &str = r#"{
   "permissions": {
     "disableBypassPermissionsMode": "disable",
     "allow": [
@@ -181,12 +316,9 @@ pub fn claude_verifier_settings_json() -> &'static str {
     ]
   }
 }
-"#
-}
+"#;
 
-#[must_use]
-pub fn claude_reviewer_settings_json() -> &'static str {
-    r#"{
+const CLAUDE_REVIEWER_SETTINGS_JSON: &str = r#"{
   "permissions": {
     "disableBypassPermissionsMode": "disable",
     "allow": [
@@ -234,12 +366,9 @@ pub fn claude_reviewer_settings_json() -> &'static str {
     ]
   }
 }
-"#
-}
+"#;
 
-#[must_use]
-pub fn claude_builder_agent_md() -> &'static str {
-    "---
+const CLAUDE_BUILDER_AGENT_MD: &str = "---
 name: builder
 description: Implements behaviour in crates/*/src/** until strict-check fast passes.
 ---
@@ -250,12 +379,9 @@ You are the Strict Rust **Builder** role.
 - Never modify tests, `Cargo.toml`, `Cargo.lock`, `clippy.toml`, `deny.toml`, `rust-toolchain.toml`, `strict-rust.*`, `spec/**`, `review/**`, or agent config directories.
 - Run `strict-check fast` until it exits 0 with zero errors.
 - If a required dependency is missing or you believe a locked test is wrong, stop and report it clearly to the human.
-"
-}
+";
 
-#[must_use]
-pub fn claude_verifier_agent_md() -> &'static str {
-    "---
+const CLAUDE_VERIFIER_AGENT_MD: &str = "---
 name: verifier
 description: Writes locked behaviour and property tests for scenarios in spec/behaviour.md.
 ---
@@ -267,12 +393,9 @@ You are the Strict Rust **Verifier** role.
 - Include at least one property test (`proptest`) for every scenario that accepts input.
 - Assert observable behaviour from `spec/behaviour.md`, not implementation details.
 - Never edit non-test `src/` files, `strict-rust.*`, or `review/**`.
-"
-}
+";
 
-#[must_use]
-pub fn claude_reviewer_agent_md() -> &'static str {
-    "---
+const CLAUDE_REVIEWER_AGENT_MD: &str = "---
 name: test-reviewer
 description: Reviews locked tests against spec/behaviour.md in a fresh session and writes review/<id>.json.
 ---
@@ -283,50 +406,9 @@ You are the Strict Rust **Test-reviewer** role. You must run in a fresh session 
 - Verify every scenario has non-tautological tests covering the input space and asserting behaviour rather than implementation details.
 - Write your verdict to `review/<id>.json` with schema 1, `fresh_session: true`, CRLF-normalized SHA-256 hashes of every test file, scenario mappings, and any problems or equivalent mutants.
 - You may also record reviewer-approved equivalent-mutant exclusions in `.cargo/mutants.toml`. Never edit anything else.
-"
-}
+";
 
-#[must_use]
-pub fn claude_adapter_files() -> BTreeMap<String, String> {
-    let mut files = BTreeMap::new();
-    files.insert(
-        String::from(".claude/builder.settings.json"),
-        String::from(claude_builder_settings_json()),
-    );
-    files.insert(
-        String::from(".claude/verifier.settings.json"),
-        String::from(claude_verifier_settings_json()),
-    );
-    files.insert(
-        String::from(".claude/reviewer.settings.json"),
-        String::from(claude_reviewer_settings_json()),
-    );
-    files.insert(
-        String::from(".claude/agents/builder.md"),
-        String::from(claude_builder_agent_md()),
-    );
-    files.insert(
-        String::from(".claude/agents/verifier.md"),
-        String::from(claude_verifier_agent_md()),
-    );
-    files.insert(
-        String::from(".claude/agents/test-reviewer.md"),
-        String::from(claude_reviewer_agent_md()),
-    );
-    files.insert(
-        String::from(".agents/skills/strict-rust/SKILL.md"),
-        String::from(strict_rust_skill_md()),
-    );
-    files.insert(
-        String::from(".claude/skills/strict-rust/SKILL.md"),
-        String::from(strict_rust_skill_md()),
-    );
-    files
-}
-
-#[must_use]
-pub fn codex_adapter_files() -> BTreeMap<String, String> {
-    let config_toml = r#"# Strict Rust Codex CLI configuration (SPEC section 9.1).
+const CODEX_CONFIG_TOML: &str = r#"# Strict Rust Codex CLI configuration (SPEC section 9.1).
 # Run each role as a separate process:
 #   codex exec --sandbox workspace-write -c default_permissions=builder ...
 
@@ -386,29 +468,11 @@ command = "strict-check hook --role builder --tool codex"
 command = "strict-check fast --hook --tool codex"
 "#;
 
-    let rules = r#"prefix_rule(pattern=["git", "push"], decision="forbidden")
+const CODEX_RULES: &str = r#"prefix_rule(pattern=["git", "push"], decision="forbidden")
 prefix_rule(pattern=["cargo", "publish"], decision="forbidden")
 "#;
 
-    let mut files = BTreeMap::new();
-    files.insert(
-        String::from(".codex/config.toml"),
-        String::from(config_toml),
-    );
-    files.insert(
-        String::from(".codex/rules/strict-rust.rules"),
-        String::from(rules),
-    );
-    files.insert(
-        String::from(".agents/skills/strict-rust/SKILL.md"),
-        String::from(strict_rust_skill_md()),
-    );
-    files
-}
-
-#[must_use]
-pub fn antigravity_adapter_files() -> BTreeMap<String, String> {
-    let hooks_json = r#"{
+const ANTIGRAVITY_HOOKS_JSON: &str = r#"{
   "strict-rust": {
     "PreToolUse": [
       {
@@ -431,7 +495,7 @@ pub fn antigravity_adapter_files() -> BTreeMap<String, String> {
 }
 "#;
 
-    let cli_settings = r#"{
+const ANTIGRAVITY_CLI_SETTINGS_JSON: &str = r#"{
   "toolPermission": "proceed-in-sandbox",
   "sandbox": {
     "network": {
@@ -467,53 +531,10 @@ pub fn antigravity_adapter_files() -> BTreeMap<String, String> {
 }
 "#;
 
-    let rule_md = "# Strict Rust rules (Antigravity)
+const ANTIGRAVITY_RULE_MD: &str = "# Strict Rust rules (Antigravity)
 
 - Follow `AGENTS.md` and `spec/behaviour.md`.
 - Run each role (Builder, Verifier, Test-reviewer) in its own separate `agy` process.
 - Never edit locked tests, policy files, or agent config directories in the Builder role.
 - Run `strict-check fast` until green before finishing.
 ";
-
-    let mut files = BTreeMap::new();
-    files.insert(String::from(".agents/hooks.json"), String::from(hooks_json));
-    files.insert(
-        String::from(".agents/rules/strict-rust.md"),
-        String::from(rule_md),
-    );
-    files.insert(
-        String::from(".agents/cli-settings.example.json"),
-        String::from(cli_settings),
-    );
-    files.insert(
-        String::from(".agents/agents/builder.md"),
-        String::from(claude_builder_agent_md()),
-    );
-    files.insert(
-        String::from(".agents/agents/verifier.md"),
-        String::from(claude_verifier_agent_md()),
-    );
-    files.insert(
-        String::from(".agents/agents/test-reviewer.md"),
-        String::from(claude_reviewer_agent_md()),
-    );
-    files.insert(
-        String::from(".agents/skills/strict-rust/SKILL.md"),
-        String::from(strict_rust_skill_md()),
-    );
-    files
-}
-
-#[must_use]
-pub fn ci_files() -> BTreeMap<String, String> {
-    let mut files = BTreeMap::new();
-    files.insert(
-        String::from(".github/workflows/strict-rust.yml"),
-        String::from(include_str!("../../../template/.github/workflows/strict-rust.yml")),
-    );
-    files.insert(
-        String::from(".github/CODEOWNERS"),
-        String::from(include_str!("../../../template/.github/CODEOWNERS")),
-    );
-    files
-}

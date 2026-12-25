@@ -244,31 +244,21 @@ const RULES: &[(&str, &str, &str)] = &[
 ];
 
 #[must_use]
-pub fn lookup_rule(rule_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    let needle = rule_id.to_ascii_uppercase();
-    RULES.iter().copied().find(|(id, _, _)| *id == needle)
+pub fn run_explain(rule_id: &str) -> Report {
+    let finding = if let Some((id, purpose, fix)) = lookup_rule(rule_id) {
+        Finding::warn(id, purpose, fix)
+    } else {
+        Finding::error(
+            "SR-UNKNOWN-RULE",
+            format!("unknown rule ID `{rule_id}`"),
+            "use a rule ID reported by `strict-check` (for example `SR-L-UNWRAP` or `SR-T-HASH`)",
+        )
+    };
+    Report::from_findings("explain", vec![finding], 0)
 }
 
 #[must_use]
-pub fn run_explain(rule_id: &str) -> Report {
-    if let Some((id, purpose, fix)) = lookup_rule(rule_id) {
-        Report::from_findings(
-            "explain",
-            vec![Finding::warn(id, None, None, None, purpose, fix)],
-            0,
-        )
-    } else {
-        Report::from_findings(
-            "explain",
-            vec![Finding::error(
-                "SR-UNKNOWN-RULE",
-                None,
-                None,
-                None,
-                format!("unknown rule ID `{rule_id}`"),
-                "use a rule ID reported by `strict-check` (for example `SR-L-UNWRAP` or `SR-T-HASH`)",
-            )],
-            0,
-        )
-    }
+pub fn lookup_rule(rule_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let needle = rule_id.to_ascii_uppercase();
+    RULES.iter().copied().find(|(id, _, _)| *id == needle)
 }

@@ -15,88 +15,40 @@ use crate::policy;
 use crate::scanner;
 
 #[must_use]
-pub fn run_fast(root: &Path) -> Report {
-    let start = Instant::now();
-    let expected_toolchain = load_toolchain_channel(root);
-    let scrubbed = env_scrub::scrub_current_env(expected_toolchain.as_deref());
-    let mut findings = scrubbed.findings.clone();
-
-    let waivers = match load_waivers(root) {
-        Ok(w) => w,
-        Err(err) => {
-            findings.push(Finding::error(
-                "SR-S-EXPECT",
-                Some(String::from("strict-rust.waivers.toml")),
-                None,
-                None,
-                format!("could not load waivers file: {err}"),
-                "fix TOML syntax in strict-rust.waivers.toml",
-            ));
-            Vec::new()
-        }
-    };
-
-    findings.extend(policy::check_policy(root, Some(Severity::Warn)));
-
-    let today = today_utc_ymd();
-    findings.extend(scanner::scan_workspace(root, &waivers, &today));
-
-    let (clippy_findings, compiled_ok) = clippy::run_clippy(root, &scrubbed);
-    findings.extend(clippy_findings);
-
-    if compiled_ok {
-        findings.extend(nextest::run_nextest(root, &scrubbed));
-    }
-
-    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Report::from_findings("fast", findings, duration_ms)
-}
-
-#[must_use]
 pub fn run_fast_hook(root: &Path, tool: Option<AgentTool>) -> RunOutput {
     match tool {
         None | Some(AgentTool::Claude) => {
             let report = run_fast(root);
             if matches!(report.status, Status::Pass) {
-                RunOutput {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                }
-            } else {
-                RunOutput {
-                    stdout: String::new(),
-                    stderr: format!(
-                        "strict-check fast failed; fix violations before stopping:\n{}",
-                        report.render_text()
-                    ),
-                    exit_code: 2,
-                }
+                return allow_silent();
+            }
+            RunOutput {
+                stdout: String::new(),
+                stderr: format!(
+                    "strict-check fast failed; fix violations before stopping:\n{}",
+                    report.render_text()
+                ),
+                exit_code: 2,
             }
         }
         Some(AgentTool::Codex) => {
             let report = run_fast(root);
             if matches!(report.status, Status::Pass) {
-                RunOutput {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                }
-            } else {
-                let reason = format!(
-                    "strict-check fast failed; fix violations before stopping:\n{}",
-                    report.render_text()
-                );
-                let body = serde_json::to_string(&json!({
-                    "decision": "block",
-                    "reason": reason,
-                }))
-                .unwrap_or_else(|_| String::from("{\"decision\":\"block\"}"));
-                RunOutput {
-                    stdout: format!("{body}\n"),
-                    stderr: String::new(),
-                    exit_code: 0,
-                }
+                return allow_silent();
+            }
+            let reason = format!(
+                "strict-check fast failed; fix violations before stopping:\n{}",
+                report.render_text()
+            );
+            let body = serde_json::to_string(&json!({
+                "decision": "block",
+                "reason": reason,
+            }))
+            .unwrap_or_else(|_| String::from("{\"decision\":\"block\"}"));
+            RunOutput {
+                stdout: format!("{body}\n"),
+                stderr: String::new(),
+                exit_code: 0,
             }
         }
         Some(AgentTool::Antigravity) => {
@@ -120,45 +72,86 @@ pub fn run_antigravity_stop_hook(fallback_cwd: &Path, stdin_bytes: &[u8]) -> Run
 
     if let Some(map) = obj {
         if map.get("continuationActive").and_then(Value::as_bool) == Some(true) {
-            return RunOutput {
-                stdout: String::from("{\"decision\":\"allow\"}\n"),
-                stderr: String::new(),
-                exit_code: 0,
-            };
+            return allow_antigravity();
         }
         if let Some(reason) = map.get("terminationReason").and_then(Value::as_str)
             && reason != "NO_TOOL_CALL"
         {
-            return RunOutput {
-                stdout: String::from("{\"decision\":\"allow\"}\n"),
-                stderr: String::new(),
-                exit_code: 0,
-            };
+            return allow_antigravity();
         }
     }
 
     let project_root = crate::hook::resolve_project_root(fallback_cwd, obj);
     let report = run_fast(&project_root);
     if matches!(report.status, Status::Pass) {
-        RunOutput {
-            stdout: String::from("{\"decision\":\"allow\"}\n"),
-            stderr: String::new(),
-            exit_code: 0,
+        return allow_antigravity();
+    }
+    let reason = format!(
+        "strict-check fast failed; fix violations before stopping:\n{}",
+        report.render_text()
+    );
+    let body = serde_json::to_string(&json!({
+        "decision": "continue",
+        "reason": reason,
+    }))
+    .unwrap_or_else(|_| String::from("{\"decision\":\"continue\"}"));
+    RunOutput {
+        stdout: format!("{body}\n"),
+        stderr: String::new(),
+        exit_code: 0,
+    }
+}
+
+#[must_use]
+pub fn run_fast(root: &Path) -> Report {
+    let start = Instant::now();
+    let expected_toolchain = load_toolchain_channel(root);
+    let scrubbed = env_scrub::scrub_current_env(expected_toolchain.as_deref());
+    let mut findings = scrubbed.findings.clone();
+
+    let waivers = match load_waivers(root) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            findings.push(
+                Finding::error(
+                    "SR-S-EXPECT",
+                    format!("could not load waivers file: {err}"),
+                    "fix TOML syntax in strict-rust.waivers.toml",
+                )
+                .with_file("strict-rust.waivers.toml"),
+            );
+            Vec::new()
         }
-    } else {
-        let reason = format!(
-            "strict-check fast failed; fix violations before stopping:\n{}",
-            report.render_text()
-        );
-        let body = serde_json::to_string(&json!({
-            "decision": "continue",
-            "reason": reason,
-        }))
-        .unwrap_or_else(|_| String::from("{\"decision\":\"continue\"}"));
-        RunOutput {
-            stdout: format!("{body}\n"),
-            stderr: String::new(),
-            exit_code: 0,
-        }
+    };
+
+    findings.extend(policy::check_policy(root, Some(Severity::Warn)));
+
+    let today = today_utc_ymd();
+    findings.extend(scanner::scan_workspace(root, &waivers, &today));
+
+    let (clippy_findings, compiled_ok) = clippy::run_clippy(root, &scrubbed);
+    findings.extend(clippy_findings);
+
+    if compiled_ok {
+        findings.extend(nextest::run_nextest(root, &scrubbed));
+    }
+
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Report::from_findings("fast", findings, duration_ms)
+}
+
+fn allow_silent() -> RunOutput {
+    RunOutput {
+        stdout: String::new(),
+        stderr: String::new(),
+        exit_code: 0,
+    }
+}
+
+fn allow_antigravity() -> RunOutput {
+    RunOutput {
+        stdout: String::from("{\"decision\":\"allow\"}\n"),
+        stderr: String::new(),
+        exit_code: 0,
     }
 }

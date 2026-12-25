@@ -9,6 +9,7 @@ pub mod env_scrub;
 pub mod explain;
 pub mod fast;
 pub mod hook;
+mod hook_policy;
 pub mod init;
 pub mod lock;
 pub mod mutants;
@@ -18,14 +19,18 @@ pub mod policy;
 pub mod receipt;
 pub mod review;
 pub mod scanner;
+mod sparse_index;
 pub mod verify;
+mod verify_git;
+mod verify_lock;
+mod waiver;
 
 use std::env;
 
 use thiserror::Error;
 
 use crate::cli::{Cli, Command, OutputFormat};
-use crate::output::Status;
+use crate::output::{Report, Status};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutput {
@@ -45,20 +50,39 @@ pub enum StrictCheckError {
 }
 
 pub fn run(cli: Cli, stdout_is_terminal: bool) -> Result<RunOutput, StrictCheckError> {
+    if let Some(direct) = dispatch_direct_command(&cli.command)? {
+        return Ok(direct);
+    }
+
     let format = cli.format.unwrap_or(if stdout_is_terminal {
         OutputFormat::Text
     } else {
         OutputFormat::Json
     });
+    let report = dispatch_report_command(&cli.command)?;
+    let exit_code = if matches!(report.status, Status::Pass) {
+        0
+    } else {
+        1
+    };
+    let stdout = render_report(&report, format)?;
 
-    match &cli.command {
+    Ok(RunOutput {
+        stdout,
+        stderr: String::new(),
+        exit_code,
+    })
+}
+
+fn dispatch_direct_command(command: &Command) -> Result<Option<RunOutput>, StrictCheckError> {
+    match command {
         Command::Hook { role, tool, record } => {
             let cwd = env::current_dir()?;
-            return Ok(hook::run_hook(&cwd, *role, *tool, record.as_deref()));
+            Ok(Some(hook::run_hook(&cwd, *role, *tool, record.as_deref())))
         }
         Command::Fast { hook: true, tool } => {
             let cwd = env::current_dir()?;
-            return Ok(fast::run_fast_hook(&cwd, *tool));
+            Ok(Some(fast::run_fast_hook(&cwd, *tool)))
         }
         Command::Run {
             role,
@@ -66,7 +90,9 @@ pub fn run(cli: Cli, stdout_is_terminal: bool) -> Result<RunOutput, StrictCheckE
             command,
         } => {
             let cwd = env::current_dir()?;
-            return Ok(container::run_container(&cwd, *role, *engine, command));
+            Ok(Some(container::run_container(
+                &cwd, *role, *engine, command,
+            )))
         }
         Command::Init { .. }
         | Command::Fast {
@@ -76,65 +102,39 @@ pub fn run(cli: Cli, stdout_is_terminal: bool) -> Result<RunOutput, StrictCheckE
         | Command::Lock
         | Command::Add { .. }
         | Command::Verify { .. }
-        | Command::Explain { .. } => {}
+        | Command::Explain { .. } => Ok(None),
     }
+}
 
-    let report = match &cli.command {
-        Command::Init { agents } => {
-            let cwd = env::current_dir()?;
-            init::run_init(&cwd, agents.as_deref())
-        }
+fn dispatch_report_command(command: &Command) -> Result<Report, StrictCheckError> {
+    match command {
+        Command::Init { agents } => Ok(init::run_init(&env::current_dir()?, agents.as_deref())),
         Command::Fast {
             hook: false,
             tool: _,
-        } => {
-            let cwd = env::current_dir()?;
-            fast::run_fast(&cwd)
-        }
-        Command::Lock => {
-            let cwd = env::current_dir()?;
-            lock::run_lock(&cwd)
-        }
+        } => Ok(fast::run_fast(&env::current_dir()?)),
+        Command::Lock => Ok(lock::run_lock(&env::current_dir()?)),
         Command::Add { crate_name, dev } => {
-            let cwd = env::current_dir()?;
-            add_crate::run_add(&cwd, crate_name, *dev)
+            Ok(add_crate::run_add(&env::current_dir()?, crate_name, *dev))
         }
-        Command::Verify { base, ci } => {
-            let cwd = env::current_dir()?;
-            verify::run_verify(&cwd, base, *ci)
-        }
-        Command::Explain { rule_id } => explain::run_explain(rule_id),
+        Command::Verify { base, ci } => Ok(verify::run_verify(&env::current_dir()?, base, *ci)),
+        Command::Explain { rule_id } => Ok(explain::run_explain(rule_id)),
         Command::Fast {
             hook: true,
             tool: _,
         }
         | Command::Hook { .. }
-        | Command::Run { .. } => {
-            // Unreachable due to early return above.
-            explain::run_explain("SR-UNKNOWN")
-        }
-    };
+        | Command::Run { .. } => Ok(explain::run_explain("SR-UNKNOWN")),
+    }
+}
 
-    let exit_code = if matches!(report.status, Status::Pass) {
-        0
-    } else {
-        1
-    };
-
-    let stdout = match format {
-        OutputFormat::Json => format!("{}\n", report.render_json()?),
-        OutputFormat::Text => {
-            if let Some(receipt) = &report.receipt {
-                receipt.render_text()
-            } else {
-                report.render_text()
-            }
-        }
-    };
-
-    Ok(RunOutput {
-        stdout,
-        stderr: String::new(),
-        exit_code,
-    })
+fn render_report(report: &Report, format: OutputFormat) -> Result<String, StrictCheckError> {
+    match format {
+        OutputFormat::Json => Ok(format!("{}\n", report.render_json()?)),
+        OutputFormat::Text => Ok(if let Some(receipt) = &report.receipt {
+            receipt.render_text()
+        } else {
+            report.render_text()
+        }),
+    }
 }

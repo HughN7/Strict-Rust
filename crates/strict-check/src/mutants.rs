@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
@@ -8,6 +8,15 @@ use crate::config::{LockFile, StrictRustConfig};
 use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 use crate::review::ReviewFile;
+
+pub struct MutationRequest<'a> {
+    pub root: &'a Path,
+    pub base: &'a str,
+    pub env: &'a ScrubbedEnv,
+    pub config: &'a StrictRustConfig,
+    pub lock_doc: &'a LockFile,
+    pub review_doc: Option<&'a ReviewFile>,
+}
 
 #[derive(Debug, Clone)]
 pub struct MutationSummary {
@@ -63,290 +72,95 @@ struct MutantsConfigToml {
     exclude_re: Vec<String>,
 }
 
+struct Tally {
+    killed: usize,
+    equivalent: usize,
+    unresolved: usize,
+}
+
 #[must_use]
-pub fn run_mutation_gate(
-    root: &Path,
-    base: &str,
-    env: &ScrubbedEnv,
-    config: &StrictRustConfig,
-    lock_doc: &LockFile,
-    review_doc: Option<&ReviewFile>,
-) -> MutationSummary {
+pub fn run_mutation_gate(req: &MutationRequest<'_>) -> MutationSummary {
     let mut findings = Vec::new();
-    let Some(diff) = collect_src_diff(root, base, env) else {
-        return MutationSummary {
-            ran: false,
-            found: 0,
-            killed: 0,
-            equivalent: 0,
-            unresolved: 0,
-            findings,
-        };
+    let Some(diff) = collect_src_diff(req.root, req.base, req.env) else {
+        return empty_summary(false, findings);
     };
     if diff.trim().is_empty() {
-        return MutationSummary {
-            ran: false,
-            found: 0,
+        return empty_summary(false, findings);
+    }
+
+    let Some(mutants_out_dir) = prepare_diff_file(req.root, &diff, &mut findings) else {
+        return empty_summary(false, findings);
+    };
+
+    let Some(outcomes) = invoke_cargo_mutants(req, &mutants_out_dir, &mut findings) else {
+        return empty_summary(true, findings);
+    };
+
+    let config_excludes = load_mutants_excludes(req.root);
+    let mut outcome_ctx = OutcomeCtx {
+        config_excludes: &config_excludes,
+        review_doc: req.review_doc,
+        tally: Tally {
             killed: 0,
             equivalent: 0,
             unresolved: 0,
-            findings,
-        };
-    }
-
-    let out_dir = root.join("target").join("strict-rust");
-    if let Err(err) = fs::create_dir_all(&out_dir) {
-        findings.push(Finding::error(
-            "SR-M-NONE",
-            Some(String::from("target/strict-rust")),
-            None,
-            None,
-            format!("failed to create target/strict-rust directory: {err}"),
-            "check write permissions on target/",
-        ));
-        return MutationSummary {
-            ran: false,
-            found: 0,
-            killed: 0,
-            equivalent: 0,
-            unresolved: 0,
-            findings,
-        };
-    }
-
-    let diff_path = out_dir.join("sr.diff");
-    if let Err(err) = fs::write(&diff_path, &diff) {
-        findings.push(Finding::error(
-            "SR-M-NONE",
-            Some(String::from("target/strict-rust/sr.diff")),
-            None,
-            None,
-            format!("failed to write mutation diff: {err}"),
-            "check write permissions on target/strict-rust/sr.diff",
-        ));
-        return MutationSummary {
-            ran: false,
-            found: 0,
-            killed: 0,
-            equivalent: 0,
-            unresolved: 0,
-            findings,
-        };
-    }
-
-    // Clear previous mutants.out so stale outcomes are never read.
-    let mutants_out_dir = out_dir.join("mutants.out");
-    if mutants_out_dir.exists() {
-        let _remove_res = fs::remove_dir_all(&mutants_out_dir);
-    }
-
-    let filterset = build_nextest_filterset(&lock_doc.tests.names);
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).args([
-        "mutants",
-        "--in-diff",
-        "target/strict-rust/sr.diff",
-        "--test-tool",
-        "nextest",
-        "--timeout",
-        "60",
-        "--no-shuffle",
-        "-o",
-        "target/strict-rust",
-    ]);
-    if !filterset.is_empty() {
-        cmd.args(["--", "-E", &filterset]);
-    }
-    env.apply_to_command(&mut cmd);
-
-    let output = match cmd.output() {
-        Ok(out) => out,
-        Err(err) => {
-            findings.push(Finding::error(
-                "SR-M-SURVIVOR",
-                None,
-                None,
-                None,
-                format!("failed to invoke cargo mutants: {err}"),
-                "install cargo-mutants: cargo install --locked cargo-mutants",
-            ));
-            return MutationSummary {
-                ran: true,
-                found: 0,
-                killed: 0,
-                equivalent: 0,
-                unresolved: 0,
-                findings,
-            };
-        }
+        },
+        findings: &mut findings,
     };
-
-    let outcomes_path = mutants_out_dir.join("outcomes.json");
-    let outcomes_text = match fs::read_to_string(&outcomes_path) {
-        Ok(t) => t,
-        Err(_) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let snippet: String = format!("{stderr}\n{stdout}").trim().chars().take(600).collect();
-            findings.push(Finding::error(
-                "SR-M-NONE",
-                Some(String::from("target/strict-rust/mutants.out/outcomes.json")),
-                None,
-                None,
-                format!("cargo mutants did not produce outcomes.json: {snippet}"),
-                "ensure cargo-mutants and cargo-nextest are installed and tests compile",
-            ));
-            return MutationSummary {
-                ran: true,
-                found: 0,
-                killed: 0,
-                equivalent: 0,
-                unresolved: 0,
-                findings,
-            };
-        }
-    };
-
-    let outcomes: OutcomesFile = match serde_json::from_str(&outcomes_text) {
-        Ok(o) => o,
-        Err(err) => {
-            findings.push(Finding::error(
-                "SR-M-NONE",
-                Some(String::from("target/strict-rust/mutants.out/outcomes.json")),
-                None,
-                None,
-                format!("failed to parse cargo-mutants outcomes.json: {err}"),
-                "inspect target/strict-rust/mutants.out/outcomes.json",
-            ));
-            return MutationSummary {
-                ran: true,
-                found: 0,
-                killed: 0,
-                equivalent: 0,
-                unresolved: 0,
-                findings,
-            };
-        }
-    };
-
-    let config_excludes = load_mutants_excludes(root);
-    let mut killed: usize = 0;
-    let mut equivalent: usize = 0;
-    let mut unresolved: usize = 0;
-
     for outcome in outcomes.outcomes {
-        let Some(mutant_val) = outcome.scenario.get("Mutant") else {
-            continue;
-        };
-        let Ok(mutant) = serde_json::from_value::<MutantInfo>(mutant_val.clone()) else {
-            continue;
-        };
-        let file = mutant.file.replace('\\', "/");
-        let line = mutant.span.as_ref().map(|s| s.start.line);
-        let col = mutant.span.as_ref().map(|s| s.start.column);
-        let fn_name = mutant
-            .function
-            .as_ref()
-            .map_or("", |f| f.function_name.as_str());
-        let desc = if fn_name.is_empty() {
-            mutant.replacement.clone()
-        } else {
-            format!("in {fn_name}: {}", mutant.replacement)
-        };
-
-        match outcome.summary.as_str() {
-            "CaughtMutant" => killed = killed.saturating_add(1),
-            "MissedMutant" => {
-                if is_approved_equivalent(&desc, &mutant.replacement, &config_excludes, review_doc)
-                {
-                    equivalent = equivalent.saturating_add(1);
-                } else {
-                    unresolved = unresolved.saturating_add(1);
-                    findings.push(Finding::error(
-                        "SR-M-SURVIVOR",
-                        Some(file),
-                        line,
-                        col,
-                        format!("surviving mutant: {desc}"),
-                        "strengthen locked tests (via Verifier + Test-reviewer + human lock) to kill this mutant",
-                    ));
-                }
-            }
-            "Timeout" => {
-                unresolved = unresolved.saturating_add(1);
-                findings.push(Finding::error(
-                    "SR-M-SURVIVOR",
-                    Some(file),
-                    line,
-                    col,
-                    format!("mutant timed out before being killed: {desc}"),
-                    "investigate the timeout or tighten the test suite",
-                ));
-            }
-            "Unviable" => {}
-            _ => {
-                unresolved = unresolved.saturating_add(1);
-                findings.push(Finding::error(
-                    "SR-M-SURVIVOR",
-                    Some(file),
-                    line,
-                    col,
-                    format!("unresolved mutant ({}): {desc}", outcome.summary),
-                    "inspect target/strict-rust/mutants.out for details",
-                ));
-            }
-        }
+        record_mutant_outcome(&mut outcome_ctx, outcome);
     }
-
-    let found = killed
-        .saturating_add(equivalent)
-        .saturating_add(unresolved);
+    let tally = outcome_ctx.tally;
+    let found = tally
+        .killed
+        .saturating_add(tally.equivalent)
+        .saturating_add(tally.unresolved);
 
     if found == 0 && diff_has_code_lines(&diff) {
-        findings.push(Finding::error(
-            "SR-M-NONE",
-            Some(String::from("target/strict-rust/sr.diff")),
-            None,
-            None,
-            "src/ changed, but cargo-mutants found zero mutants",
-            "ensure changed implementation code is reachable and not excluded from mutation testing",
-        ));
+        findings.push(
+            Finding::error(
+                "SR-M-NONE",
+                "src/ changed, but cargo-mutants found zero mutants",
+                "ensure changed implementation code is reachable and not excluded from mutation testing",
+            )
+            .with_file("target/strict-rust/sr.diff"),
+        );
     }
 
-    let denom = found.saturating_sub(equivalent);
-    if denom > 0 {
-        let score = f64::from(u32::try_from(killed).unwrap_or(u32::MAX))
-            / f64::from(u32::try_from(denom).unwrap_or(1));
-        if score < config.mutation.score_soft_floor {
-            let pct = (score * 100.0).round();
-            let floor_pct = (config.mutation.score_soft_floor * 100.0).round();
-            findings.push(Finding::warn(
-                "SR-M-SCORE",
-                None,
-                None,
-                None,
-                format!("mutation score {pct:.0}% is below soft floor {floor_pct:.0}%"),
-                "add stronger behaviour and property tests to improve mutation score",
-            ));
-        }
-    }
+    check_mutation_score(
+        tally.killed,
+        found.saturating_sub(tally.equivalent),
+        req.config.mutation.score_soft_floor,
+        &mut findings,
+    );
 
     MutationSummary {
         ran: true,
         found,
-        killed,
-        equivalent,
-        unresolved,
+        killed: tally.killed,
+        equivalent: tally.equivalent,
+        unresolved: tally.unresolved,
+        findings,
+    }
+}
+
+fn empty_summary(ran: bool, findings: Vec<Finding>) -> MutationSummary {
+    MutationSummary {
+        ran,
+        found: 0,
+        killed: 0,
+        equivalent: 0,
+        unresolved: 0,
         findings,
     }
 }
 
 fn collect_src_diff(root: &Path, base: &str, env: &ScrubbedEnv) -> Option<String> {
     let range = format!("{base}...HEAD");
-    if let Some(d) = run_git_diff(root, env, &range)
-        && !d.trim().is_empty()
+    if let Some(diff) = run_git_diff(root, env, &range)
+        && !diff.trim().is_empty()
     {
-        return Some(d);
+        return Some(diff);
     }
     run_git_diff(root, env, base)
 }
@@ -366,6 +180,104 @@ fn run_git_diff(root: &Path, env: &ScrubbedEnv, rev: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn prepare_diff_file(root: &Path, diff: &str, findings: &mut Vec<Finding>) -> Option<PathBuf> {
+    let out_dir = root.join("target").join("strict-rust");
+    if let Err(err) = fs::create_dir_all(&out_dir) {
+        findings.push(
+            Finding::error(
+                "SR-M-NONE",
+                format!("failed to create target/strict-rust directory: {err}"),
+                "check write permissions on target/",
+            )
+            .with_file("target/strict-rust"),
+        );
+        return None;
+    }
+
+    let diff_path = out_dir.join("sr.diff");
+    if let Err(err) = fs::write(&diff_path, diff) {
+        findings.push(
+            Finding::error(
+                "SR-M-NONE",
+                format!("failed to write mutation diff: {err}"),
+                "check write permissions on target/strict-rust/sr.diff",
+            )
+            .with_file("target/strict-rust/sr.diff"),
+        );
+        return None;
+    }
+
+    // Clear previous mutants.out so stale outcomes are never read.
+    let mutants_out_dir = out_dir.join("mutants.out");
+    if mutants_out_dir.exists() {
+        let _remove_res = fs::remove_dir_all(&mutants_out_dir);
+    }
+    Some(mutants_out_dir)
+}
+
+fn invoke_cargo_mutants(
+    req: &MutationRequest<'_>,
+    mutants_out_dir: &Path,
+    findings: &mut Vec<Finding>,
+) -> Option<OutcomesFile> {
+    let filterset = build_nextest_filterset(&req.lock_doc.tests.names);
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(req.root).args([
+        "mutants", "--in-diff", "target/strict-rust/sr.diff", "--test-tool", "nextest",
+        "--timeout", "60", "--no-shuffle", "-o", "target/strict-rust",
+    ]);
+    if !filterset.is_empty() {
+        cmd.args(["--", "-E", &filterset]);
+    }
+    req.env.apply_to_command(&mut cmd);
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            findings.push(Finding::error(
+                "SR-M-SURVIVOR",
+                format!("failed to invoke cargo mutants: {err}"),
+                "install cargo-mutants: cargo install --locked cargo-mutants",
+            ));
+            return None;
+        }
+    };
+
+    let outcomes_path = mutants_out_dir.join("outcomes.json");
+    let outcomes_text = match fs::read_to_string(&outcomes_path) {
+        Ok(text) => text,
+        Err(_) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let snippet: String = format!("{stderr}\n{stdout}").trim().chars().take(600).collect();
+            findings.push(
+                Finding::error(
+                    "SR-M-NONE",
+                    format!("cargo mutants did not produce outcomes.json: {snippet}"),
+                    "ensure cargo-mutants and cargo-nextest are installed and tests compile",
+                )
+                .with_file("target/strict-rust/mutants.out/outcomes.json"),
+            );
+            return None;
+        }
+    };
+
+    match serde_json::from_str::<OutcomesFile>(&outcomes_text) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            findings.push(
+                Finding::error(
+                    "SR-M-NONE",
+                    format!("failed to parse cargo-mutants outcomes.json: {err}"),
+                    "inspect target/strict-rust/mutants.out/outcomes.json",
+                )
+                .with_file("target/strict-rust/mutants.out/outcomes.json"),
+            );
+            None
+        }
+    }
 }
 
 #[must_use]
@@ -392,6 +304,56 @@ fn load_mutants_excludes(root: &Path) -> Vec<String> {
     parsed.exclude_re
 }
 
+struct OutcomeCtx<'a> {
+    config_excludes: &'a [String],
+    review_doc: Option<&'a ReviewFile>,
+    tally: Tally,
+    findings: &'a mut Vec<Finding>,
+}
+
+fn record_mutant_outcome(ctx: &mut OutcomeCtx<'_>, outcome: MutantOutcome) {
+    let Some(mutant_val) = outcome.scenario.get("Mutant") else {
+        return;
+    };
+    let Ok(mutant) = serde_json::from_value::<MutantInfo>(mutant_val.clone()) else {
+        return;
+    };
+    let file = mutant.file.replace('\\', "/");
+    let line = mutant.span.as_ref().map(|span| span.start.line);
+    let col = mutant.span.as_ref().map(|span| span.start.column);
+    let fn_name = mutant
+        .function
+        .as_ref()
+        .map_or("", |func| func.function_name.as_str());
+    let desc = if fn_name.is_empty() {
+        mutant.replacement.clone()
+    } else {
+        format!("in {fn_name}: {}", mutant.replacement)
+    };
+
+    match outcome.summary.as_str() {
+        "CaughtMutant" => ctx.tally.killed = ctx.tally.killed.saturating_add(1),
+        "MissedMutant"
+            if is_approved_equivalent(&desc, &mutant.replacement, ctx.config_excludes, ctx.review_doc) =>
+        {
+            ctx.tally.equivalent = ctx.tally.equivalent.saturating_add(1);
+        }
+        "MissedMutant" => {
+            ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
+            ctx.findings.push(Finding::error("SR-M-SURVIVOR", format!("surviving mutant: {desc}"), "strengthen locked tests (via Verifier + Test-reviewer + human lock) to kill this mutant").with_file(file).with_span(line, col));
+        }
+        "Timeout" => {
+            ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
+            ctx.findings.push(Finding::error("SR-M-SURVIVOR", format!("mutant timed out before being killed: {desc}"), "investigate the timeout or tighten the test suite").with_file(file).with_span(line, col));
+        }
+        "Unviable" => {}
+        _ => {
+            ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
+            ctx.findings.push(Finding::error("SR-M-SURVIVOR", format!("unresolved mutant ({}): {desc}", outcome.summary), "inspect target/strict-rust/mutants.out for details").with_file(file).with_span(line, col));
+        }
+    }
+}
+
 fn is_approved_equivalent(
     desc: &str,
     replacement: &str,
@@ -402,7 +364,9 @@ fn is_approved_equivalent(
         return false;
     };
     let in_review = review.equivalent_mutants.iter().any(|eq| {
-        desc.contains(&eq.mutant) || replacement.contains(&eq.mutant) || eq.mutant.contains(replacement)
+        desc.contains(&eq.mutant)
+            || replacement.contains(&eq.mutant)
+            || eq.mutant.contains(replacement)
     });
     let in_config = config_excludes
         .iter()
@@ -415,11 +379,35 @@ fn diff_has_code_lines(diff: &str) -> bool {
         if let Some(added) = line.strip_prefix('+')
             && !added.starts_with("++")
         {
-            let t = added.trim();
-            return !t.is_empty() && !t.starts_with("//");
+            let trimmed = added.trim();
+            return !trimmed.is_empty() && !trimmed.starts_with("//");
         }
         false
     })
+}
+
+fn check_mutation_score(killed: usize, denom: usize, soft_floor: f64, findings: &mut Vec<Finding>) {
+    if denom == 0 {
+        return;
+    }
+    let (Ok(killed_u32), Ok(denom_u32)) = (u32::try_from(killed), u32::try_from(denom)) else {
+        findings.push(Finding::warn(
+            "SR-M-SCORE",
+            "mutant count exceeded u32 range; mutation score omitted",
+            "inspect target/strict-rust/mutants.out for details",
+        ));
+        return;
+    };
+    let score = f64::from(killed_u32) / f64::from(denom_u32);
+    if score < soft_floor {
+        let pct = (score * 100.0).round();
+        let floor_pct = (soft_floor * 100.0).round();
+        findings.push(Finding::warn(
+            "SR-M-SCORE",
+            format!("mutation score {pct:.0}% is below soft floor {floor_pct:.0}%"),
+            "add stronger behaviour and property tests to improve mutation score",
+        ));
+    }
 }
 
 #[cfg(test)]

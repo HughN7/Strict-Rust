@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use globset::{Glob, GlobSetBuilder};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
@@ -102,6 +102,12 @@ pub struct ToolchainSection {
     pub channel: String,
 }
 
+struct WorkspaceGlobs {
+    member_patterns: Vec<String>,
+    include_set: GlobSet,
+    exclude_set: GlobSet,
+}
+
 pub fn load_config(root: &Path) -> Result<StrictRustConfig, StrictCheckError> {
     let path = root.join("strict-rust.toml");
     let content = fs::read_to_string(&path).map_err(|err| {
@@ -141,26 +147,6 @@ pub fn load_waivers(root: &Path) -> Result<Vec<Waiver>, StrictCheckError> {
     Ok(parsed.waiver)
 }
 
-#[must_use]
-pub fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?;
-    let raw = rel.to_string_lossy().replace('\\', "/");
-    Some(raw)
-}
-
-#[must_use]
-pub fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut iter = bytes.iter().copied().peekable();
-    while let Some(byte) = iter.next() {
-        if byte == b'\r' && iter.peek() == Some(&b'\n') {
-            continue;
-        }
-        out.push(byte);
-    }
-    out
-}
-
 pub fn sha256_file_normalized(path: &Path) -> Result<String, io::Error> {
     let bytes = fs::read(path)?;
     Ok(sha256_bytes_normalized(&bytes))
@@ -187,20 +173,26 @@ pub fn sha256_bytes_normalized(bytes: &[u8]) -> String {
 }
 
 #[must_use]
+pub fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut iter = bytes.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        if byte == b'\r' && iter.peek() == Some(&b'\n') {
+            continue;
+        }
+        out.push(byte);
+    }
+    out
+}
+
+#[must_use]
 pub fn today_utc_ymd() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    unix_secs_to_ymd(secs)
+    unix_secs_to_ymd(current_unix_secs())
 }
 
 #[must_use]
 pub fn utc_iso8601_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = current_unix_secs();
     let ymd = unix_secs_to_ymd(secs);
     let day_secs = secs % 86_400;
     let hour = day_secs / 3_600;
@@ -209,40 +201,62 @@ pub fn utc_iso8601_now() -> String {
     format!("{ymd}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+fn current_unix_secs() -> u64 {
+    let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return 0;
+    };
+    duration.as_secs()
+}
+
 #[must_use]
 pub fn unix_secs_to_ymd(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let Ok(days) = i64::try_from(secs / 86_400) else {
+        return String::from("1970-01-01");
+    };
     // Howard Hinnant's civil_from_days algorithm using checked integer math.
-    let z = days.saturating_add(719_468);
-    let era = if z >= 0 { z } else { z.saturating_sub(146_096) } / 146_097;
-    let doe = z.saturating_sub(era.saturating_mul(146_097));
+    let shifted_days = days.saturating_add(719_468);
+    let era = if shifted_days >= 0 {
+        shifted_days
+    } else {
+        shifted_days.saturating_sub(146_096)
+    } / 146_097;
+    let doe = shifted_days.saturating_sub(era.saturating_mul(146_097));
     let yoe = doe
         .saturating_sub(doe / 1_460)
         .saturating_add(doe / 36_524)
         .saturating_sub(doe / 146_096)
         / 365;
-    let y = yoe.saturating_add(era.saturating_mul(400));
+    let year_base = yoe.saturating_add(era.saturating_mul(400));
     let doy = doe.saturating_sub(
         yoe.saturating_mul(365)
             .saturating_add(yoe / 4)
             .saturating_sub(yoe / 100),
     );
     let mp = doy.saturating_mul(5).saturating_add(2) / 153;
-    let d = doy
+    let day = doy
         .saturating_sub(mp.saturating_mul(153).saturating_add(2) / 5)
         .saturating_add(1);
-    let m = if mp < 10 {
+    let month = if mp < 10 {
         mp.saturating_add(3)
     } else {
         mp.saturating_sub(9)
     };
-    let year = if m <= 2 { y.saturating_add(1) } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
+    let year = if month <= 2 {
+        year_base.saturating_add(1)
+    } else {
+        year_base
+    };
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[must_use]
-pub fn is_valid_ymd(s: &str) -> bool {
-    let mut parts = s.split('-');
+pub fn is_unexpired(expires: &str, today: &str) -> bool {
+    is_valid_ymd(expires) && is_valid_ymd(today) && today < expires
+}
+
+#[must_use]
+pub fn is_valid_ymd(text: &str) -> bool {
+    let mut parts = text.split('-');
     let (Some(year), Some(month), Some(day), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
@@ -251,24 +265,19 @@ pub fn is_valid_ymd(s: &str) -> bool {
     if year.len() != 4 || month.len() != 2 || day.len() != 2 {
         return false;
     }
-    if !year.bytes().all(|b| b.is_ascii_digit())
-        || !month.bytes().all(|b| b.is_ascii_digit())
-        || !day.bytes().all(|b| b.is_ascii_digit())
+    if !year.bytes().all(|byte| byte.is_ascii_digit())
+        || !month.bytes().all(|byte| byte.is_ascii_digit())
+        || !day.bytes().all(|byte| byte.is_ascii_digit())
     {
         return false;
     }
-    let Ok(m) = month.parse::<u32>() else {
+    let Ok(month_num) = month.parse::<u32>() else {
         return false;
     };
-    let Ok(d) = day.parse::<u32>() else {
+    let Ok(day_num) = day.parse::<u32>() else {
         return false;
     };
-    (1..=12).contains(&m) && (1..=31).contains(&d)
-}
-
-#[must_use]
-pub fn is_unexpired(expires: &str, today: &str) -> bool {
-    is_valid_ymd(expires) && is_valid_ymd(today) && today < expires
+    (1..=12).contains(&month_num) && (1..=31).contains(&day_num)
 }
 
 pub fn discover_workspace_members(root: &Path) -> Result<Vec<PathBuf>, StrictCheckError> {
@@ -277,67 +286,67 @@ pub fn discover_workspace_members(root: &Path) -> Result<Vec<PathBuf>, StrictChe
     let value: toml::Value = toml::from_str(&content)
         .map_err(|err| StrictCheckError::Config(format!("failed to parse Cargo.toml: {err}")))?;
 
-    let mut member_patterns = Vec::new();
-    let mut exclude_patterns = Vec::new();
-
-    if let Some(ws) = value.get("workspace").and_then(toml::Value::as_table) {
-        if let Some(members) = ws.get("members").and_then(toml::Value::as_array) {
-            for item in members {
-                if let Some(pat) = item.as_str() {
-                    member_patterns.push(pat.to_owned());
-                }
-            }
-        }
-        if let Some(excludes) = ws.get("exclude").and_then(toml::Value::as_array) {
-            for item in excludes {
-                if let Some(pat) = item.as_str() {
-                    exclude_patterns.push(pat.to_owned());
-                }
-            }
-        }
-    }
-
-    let mut result = BTreeSet::new();
+    let member_patterns = parse_workspace_globs(&value, "members");
     if member_patterns.is_empty() {
+        let mut single = Vec::new();
         if value.get("package").is_some() {
-            result.insert(root.to_path_buf());
+            single.push(root.to_path_buf());
         }
-        return Ok(result.into_iter().collect());
+        return Ok(single);
     }
 
-    let mut inc_builder = GlobSetBuilder::new();
-    for pat in &member_patterns {
-        let glob = Glob::new(pat).map_err(|err| {
-            StrictCheckError::Config(format!("invalid workspace member glob `{pat}`: {err}"))
+    let exclude_patterns = parse_workspace_globs(&value, "exclude");
+    let include_set = compile_globset(&member_patterns, "member")?;
+    let exclude_set = compile_globset(&exclude_patterns, "exclude")?;
+    let globs = WorkspaceGlobs {
+        member_patterns,
+        include_set,
+        exclude_set,
+    };
+    Ok(collect_matching_members(root, &globs))
+}
+
+fn parse_workspace_globs(value: &toml::Value, key: &str) -> Vec<String> {
+    let Some(entries) = value
+        .get("workspace")
+        .and_then(|workspace| workspace.get(key))
+        .and_then(toml::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, StrictCheckError> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let glob = Glob::new(pattern).map_err(|err| {
+            StrictCheckError::Config(format!("invalid workspace {label} glob `{pattern}`: {err}"))
         })?;
-        let _ = inc_builder.add(glob);
+        let _ = builder.add(glob);
     }
-    let inc_set = inc_builder
+    builder
         .build()
-        .map_err(|err| StrictCheckError::Config(format!("invalid member globset: {err}")))?;
+        .map_err(|err| StrictCheckError::Config(format!("invalid {label} globset: {err}")))
+}
 
-    let mut exc_builder = GlobSetBuilder::new();
-    for pat in &exclude_patterns {
-        let glob = Glob::new(pat).map_err(|err| {
-            StrictCheckError::Config(format!("invalid workspace exclude glob `{pat}`: {err}"))
-        })?;
-        let _ = exc_builder.add(glob);
-    }
-    let exc_set = exc_builder
-        .build()
-        .map_err(|err| StrictCheckError::Config(format!("invalid exclude globset: {err}")))?;
-
-    for entry in WalkDir::new(root)
+fn collect_matching_members(root: &Path, globs: &WorkspaceGlobs) -> Vec<PathBuf> {
+    let mut members = BTreeSet::new();
+    let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
             name != ".git" && name != "target"
-        })
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
+        });
+
+    for entry_result in walker {
+        let Ok(entry) = entry_result else {
+            continue;
         };
         if !entry.file_type().is_dir() {
             continue;
@@ -346,21 +355,29 @@ pub fn discover_workspace_members(root: &Path) -> Result<Vec<PathBuf>, StrictChe
         if !path.join("Cargo.toml").is_file() {
             continue;
         }
-        if path == root {
-            if member_patterns.iter().any(|p| p == ".") {
-                result.insert(path.to_path_buf());
-            }
+        if path == root && globs.member_patterns.iter().any(|pattern| pattern == ".") {
+            members.insert(path.to_path_buf());
             continue;
         }
-        if let Some(rel) = normalize_rel_path(root, path)
-            && inc_set.is_match(&rel)
-            && !exc_set.is_match(&rel)
-        {
-            result.insert(path.to_path_buf());
+        if path == root {
+            continue;
+        }
+        let Some(rel) = normalize_rel_path(root, path) else {
+            continue;
+        };
+        if globs.include_set.is_match(&rel) && !globs.exclude_set.is_match(&rel) {
+            members.insert(path.to_path_buf());
         }
     }
 
-    Ok(result.into_iter().collect())
+    members.into_iter().collect()
+}
+
+#[must_use]
+pub fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let raw = rel.to_string_lossy().replace('\\', "/");
+    Some(raw)
 }
 
 #[cfg(test)]

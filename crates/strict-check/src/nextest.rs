@@ -57,11 +57,13 @@ pub fn list_tests(root: &Path, env: &ScrubbedEnv) -> Result<Vec<String>, StrictC
 
     let mut names = BTreeSet::new();
     for suite in parsed.rust_suites.into_values() {
-        for (case_name, meta) in suite.testcases {
-            if !meta.ignored {
-                names.insert(format!("{}::{case_name}", suite.binary_name));
-            }
-        }
+        let binary_name = suite.binary_name;
+        let active = suite
+            .testcases
+            .into_iter()
+            .filter(|(_, meta)| !meta.ignored)
+            .map(|(case_name, _)| format!("{binary_name}::{case_name}"));
+        names.extend(active);
     }
 
     Ok(names.into_iter().collect())
@@ -78,9 +80,6 @@ pub fn run_nextest(root: &Path, env: &ScrubbedEnv) -> Vec<Finding> {
         Err(err) => {
             return vec![Finding::error(
                 "SR-T-FAIL",
-                None,
-                None,
-                None,
                 format!("failed to invoke cargo nextest: {err}"),
                 "install cargo-nextest: cargo install --locked cargo-nextest",
             )];
@@ -98,9 +97,6 @@ pub fn run_nextest(root: &Path, env: &ScrubbedEnv) -> Vec<Finding> {
     if stderr.contains("no such command: `nextest`") || stderr.contains("no such subcommand") {
         return vec![Finding::error(
             "SR-T-FAIL",
-            None,
-            None,
-            None,
             "cargo-nextest is not installed or not on PATH",
             "install cargo-nextest: cargo install --locked cargo-nextest",
         )];
@@ -112,9 +108,6 @@ pub fn run_nextest(root: &Path, env: &ScrubbedEnv) -> Vec<Finding> {
         if trimmed.contains("FAIL [") {
             findings.push(Finding::error(
                 "SR-T-FAIL",
-                None,
-                None,
-                None,
                 format!("test failed: {trimmed}"),
                 "fix the implementation so the failing test passes (do not edit locked tests)",
             ));
@@ -125,9 +118,6 @@ pub fn run_nextest(root: &Path, env: &ScrubbedEnv) -> Vec<Finding> {
         let snippet: String = combined.trim().chars().take(500).collect();
         findings.push(Finding::error(
             "SR-T-FAIL",
-            None,
-            None,
-            None,
             format!("cargo nextest failed: {snippet}"),
             "fix the failing tests or inspect nextest output",
         ));

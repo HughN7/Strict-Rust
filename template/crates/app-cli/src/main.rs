@@ -18,19 +18,14 @@ enum Command {
     Parse { input: String },
 }
 
-fn write_line(mut writer: impl Write, line: &str) -> Result<(), io::Error> {
-    writer.write_all(line.as_bytes())?;
-    writer.write_all(b"\n")
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
+    let outcome = match cli.command {
         Command::Add { a, b } => app_core::add(a, b),
         Command::Parse { input } => app_core::parse_count(&input),
     };
 
-    match result {
+    match outcome {
         Ok(value) => {
             if write_line(io::stdout().lock(), &value.to_string()).is_err() {
                 return ExitCode::FAILURE;
@@ -44,4 +39,9 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn write_line(mut writer: impl Write, line: &str) -> Result<(), io::Error> {
+    writer.write_all(line.as_bytes())?;
+    writer.write_all(b"\n")
 }
