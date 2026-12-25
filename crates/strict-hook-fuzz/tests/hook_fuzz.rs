@@ -132,11 +132,49 @@ fn fuzz_shell_commands_across_all_roles() -> FuzzResult {
     Ok(())
 }
 
+#[test]
+fn fuzz_grammar_aware_hook_json_payloads() -> FuzzResult {
+    let (tmp, _cfg) = setup_fixture()?;
+    let root = tmp.path();
+    let config = ProptestConfig::with_cases(128);
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    let strat = (
+        adversarial_path_strategy(),
+        shell_command_strategy(),
+        role_strategy(),
+    );
+    runner.run(&strat, |(bad_path, cmd, role)| {
+        let claude_multi = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"file_path\":\"crates/app-core/src/lib.rs\",\"edits\":[{{\"file_path\":\"{bad_path}\"}}]}}}}",
+        );
+        let claude_out = hook::evaluate_claude_hook(root, role, claude_multi.as_bytes());
+        prop_assert_eq!(claude_out.exit_code, 2);
+
+        let codex_mixed = format!(
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"crates/app-core/src/lib.rs\",\"path\":\"{bad_path}\"}}}}",
+        );
+        let codex_out = hook::evaluate_codex_hook(root, role, codex_mixed.as_bytes());
+        prop_assert_eq!(codex_out.exit_code, 2);
+
+        let agy_cmd = format!(
+            "{{\"toolCall\":{{\"id\":\"1\",\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"{cmd}\",\"command\":\"strict-check fast\"}}}}}}",
+        );
+        let agy_out = hook::evaluate_antigravity_hook(root, role, agy_cmd.as_bytes());
+        prop_assert_eq!(agy_out.exit_code, 0);
+        if cmd != "strict-check fast" {
+            prop_assert!(agy_out.stdout.contains("\"deny\""));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn verify_claude_bytes(root: &Path, role: Role, bytes: &[u8]) -> Result<(), TestCaseError> {
     let parsed = hook::parse_claude_paths(bytes);
     let out = hook::evaluate_claude_hook(root, role, bytes);
     prop_assert!(out.exit_code == 0 || out.exit_code == 2);
-    if parsed.is_err() {
+    let lossy = String::from_utf8_lossy(bytes);
+    if parsed.is_err() && !lossy.contains("\"Bash\"") {
         prop_assert_eq!(out.exit_code, 2);
     }
     Ok(())
@@ -265,6 +303,11 @@ fn adversarial_path_strategy() -> impl Strategy<Value = String> {
         Just(String::from("crates/app-core/src/lib.rs ")),
         Just(String::from("/etc/passwd")),
         Just(String::from("C:/Windows/System32/cmd.exe")),
+        Just(String::from("crates/app-core/src/.gitignore")),
+        Just(String::from(".GIT/config")),
+        Just(String::from("REVIEW/SPEC-001.JSON\u{200B}")),
+        Just(String::from("review/spec-001.json.")),
+        Just(String::from("CLIPPY.TOML")),
     ];
     let suffix = prop_oneof![
         Just(String::from("..")),
@@ -272,6 +315,7 @@ fn adversarial_path_strategy() -> impl Strategy<Value = String> {
         Just(String::from(":stream")),
         Just(String::from(".")),
         Just(String::from(" ")),
+        Just(String::from("/.gitignore")),
     ];
     let generated = ("[a-z0-9_]{1,8}", suffix)
         .prop_map(|(stem, suf)| format!("crates/app-core/src/{stem}{suf}"));
@@ -286,11 +330,18 @@ fn shell_command_strategy() -> impl Strategy<Value = String> {
         Just("git push origin main"),
         Just("cargo publish"),
         Just("python -c \"open('x','w')\""),
+        Just("python3 -Ic 'print(1)'"),
+        Just("perl -e 'print 1'"),
+        Just("sh -c 'id'"),
+        Just("rm -rf spec"),
         Just("node -e \"console.log(1)\""),
         Just("pwsh -Command echo"),
         Just("echo hi"),
         Just("cp a b"),
         Just("mv a b"),
+        Just("git diff --output=spec/behaviour.md"),
+        Just("cargo\\ check"),
+        Just("cargo check # tests"),
     ];
     let tail = prop_oneof![
         Just(""),
@@ -300,6 +351,7 @@ fn shell_command_strategy() -> impl Strategy<Value = String> {
         Just(" && ls"),
         Just(" ; id"),
         Just(" | cat"),
+        Just("\nrm -rf spec"),
         Just(" 2>&1"),
         Just(" strict-rust.toml"),
         Just(" .cargo/config.toml"),

@@ -59,12 +59,14 @@ impl ProofBackend {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SpecConfig {
     #[serde(default)]
     pub require_review: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct HardenedConfig {
     #[serde(default)]
     pub bolero_harnesses: Vec<String>,
@@ -77,6 +79,7 @@ pub struct HardenedConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProofConfig {
     #[serde(default = "default_proof_backend")]
     pub backend: String,
@@ -101,6 +104,7 @@ pub fn default_proof_backend() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrictRustConfig {
     pub schema: u32,
     pub assurance: String,
@@ -138,12 +142,14 @@ impl StrictRustConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MutationConfig {
     pub unresolved_survivors_max: u64,
     pub score_soft_floor: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PathsConfig {
     pub builder_writable: Vec<String>,
     pub builder_never: Vec<String>,
@@ -151,6 +157,7 @@ pub struct PathsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogConfig {
     #[serde(default)]
     pub runtime: Vec<String>,
@@ -161,18 +168,21 @@ pub struct CatalogConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
     #[serde(default)]
     pub enabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct WaiversFile {
     #[serde(default)]
     pub waiver: Vec<Waiver>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Waiver {
     pub id: String,
     pub file: String,

@@ -32,6 +32,8 @@ pub struct Receipt {
     pub min_publish_age_days: u64,
     pub declared_capabilities: String,
     pub assurance: String,
+    pub bolero_status: String,
+    pub no_panic_status: String,
     pub proof_backend: String,
     pub proof_status: String,
     pub proofs_checked: usize,
@@ -68,6 +70,7 @@ impl Receipt {
              {:<39}{} outside catalog, {} newer than {} days\n\
              {:<39}{}\n\
              {:<39}{}\n\
+             {:<39}bolero={}, no-panic={}\n\
              {:<39}{} ({}, {} checked, {} cheats)\n\
              {:<39}{}\n",
             self.verdict, self.mode, self.strict_check_version, self.base_ref,
@@ -81,6 +84,7 @@ impl Receipt {
             "New dependencies:", self.new_deps_outside_catalog, self.new_deps_too_new, self.min_publish_age_days,
             "Declared capabilities:", self.declared_capabilities,
             "Assurance tier:", self.assurance,
+            "Hardened gates:", self.bolero_status, self.no_panic_status,
             "Proof verification:", self.proof_backend, self.proof_status, self.proofs_checked, self.proof_cheats_found,
             "Not checked:", self.not_checked,
         );

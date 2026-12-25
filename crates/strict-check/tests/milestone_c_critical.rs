@@ -1005,6 +1005,9 @@ fn build_mock_cargo_bolero(exit_code: i32) -> Result<TempDir, Box<dyn std::error
         println!("cargo-bolero 0.13.0-mock");
         std::process::exit(0);
     }
+    if __EXIT__ == 0 {
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    }
     std::process::exit(__EXIT__);
 }
 "#;

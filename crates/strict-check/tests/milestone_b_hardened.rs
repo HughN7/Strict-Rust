@@ -667,6 +667,9 @@ fn build_mock_cargo_bolero(
         eprintln!("unexpected args: {args:?}");
         std::process::exit(2);
     }
+    if __EXIT__ == 0 {
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    }
     std::process::exit(__EXIT__);
 }
 "#;

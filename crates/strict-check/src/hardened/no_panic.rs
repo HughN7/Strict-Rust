@@ -3,18 +3,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use syn::Attribute;
-use syn::visit::{self, Visit};
 use walkdir::WalkDir;
 
-use crate::config::StrictRustConfig;
 use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 use crate::scanner::span_pos;
 
+use super::no_panic_ast::{count_eligible_no_panic_fns, validate_release_profiles};
 use super::{
-    MemberPackage, collect_rs_includes, display_rel_path, has_cfg_test_attr, insert_canon_unique,
-    is_test_rs_path, item_attrs, path_segments_string, resolve_include_target, truncate_snippet,
+    CRATES_IO_SOURCE, HardenedGateReq, MemberPackage, collect_rs_includes, display_rel_path,
+    insert_canon_unique, is_test_rs_path, lock_package_source, resolve_include_target,
+    truncate_snippet,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +33,7 @@ struct NoPanicScanState<'a> {
     visited: BTreeSet<PathBuf>,
     queue: VecDeque<PathBuf>,
     no_panic_count: usize,
+    is_bin_only: bool,
     aliases: &'a BTreeSet<String>,
     findings: &'a mut Vec<Finding>,
 }
@@ -44,44 +44,49 @@ struct ReleaseBuildCtx<'a> {
     findings: &'a mut Vec<Finding>,
 }
 
-pub(super) fn check_no_panic_gate(
-    root: &Path,
-    config: &StrictRustConfig,
-    env: &ScrubbedEnv,
-    members: &[MemberPackage],
-) -> Vec<Finding> {
+pub(super) fn check_no_panic_gate(req: &HardenedGateReq<'_>) -> (&'static str, Vec<Finding>) {
     let mut findings = Vec::new();
-    let ws_no_panic_keys = collect_workspace_no_panic_keys(root);
-    let targets = if !config.hardened.no_panic_crates.is_empty() {
+    validate_release_profiles(req.root, &mut findings);
+    let ws_no_panic_keys = collect_workspace_no_panic_keys(req.root);
+    let targets = if !req.config.hardened.no_panic_crates.is_empty() {
         select_configured_no_panic_crates(
-            &config.hardened.no_panic_crates,
-            members,
+            &req.config.hardened.no_panic_crates,
+            req.members,
             &ws_no_panic_keys,
             &mut findings,
         )
     } else {
-        auto_detect_no_panic_crates(members, &ws_no_panic_keys)
+        auto_detect_no_panic_crates(req.members, &ws_no_panic_keys)
     };
 
     if targets.is_empty() {
-        if findings.is_empty() {
-            emit_unconfigured_no_panic(config.hardened.require_no_panic, &mut findings);
-        }
-        return findings;
+        let status = handle_empty_no_panic_targets(req, &mut findings);
+        return (status, findings);
     }
 
+    if req.ci {
+        verify_no_panic_lock_source(req.root, &mut findings);
+    }
+    let target_kinds = query_target_kinds(req.root, req.env);
     for target in &targets {
-        check_target_no_panic_attrs(root, target, &mut findings);
+        let kind = target_kinds
+            .get(&target.member.pkg_name)
+            .copied()
+            .unwrap_or(TargetBuildKind::MixedOrOther);
+        check_target_no_panic_attrs(
+            req.root,
+            target,
+            kind == TargetBuildKind::BinsOnly,
+            &mut findings,
+        );
     }
-
     if !findings.is_empty() {
-        return findings;
+        return ("fail", findings);
     }
 
-    let target_kinds = query_target_kinds(root, env);
     let mut build_ctx = ReleaseBuildCtx {
-        root,
-        env,
+        root: req.root,
+        env: req.env,
         findings: &mut findings,
     };
     for target in &targets {
@@ -92,7 +97,42 @@ pub(super) fn check_no_panic_gate(
         run_release_no_panic_build(&mut build_ctx, target.member, kind);
     }
 
-    findings
+    let status = if findings.is_empty() { "pass" } else { "fail" };
+    (status, findings)
+}
+
+fn handle_empty_no_panic_targets(
+    req: &HardenedGateReq<'_>,
+    findings: &mut Vec<Finding>,
+) -> &'static str {
+    let had_errors = !findings.is_empty();
+    let should_emit = !had_errors || (req.config.hardened.no_panic_crates.is_empty() && req.ci);
+    if should_emit {
+        emit_unconfigured_no_panic(req.config.hardened.require_no_panic || req.ci, findings);
+    }
+    if had_errors { "fail" } else { "unconfigured" }
+}
+
+fn verify_no_panic_lock_source(root: &Path, findings: &mut Vec<Finding>) {
+    match lock_package_source(root, "no-panic") {
+        Some(source) if source == CRATES_IO_SOURCE => {}
+        Some(other) => findings.push(
+            Finding::error(
+                "SR-H-NO-PANIC",
+                format!("`no-panic` in Cargo.lock must come from crates.io in --ci mode, got `{other}`"),
+                "use the vetted crates.io `no-panic` release",
+            )
+            .with_file("Cargo.lock"),
+        ),
+        None => findings.push(
+            Finding::error(
+                "SR-H-NO-PANIC",
+                "`no-panic` is missing or not a crates.io registry package in Cargo.lock",
+                "add `no-panic` from crates.io and regenerate Cargo.lock",
+            )
+            .with_file("Cargo.lock"),
+        ),
+    }
 }
 
 fn auto_detect_no_panic_crates<'a>(
@@ -136,11 +176,22 @@ fn select_configured_no_panic_crates<'a>(
             );
             continue;
         };
-        if seen.insert(crate_name.as_str()) {
-            let mut aliases = collect_member_no_panic_aliases(&member.manifest, ws_no_panic_keys);
-            aliases.insert(String::from("no_panic"));
-            selected.push(NoPanicTarget { member, aliases });
+        if !seen.insert(crate_name.as_str()) {
+            continue;
         }
+        let aliases = collect_member_no_panic_aliases(&member.manifest, ws_no_panic_keys);
+        if aliases.is_empty() {
+            findings.push(
+                Finding::error(
+                    "SR-H-NO-PANIC",
+                    format!("configured `[hardened].no_panic_crates` entry `{crate_name}` does not declare `no-panic` in [dependencies]"),
+                    "add `no-panic` to the crate's [dependencies] in Cargo.toml",
+                )
+                .with_file(member.rel_manifest.clone()),
+            );
+            continue;
+        }
+        selected.push(NoPanicTarget { member, aliases });
     }
     selected
 }
@@ -149,8 +200,8 @@ fn emit_unconfigured_no_panic(require_no_panic: bool, findings: &mut Vec<Finding
     if require_no_panic {
         findings.push(Finding::error(
             "SR-H-NO-PANIC",
-            "`no-panic` is not configured in member `Cargo.toml` or `[hardened].no_panic_crates`",
-            "add `no-panic` to a crate's `[dependencies]` (or set `[hardened].no_panic_crates`) and annotate panic-free functions with `#[no_panic]`",
+            "`no-panic` is not configured and is required (`require_no_panic = true` or `--ci`)",
+            "add `no-panic` to a crate's `[dependencies]` and annotate panic-free functions with `#[no_panic]`",
         ));
     } else {
         findings.push(Finding::warn(
@@ -234,6 +285,7 @@ fn is_dep_no_panic(
 fn check_target_no_panic_attrs(
     root: &Path,
     target: &NoPanicTarget<'_>,
+    is_bin_only: bool,
     findings: &mut Vec<Finding>,
 ) {
     let initial_files = collect_member_non_test_src_files(&target.member.dir);
@@ -242,6 +294,7 @@ fn check_target_no_panic_attrs(
         visited: BTreeSet::new(),
         queue: VecDeque::new(),
         no_panic_count: 0,
+        is_bin_only,
         aliases: &target.aliases,
         findings,
     };
@@ -260,10 +313,10 @@ fn check_target_no_panic_attrs(
             Finding::error(
                 "SR-H-NO-PANIC",
                 format!(
-                    "target crate `{}` has zero `#[no_panic]` functions in non-test `src/`",
+                    "target crate `{}` has zero unconditional non-dummy `#[no_panic]` functions in non-test `src/`",
                     target.member.pkg_name
                 ),
-                "annotate panic-free functions in `src/` with `#[no_panic]` (or `#[no_panic::no_panic]`)",
+                "annotate reachable public (or non-dummy binary) panic-free functions in `src/` with `#[no_panic]`",
             )
             .with_file(target.member.rel_manifest.clone()),
         );
@@ -339,57 +392,8 @@ fn scan_src_file_for_no_panic(
         }
     }
 
-    let mut visitor = NoPanicVisitor {
-        aliases: state.aliases,
-        count: &mut state.no_panic_count,
-    };
-    visitor.visit_file(&syntax);
-}
-
-struct NoPanicVisitor<'a> {
-    aliases: &'a BTreeSet<String>,
-    count: &'a mut usize,
-}
-
-impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if has_cfg_test_attr(item_attrs(item)) {
-            return;
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if has_cfg_test_attr(&node.attrs) {
-            return;
-        }
-        if has_no_panic_attr(&node.attrs, self.aliases) {
-            *self.count = self.count.saturating_add(1);
-        }
-        visit::visit_item_fn(self, node);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if has_cfg_test_attr(&node.attrs) {
-            return;
-        }
-        if has_no_panic_attr(&node.attrs, self.aliases) {
-            *self.count = self.count.saturating_add(1);
-        }
-        visit::visit_impl_item_fn(self, node);
-    }
-}
-
-fn has_no_panic_attr(attrs: &[Attribute], aliases: &BTreeSet<String>) -> bool {
-    attrs.iter().any(|attr| {
-        let path = path_segments_string(attr.path());
-        if matches!(path.as_str(), "no_panic" | "no_panic::no_panic") {
-            return true;
-        }
-        aliases
-            .iter()
-            .any(|alias| path == format!("{alias}::no_panic"))
-    })
+    let count = count_eligible_no_panic_fns(&syntax, state.aliases, state.is_bin_only);
+    state.no_panic_count = state.no_panic_count.saturating_add(count);
 }
 
 fn query_target_kinds(root: &Path, env: &ScrubbedEnv) -> BTreeMap<String, TargetBuildKind> {
@@ -453,20 +457,44 @@ fn run_release_no_panic_build(
     target: &MemberPackage,
     kind: TargetBuildKind,
 ) {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(ctx.root)
-        .args(["build", "--release", "-p", &target.pkg_name]);
-    match kind {
-        TargetBuildKind::LibOnly => {
-            cmd.arg("--lib");
-        }
-        TargetBuildKind::BinsOnly => {
-            cmd.arg("--bins");
-        }
-        TargetBuildKind::MixedOrOther => {}
+    // `cargo test --release --no-run` forces actual linking of lib crates (unlike `cargo build --lib` which stops at .rlib).
+    run_cargo_release_cmd(
+        ctx,
+        target,
+        &[
+            "test",
+            "--release",
+            "--no-run",
+            "-p",
+            &target.pkg_name,
+            "--all-features",
+            "--config",
+            "profile.release.panic=\"unwind\"",
+        ],
+    );
+    if matches!(kind, TargetBuildKind::BinsOnly | TargetBuildKind::MixedOrOther) {
+        run_cargo_release_cmd(
+            ctx,
+            target,
+            &[
+                "build",
+                "--release",
+                "-p",
+                &target.pkg_name,
+                "--bins",
+                "--all-features",
+                "--config",
+                "profile.release.panic=\"unwind\"",
+            ],
+        );
     }
-    ctx.env.apply_to_command(&mut cmd);
+}
 
+fn run_cargo_release_cmd(ctx: &mut ReleaseBuildCtx<'_>, target: &MemberPackage, args: &[&str]) {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(ctx.root).args(args);
+    ctx.env.apply_to_command(&mut cmd);
+    let label = format!("cargo {}", args.join(" "));
     match cmd.output() {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
@@ -474,10 +502,7 @@ fn run_release_no_panic_build(
             ctx.findings.push(
                 Finding::error(
                     "SR-H-NO-PANIC",
-                    format!(
-                        "`cargo build --release -p {}` failed `no-panic` linker gate: {snippet}",
-                        target.pkg_name
-                    ),
+                    format!("`{label}` failed `no-panic` linker gate: {snippet}"),
                     "eliminate reachable panic paths in `#[no_panic]` functions so release linking succeeds",
                 )
                 .with_file(target.rel_manifest.clone()),
@@ -487,10 +512,7 @@ fn run_release_no_panic_build(
             ctx.findings.push(
                 Finding::error(
                     "SR-H-NO-PANIC",
-                    format!(
-                        "failed to invoke `cargo build --release -p {}`: {err}",
-                        target.pkg_name
-                    ),
+                    format!("failed to invoke `{label}`: {err}"),
                     "ensure cargo and the Rust toolchain are available on PATH",
                 )
                 .with_file(target.rel_manifest.clone()),

@@ -1,5 +1,7 @@
 mod bolero;
+mod bolero_ast;
 mod no_panic;
+mod no_panic_ast;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -12,6 +14,23 @@ use syn::{Attribute, Expr, Lit};
 use crate::config::{StrictRustConfig, discover_workspace_members, normalize_rel_path};
 use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
+
+pub(super) const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+#[derive(Debug, Clone)]
+pub struct HardenedSummary {
+    pub bolero_status: &'static str,
+    pub no_panic_status: &'static str,
+    pub findings: Vec<Finding>,
+}
+
+pub(super) struct HardenedGateReq<'a> {
+    pub root: &'a Path,
+    pub config: &'a StrictRustConfig,
+    pub env: &'a ScrubbedEnv,
+    pub members: &'a [MemberPackage],
+    pub ci: bool,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct MemberPackage {
@@ -32,12 +51,41 @@ pub fn run_hardened_gates(
     root: &Path,
     config: &StrictRustConfig,
     env: &ScrubbedEnv,
-) -> Vec<Finding> {
+    ci: bool,
+) -> HardenedSummary {
     let mut findings = Vec::new();
     let members = collect_member_packages(root, &mut findings);
-    findings.extend(bolero::check_bolero_gate(root, config, env, &members));
-    findings.extend(no_panic::check_no_panic_gate(root, config, env, &members));
-    findings
+    let req = HardenedGateReq {
+        root,
+        config,
+        env,
+        members: &members,
+        ci,
+    };
+    let (bolero_status, bolero_findings) = bolero::check_bolero_gate(&req);
+    let (no_panic_status, no_panic_findings) = no_panic::check_no_panic_gate(&req);
+    findings.extend(bolero_findings);
+    findings.extend(no_panic_findings);
+    HardenedSummary {
+        bolero_status,
+        no_panic_status,
+        findings,
+    }
+}
+
+pub(super) fn lock_package_source(root: &Path, pkg_name: &str) -> Option<String> {
+    let content = fs::read_to_string(root.join("Cargo.lock")).ok()?;
+    let parsed = toml::from_str::<toml::Value>(&content).ok()?;
+    let packages = parsed.get("package")?.as_array()?;
+    packages.iter().find_map(|pkg| {
+        if pkg.get("name").and_then(toml::Value::as_str) == Some(pkg_name) {
+            pkg.get("source")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn collect_member_packages(
@@ -122,21 +170,6 @@ pub(super) fn path_inside_dir(dir: &Path, candidate: &Path) -> bool {
     let norm_cand = normalize_cmp_path(candidate);
     let trimmed = norm_dir.trim_end_matches('/');
     norm_cand == trimmed || norm_cand.starts_with(&format!("{trimmed}/"))
-}
-
-fn normalize_cmp_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let without_verbatim = if cfg!(windows) {
-        raw.strip_prefix("\\\\?\\").unwrap_or(&raw)
-    } else {
-        &raw
-    };
-    let slashes = without_verbatim.replace('\\', "/");
-    if cfg!(windows) {
-        slashes.to_ascii_lowercase()
-    } else {
-        slashes
-    }
 }
 
 pub(super) fn collect_rs_includes(
@@ -275,7 +308,18 @@ pub(super) fn item_attrs(item: &syn::Item) -> &[Attribute] {
 }
 
 pub(super) fn is_test_rs_path(member_dir: &Path, path: &Path) -> bool {
-    let Some(rel) = normalize_rel_path(member_dir, path) else {
+    let canon_dir = match fs::canonicalize(member_dir) {
+        Ok(resolved) => resolved,
+        Err(_) => member_dir.to_path_buf(),
+    };
+    let canon_path = match fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(_) => path.to_path_buf(),
+    };
+    let norm_dir = normalize_cmp_path(&canon_dir);
+    let norm_path = normalize_cmp_path(&canon_path);
+    let prefix = format!("{}/", norm_dir.trim_end_matches('/'));
+    let Some(rel) = norm_path.strip_prefix(&prefix) else {
         return false;
     };
     rel == "tests.rs"
@@ -284,10 +328,46 @@ pub(super) fn is_test_rs_path(member_dir: &Path, path: &Path) -> bool {
         || rel.contains("/tests/")
 }
 
+fn normalize_cmp_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let without_verbatim = if cfg!(windows) {
+        raw.strip_prefix("\\\\?\\").unwrap_or(&raw)
+    } else {
+        &raw
+    };
+    let slashes = without_verbatim.replace('\\', "/");
+    if cfg!(windows) {
+        slashes.to_ascii_lowercase()
+    } else {
+        slashes
+    }
+}
+
 pub(super) fn insert_canon_unique(visited: &mut BTreeSet<PathBuf>, path: &Path) -> bool {
     if let Ok(canon) = fs::canonicalize(path) {
         visited.insert(canon)
     } else {
         visited.insert(path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_test_rs_path_handles_mixed_verbatim_prefixes() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let member = tmp.path().join("crates/app");
+        let tests_rs = member.join("src/tests.rs");
+        let lib_rs = member.join("src/lib.rs");
+        assert!(fs::create_dir_all(member.join("src")).is_ok());
+        assert!(fs::write(&tests_rs, "").is_ok());
+        assert!(fs::write(&lib_rs, "").is_ok());
+        let canon_tests = fs::canonicalize(&tests_rs).unwrap_or(tests_rs);
+        assert!(is_test_rs_path(&member, &canon_tests));
+        assert!(!is_test_rs_path(&member, &lib_rs));
     }
 }

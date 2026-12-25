@@ -54,6 +54,7 @@ struct ReceiptInputs<'a> {
     deps_outside_catalog: usize,
     deps_too_new: usize,
     mutants: &'a MutationSummary,
+    hardened: &'a hardened::HardenedSummary,
     proof: &'a ProofVerifySummary,
 }
 
@@ -87,7 +88,7 @@ pub fn run_verify(root: &Path, base: &str, ci: bool) -> Report {
     let (outside_catalog, too_new) = run_verify_deps(&mut ctx, inputs.config.as_ref());
     let mut_summary =
         run_verify_mutants(&mut ctx, compiled_ok, &inputs, lock_state.loaded_review.as_ref());
-    run_verify_hardened(&mut ctx, inputs.config.as_ref());
+    let hardened_summary = run_verify_hardened(&mut ctx, inputs.config.as_ref());
     let proof_summary = proof::verify_proof_gates(
         ctx.root,
         inputs.config.as_ref(),
@@ -107,6 +108,7 @@ pub fn run_verify(root: &Path, base: &str, ci: bool) -> Report {
         deps_outside_catalog: outside_catalog,
         deps_too_new: too_new,
         mutants: &mut_summary,
+        hardened: &hardened_summary,
         proof: &proof_summary,
     };
     let receipt = build_verify_receipt(&ctx, inputs.config.as_ref(), &receipt_inputs, &report);
@@ -297,17 +299,27 @@ fn run_verify_mutants(
     summary
 }
 
-fn run_verify_hardened(ctx: &mut VerifyCtx<'_>, config: Option<&StrictRustConfig>) {
+fn run_verify_hardened(
+    ctx: &mut VerifyCtx<'_>,
+    config: Option<&StrictRustConfig>,
+) -> hardened::HardenedSummary {
+    let not_applicable = hardened::HardenedSummary {
+        bolero_status: "not-applicable",
+        no_panic_status: "not-applicable",
+        findings: Vec::new(),
+    };
     let Some(cfg) = config else {
-        return;
+        return not_applicable;
     };
     let Some(tier) = cfg.assurance_tier() else {
-        return;
+        return not_applicable;
     };
     if tier >= AssuranceTier::Hardened {
-        ctx.findings
-            .extend(hardened::run_hardened_gates(ctx.root, cfg, &ctx.scrubbed));
+        let mut summary = hardened::run_hardened_gates(ctx.root, cfg, &ctx.scrubbed, ctx.ci);
+        ctx.findings.extend(std::mem::take(&mut summary.findings));
+        return summary;
     }
+    not_applicable
 }
 
 fn build_verify_receipt(
@@ -362,6 +374,8 @@ fn build_verify_receipt(
         min_publish_age_days: min_age_days,
         declared_capabilities: derive_declared_capabilities(ctx.root),
         assurance: inputs.proof.assurance.clone(),
+        bolero_status: String::from(inputs.hardened.bolero_status),
+        no_panic_status: String::from(inputs.hardened.no_panic_status),
         proof_backend: inputs.proof.backend.clone(),
         proof_status: inputs.proof.status.clone(),
         proofs_checked: inputs.proof.proofs_checked,
