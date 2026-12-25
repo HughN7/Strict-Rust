@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::Metadata;
 
 use crate::adapters;
 use crate::cli::AgentTool;
@@ -14,6 +14,7 @@ use crate::output::{Finding, Report};
 
 const BASE_TEMPLATE_FILES: &[(&str, &str)] = &[
     ("Cargo.toml", include_str!("../../../template/Cargo.toml")),
+    ("Cargo.lock", include_str!("../../../template/Cargo.lock")),
     ("clippy.toml", include_str!("../../../template/clippy.toml")),
     ("deny.toml", include_str!("../../../template/deny.toml")),
     (
@@ -93,8 +94,10 @@ pub fn run_init(root: &Path, agents: Option<&[AgentTool]>) -> Report {
         let expected_toolchain = load_toolchain_channel(root);
         let scrubbed = env_scrub::scrub_current_env(expected_toolchain.as_deref());
         findings.extend(scrubbed.findings.clone());
-        generate_init_lockfile(root, &scrubbed, &mut findings);
-        sync_deny_build_scripts(root, &mut findings);
+        if !root.join("Cargo.lock").is_file() {
+            generate_init_lockfile(root, &scrubbed, &mut findings);
+        }
+        sync_deny_build_scripts(root, &scrubbed, &mut findings);
     }
 
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -233,12 +236,18 @@ fn generate_init_lockfile(root: &Path, scrubbed: &env_scrub::ScrubbedEnv, findin
     }
 }
 
-fn sync_deny_build_scripts(root: &Path, findings: &mut Vec<Finding>) {
-    let Ok(metadata) = MetadataCommand::new()
-        .manifest_path(root.join("Cargo.toml"))
-        .other_options(["--offline".to_owned()])
-        .exec()
-    else {
+fn sync_deny_build_scripts(root: &Path, scrubbed: &env_scrub::ScrubbedEnv, findings: &mut Vec<Finding>) {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["metadata", "--format-version", "1", "--offline"]);
+    scrubbed.apply_to_command(&mut cmd);
+    let Ok(output) = cmd.output() else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let Ok(metadata) = serde_json::from_slice::<Metadata>(&output.stdout) else {
         return;
     };
 

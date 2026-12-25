@@ -8,13 +8,13 @@ use crate::waiver::{ExpectContext, check_expect_attr};
 
 use super::{FileScanner, IncludedRef, last_segment_name, path_to_string};
 
-pub(super) fn check_meta_tree(scanner: &mut FileScanner<'_>, initial: Meta) {
+pub(super) fn check_meta_tree(scanner: &mut FileScanner<'_>, initial: Meta, is_inner: bool) {
     let mut pending = vec![initial];
     while let Some(current) = pending.pop() {
         match current {
             Meta::Path(path) => check_path_meta(scanner, &path),
             Meta::NameValue(name_value) => check_name_value_meta(scanner, &name_value),
-            Meta::List(list) => check_list_meta(scanner, &list, &mut pending),
+            Meta::List(list) => check_list_meta(scanner, &list, is_inner, &mut pending),
         }
     }
 }
@@ -59,6 +59,7 @@ fn check_name_value_meta(scanner: &mut FileScanner<'_>, name_value: &syn::MetaNa
                 rel_path: PathBuf::from(lit_str.value()),
                 span: lit_str.span(),
                 is_mod_path: true,
+                mod_subdir: scanner.current_mod_subdir(),
             });
         } else {
             scanner.emit(
@@ -104,11 +105,14 @@ fn check_doc_expr(scanner: &mut FileScanner<'_>, expr: &syn::Expr, span: Span) {
         return;
     };
 
-    if has_fenced_code_block(&doc_text) {
+    if doc_text.lines().any(|line| {
+        let stripped = strip_doc_containers(line).trim_start();
+        stripped.starts_with("```") || stripped.starts_with("~~~")
+    }) {
         scanner.emit("SR-S-DOCTEST", doc_span, "fenced code block found in doc comment (doctests escape Clippy and unsafe checks)", "remove fenced code blocks from /// and //! comments and put examples in tests/");
         return;
     }
-    if doc_text.lines().any(line_has_indented_code) {
+    if doc_text.lines().any(|line| line_has_indented_code(strip_doc_containers(line))) {
         scanner.emit("SR-S-DOCTEST", doc_span, "indented code block found in doc comment (doctests escape Clippy and unsafe checks)", "remove 4-space or tab-indented code blocks from /// and //! comments and put examples in tests/");
     }
 }
@@ -116,6 +120,7 @@ fn check_doc_expr(scanner: &mut FileScanner<'_>, expr: &syn::Expr, span: Span) {
 fn check_list_meta(
     scanner: &mut FileScanner<'_>,
     list: &syn::MetaList,
+    is_inner: bool,
     pending: &mut Vec<Meta>,
 ) {
     let full = path_to_string(&list.path);
@@ -138,6 +143,7 @@ fn check_list_meta(
                 rel_path: &scanner.rel_path,
                 waivers: scanner.waivers,
                 today_ymd: scanner.today_ymd,
+                is_inner,
                 findings: scanner.findings,
             };
             check_expect_attr(&mut expect_ctx, span, &list.tokens);
@@ -256,16 +262,9 @@ fn is_mutants_skip_path(path: &str) -> bool {
         || path.ends_with("::cargo_mutants::skip")
 }
 
-fn has_fenced_code_block(doc: &str) -> bool {
-    doc.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("```") || trimmed.starts_with("~~~")
-    })
-}
-
-fn line_has_indented_code(line: &str) -> bool {
+fn line_has_indented_code(stripped: &str) -> bool {
     let mut indent: usize = 0;
-    for ch in line.chars() {
+    for ch in stripped.chars() {
         match ch {
             ' ' => indent = indent.saturating_add(1),
             '\t' => {
@@ -277,6 +276,44 @@ fn line_has_indented_code(line: &str) -> bool {
         }
     }
     false
+}
+
+fn strip_doc_containers(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after_bq) = trimmed.strip_prefix('>') {
+            rest = after_bq.strip_prefix(' ').unwrap_or(after_bq);
+            continue;
+        }
+        if let Some(after_star) = trimmed.strip_prefix('*')
+            && (after_star.is_empty()
+                || after_star.starts_with(' ')
+                || after_star.starts_with('\t'))
+        {
+            rest = after_star.strip_prefix(' ').unwrap_or(after_star);
+            continue;
+        }
+        if let Some(after_bullet) = trimmed.strip_prefix(['-', '+'])
+            && (after_bullet.starts_with(' ') || after_bullet.starts_with('\t'))
+        {
+            rest = after_bullet.strip_prefix(' ').unwrap_or(after_bullet);
+            continue;
+        }
+        let digits_len = trimmed
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len > 0
+            && let Some(after_digits) = trimmed.get(digits_len..)
+            && let Some(after_punct) = after_digits.strip_prefix(['.', ')'])
+            && (after_punct.starts_with(' ') || after_punct.starts_with('\t'))
+        {
+            rest = after_punct.strip_prefix(' ').unwrap_or(after_punct);
+            continue;
+        }
+        return rest;
+    }
 }
 
 fn token_stream_contains_ident(tokens: &TokenStream, needle: &str) -> bool {

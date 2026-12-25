@@ -1,6 +1,5 @@
 mod manifest;
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,7 +47,6 @@ struct LockPackage {
 
 struct CargoLockCheck<'a> {
     req: &'a DepsCheckRequest<'a>,
-    all_catalog: &'a BTreeSet<&'a str>,
     has_manifest_external_deps: bool,
     findings: &'a mut Vec<Finding>,
     too_new: &'a mut usize,
@@ -75,7 +73,6 @@ pub fn check_dependencies(req: &DepsCheckRequest<'_>) -> DepsSummary {
 
     let mut lock_ctx = CargoLockCheck {
         req,
-        all_catalog: &catalog.all_catalog,
         has_manifest_external_deps,
         findings: &mut findings,
         too_new: &mut too_new,
@@ -84,6 +81,7 @@ pub fn check_dependencies(req: &DepsCheckRequest<'_>) -> DepsSummary {
 
     let deny_toml = req.root.join("deny.toml");
     if deny_toml.is_file() {
+        validate_deny_toml(&deny_toml, &mut findings);
         run_cargo_deny(req.root, req.env, req.ci, &mut findings);
     } else if has_lock_external_deps || has_manifest_external_deps {
         findings.push(
@@ -169,7 +167,18 @@ fn inspect_lock_package(
         );
         return true;
     }
-    if source != CRATES_IO_SOURCE || !ctx.all_catalog.contains(pkg.name.as_str()) {
+    if source != CRATES_IO_SOURCE {
+        ctx.findings.push(
+            Finding::error(
+                "SR-D-CATALOG",
+                format!(
+                    "dependency `{} {}` uses disallowed alternative registry ({source})",
+                    pkg.name, pkg.version
+                ),
+                "use crates.io releases vetted in [catalog] and remove alternative registries",
+            )
+            .with_file("Cargo.lock"),
+        );
         return true;
     }
     let pubtime = lookup_pubtime_secs(cargo_home, &pkg.name, &pkg.version);
@@ -178,6 +187,45 @@ fn inspect_lock_package(
         ctx.findings.push(finding);
     }
     true
+}
+
+fn validate_deny_toml(deny_toml: &Path, findings: &mut Vec<Finding>) {
+    let content = match fs::read_to_string(deny_toml) {
+        Ok(text) => text,
+        Err(err) => {
+            findings.push(Finding::error("SR-D-DENY", format!("failed to read deny.toml: {err}"), "ensure deny.toml is readable").with_file("deny.toml"));
+            return;
+        }
+    };
+    let value: toml::Value = match toml::from_str(&content) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            findings.push(Finding::error("SR-D-DENY", format!("failed to parse deny.toml: {err}"), "fix TOML syntax in deny.toml").with_file("deny.toml"));
+            return;
+        }
+    };
+    let required = [
+        ("advisories", "yanked", "deny"),
+        ("bans", "wildcards", "deny"),
+        ("sources", "unknown-registry", "deny"),
+        ("sources", "unknown-git", "deny"),
+    ];
+    for (section, key, expected) in required {
+        let actual = value
+            .get(section)
+            .and_then(|sec| sec.get(key))
+            .and_then(toml::Value::as_str);
+        if actual != Some(expected) {
+            findings.push(
+                Finding::error(
+                    "SR-D-DENY",
+                    format!("deny.toml must set `[{section}].{key} = \"{expected}\"`"),
+                    format!("restore `{key} = \"{expected}\"` in [{section}] of deny.toml"),
+                )
+                .with_file("deny.toml"),
+            );
+        }
+    }
 }
 
 fn check_pkg_publish_age(

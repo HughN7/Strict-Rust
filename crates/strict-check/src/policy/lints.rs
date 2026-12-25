@@ -83,6 +83,7 @@ pub(super) fn check_workspace_lints(root: &Path, findings: &mut Vec<Finding>) {
             return;
         }
     };
+    check_workspace_member_rules(&value, findings);
     let Some(ws_lints) = value
         .get("workspace")
         .and_then(|workspace| workspace.get("lints"))
@@ -101,6 +102,37 @@ pub(super) fn check_workspace_lints(root: &Path, findings: &mut Vec<Finding>) {
 
     check_workspace_rust_lints(ws_lints, findings);
     check_workspace_clippy_lints(ws_lints, findings);
+}
+
+fn check_workspace_member_rules(value: &toml::Value, findings: &mut Vec<Finding>) {
+    let Some(ws) = value.get("workspace").and_then(toml::Value::as_table) else {
+        return;
+    };
+    if ws.contains_key("default-members") {
+        findings.push(
+            Finding::error(
+                "SR-P-LINTS-INHERIT",
+                "root Cargo.toml sets `[workspace].default-members`, which can hide crates from checks",
+                "remove `default-members` from `[workspace]` so all workspace members are checked",
+            )
+            .with_file("Cargo.toml"),
+        );
+    }
+    let Some(members) = ws.get("members").and_then(toml::Value::as_array) else {
+        return;
+    };
+    for pattern in members.iter().filter_map(toml::Value::as_str) {
+        if pattern.split(['/', '\\']).any(|seg| seg == "..") {
+            findings.push(
+                Finding::error(
+                    "SR-P-LINTS-INHERIT",
+                    format!("workspace member pattern `{pattern}` escapes the repository via `..`"),
+                    "keep all workspace members inside the repository root",
+                )
+                .with_file("Cargo.toml"),
+            );
+        }
+    }
 }
 
 pub(super) fn check_member_lints(root: &Path, findings: &mut Vec<Finding>) {
@@ -159,6 +191,7 @@ fn check_workspace_rust_lints(
         },
         findings,
     );
+    check_disallowed_extra_lints(rust_table, "workspace.lints.rust", &[], findings);
 }
 
 fn check_workspace_clippy_lints(
@@ -196,6 +229,57 @@ fn check_workspace_clippy_lints(
         },
         findings,
     );
+    check_disallowed_extra_lints(
+        clippy_table,
+        "workspace.lints.clippy",
+        REQUIRED_CLIPPY_WARN_LINTS,
+        findings,
+    );
+}
+
+fn check_disallowed_extra_lints(
+    table: &toml::map::Map<String, toml::Value>,
+    section: &str,
+    allowed_warn_lints: &[&str],
+    findings: &mut Vec<Finding>,
+) {
+    for (lint, raw_val) in table {
+        let level = extract_lint_level(raw_val);
+        let priority = raw_val
+            .as_table()
+            .and_then(|sub| sub.get("priority"))
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if priority > 0 {
+            findings.push(
+                Finding::error(
+                    "SR-P-LINTS-LOCAL",
+                    format!("[{section}] sets positive priority ({priority}) on `{lint}`, which can override required lints"),
+                    "remove `priority` overrides from `[workspace.lints]`",
+                )
+                .with_file("Cargo.toml"),
+            );
+        }
+        if level == Some("allow") {
+            findings.push(
+                Finding::error(
+                    "SR-P-LINTS-LOCAL",
+                    format!("[{section}] sets `{lint}` to `allow`, which is forbidden"),
+                    "remove `allow` entries from `[workspace.lints]`",
+                )
+                .with_file("Cargo.toml"),
+            );
+        } else if level == Some("warn") && !allowed_warn_lints.contains(&lint.as_str()) {
+            findings.push(
+                Finding::error(
+                    "SR-P-LINTS-LOCAL",
+                    format!("[{section}] downgrades `{lint}` to `warn`"),
+                    "remove extra `warn` entries from `[workspace.lints]`",
+                )
+                .with_file("Cargo.toml"),
+            );
+        }
+    }
 }
 
 fn check_lint_levels(
@@ -219,6 +303,21 @@ fn check_lint_levels(
             continue;
         };
         let level = extract_lint_level(raw_val);
+        let priority = raw_val
+            .as_table()
+            .and_then(|sub| sub.get("priority"))
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if priority != 0 {
+            findings.push(
+                Finding::error(
+                    "SR-P-LINTS-LOCAL",
+                    format!("[{}] sets non-zero priority ({priority}) on required lint `{lint}`", spec.section),
+                    format!("restore plain `{lint} = \"{}\"` without priority", spec.expected_label),
+                )
+                .with_file("Cargo.toml"),
+            );
+        }
         if !level.is_some_and(|val| spec.accepted_levels.contains(&val)) {
             let found_label = level.unwrap_or("<non-string>");
             findings.push(

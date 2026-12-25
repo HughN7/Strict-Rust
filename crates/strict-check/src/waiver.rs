@@ -9,10 +9,20 @@ pub(crate) struct ExpectContext<'a> {
     pub rel_path: &'a str,
     pub waivers: &'a [Waiver],
     pub today_ymd: &'a str,
+    pub is_inner: bool,
     pub findings: &'a mut Vec<Finding>,
 }
 
 pub(crate) fn check_expect_attr(ctx: &mut ExpectContext<'_>, span: Span, tokens: &TokenStream) {
+    if ctx.is_inner {
+        emit_expect_error(
+            ctx,
+            span,
+            "inner `#![expect(...)]` attribute is forbidden because it widens a single-file waiver to child modules",
+            "use an outer `#[expect(...)]` attribute on the specific item covered by the waiver",
+        );
+        return;
+    }
     let parsed = syn::parse::Parser::parse2(
         Punctuated::<Meta, Token![,]>::parse_terminated,
         tokens.clone(),

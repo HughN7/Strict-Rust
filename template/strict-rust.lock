@@ -1,6 +1,6 @@
 schema = 1
 strict_check_version = "0.1.0"
-locked_at = "2026-12-25T09:48:41Z"
+locked_at = "2026-12-25T20:19:18Z"
 review = "review/2026-12-25-001.json"
 
 [files]
@@ -31,7 +31,7 @@ review = "review/2026-12-25-001.json"
 ".github/workflows/strict-rust.yml" = "sha256:af65920bc2a49aba52371406aeb0d04adb6a70afb5321fe0c0b324f856c9c7fe"
 "AGENTS.md" = "sha256:22cec85f196cdad123e447ff3f02241a95b0453c634299c362cd1f37688136c6"
 "CLAUDE.md" = "sha256:336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49"
-"Cargo.lock" = "sha256:d3bef9ed9c5c04fca7a5fc579f11a345773091bde9a7835c43a1f10d41eb3f38"
+"Cargo.lock" = "sha256:462ec54e66aaac2e419e10eea1417b71eb30e3a6afca80c53e533090cc38e210"
 "Cargo.toml" = "sha256:ce164ff9f9f27e9357b9fee84de8e2963a93ed2a1d07f30f2e558f27399e29bd"
 "clippy.toml" = "sha256:2889977b0ff054b006bd7c9ca5558b3574c2ff602ce08de1e3ecb788175bc400"
 "crates/app-cli/Cargo.toml" = "sha256:7ecd5992481d1d52527c58684985e9169bec9bc346d67c8fa21032c967f24269"

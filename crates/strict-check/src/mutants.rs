@@ -4,12 +4,11 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::config::{LockFile, StrictRustConfig, normalize_line_endings};
+use crate::config::{LockFile, StrictRustConfig};
 use crate::env_scrub::ScrubbedEnv;
-use crate::lock;
+use crate::mutants_diff::{collect_src_diff, diff_has_code_lines};
 use crate::output::{Finding, Severity};
 use crate::review::ReviewFile;
-use crate::verify_git::{clean_git_path, resolve_merge_base, run_git_stdout_result};
 
 pub struct MutationRequest<'a> {
     pub root: &'a Path,
@@ -174,77 +173,6 @@ fn empty_summary(ran: bool, findings: Vec<Finding>) -> MutationSummary {
     }
 }
 
-fn collect_src_diff(root: &Path, base: &str, env: &ScrubbedEnv) -> Result<String, String> {
-    let merge_base = resolve_merge_base(root, base, env)?;
-    let mut combined = run_git_src_diff(root, env, &merge_base)?;
-    let untracked = collect_untracked_src_diffs(root, env)?;
-    if !untracked.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&untracked);
-    }
-    Ok(combined)
-}
-
-fn run_git_src_diff(root: &Path, env: &ScrubbedEnv, rev: &str) -> Result<String, String> {
-    run_git_stdout_result(root, env, &[
-        "diff", rev, "--", "crates/*/src/**", ":!crates/*/src/**/tests.rs", ":!crates/*/src/**/tests/**",
-    ])
-}
-
-fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String, String> {
-    let stdout = run_git_stdout_result(
-        root, env, &["ls-files", "--others", "--exclude-standard", "--", "crates/*/src/**"],
-    )?;
-    let test_excludes = lock::build_globset(&[
-        String::from("crates/*/src/**/tests.rs"),
-        String::from("crates/*/src/**/tests/**"),
-    ])
-    .map_err(|err| format!("failed to build test exclude globs: {err}"))?;
-
-    let mut rel_paths: Vec<String> = stdout
-        .lines()
-        .map(clean_git_path)
-        .filter(|rel| rel.ends_with(".rs") && !test_excludes.is_match(rel))
-        .collect();
-    rel_paths.sort();
-    rel_paths.dedup();
-
-    let mut out = String::new();
-    for rel_path in rel_paths {
-        if let Some(patch) = synthesize_new_file_diff(root, &rel_path)? {
-            out.push_str(&patch);
-        }
-    }
-    Ok(out)
-}
-
-fn synthesize_new_file_diff(root: &Path, rel_path: &str) -> Result<Option<String>, String> {
-    let bytes = fs::read(root.join(rel_path))
-        .map_err(|err| format!("failed to read untracked src file `{rel_path}`: {err}"))?;
-    let normalized = normalize_line_endings(&bytes);
-    let text = String::from_utf8_lossy(&normalized);
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
-        return Ok(None);
-    }
-    let mut patch = format!(
-        "diff --git a/{rel_path} b/{rel_path}\n\
-         new file mode 100644\n\
-         --- /dev/null\n\
-         +++ b/{rel_path}\n\
-         @@ -0,0 +1,{} @@\n",
-        lines.len()
-    );
-    for line in lines {
-        patch.push('+');
-        patch.push_str(line);
-        patch.push('\n');
-    }
-    Ok(Some(patch))
-}
-
 fn prepare_diff_file(root: &Path, diff: &str, findings: &mut Vec<Finding>) -> Option<PathBuf> {
     let out_dir = root.join("target").join("strict-rust");
     if let Err(err) = fs::create_dir_all(&out_dir) {
@@ -280,7 +208,7 @@ fn invoke_cargo_mutants(
     let filterset = build_nextest_filterset(&req.lock_doc.tests.names);
     let mut cmd = Command::new("cargo");
     cmd.current_dir(req.root).args([
-        "mutants", "--no-config", "--in-diff", "target/strict-rust/sr.diff",
+        "mutants", "--workspace", "--no-config", "--in-diff", "target/strict-rust/sr.diff",
         "--test-tool", "nextest", "--timeout", "60", "--no-shuffle", "-o", "target/strict-rust",
     ]);
     if !filterset.is_empty() {
@@ -474,26 +402,25 @@ fn is_approved_equivalent(
     let Some(review) = review_doc else {
         return false;
     };
-    let in_review = review.equivalent_mutants.iter().any(|eq| {
-        let pat = eq.mutant.trim();
-        !pat.is_empty() && (desc.contains(pat) || replacement.contains(pat))
-    });
-    let in_config = config_excludes.iter().any(|raw_pat| {
-        let pat = raw_pat.trim();
-        !pat.is_empty() && (desc.contains(pat) || replacement.contains(pat))
-    });
-    in_review && in_config
-}
-
-fn diff_has_code_lines(diff: &str) -> bool {
-    diff.lines().any(|line| {
-        if let Some(added) = line.strip_prefix('+')
-            && !added.starts_with("++")
-        {
-            let trimmed = added.trim();
-            return !trimmed.is_empty() && !trimmed.starts_with("//");
-        }
-        false
+    let is_specific = |pat: &str| {
+        pat.len() >= 4
+            && !matches!(pat, "true" | "false" | "None" | "Some" | "in " | "return")
+    };
+    let matching_review: Vec<&str> = review
+        .equivalent_mutants
+        .iter()
+        .map(|eq| eq.mutant.trim())
+        .filter(|pat| is_specific(pat) && (desc.contains(*pat) || replacement.contains(*pat)))
+        .collect();
+    let matching_config: Vec<&str> = config_excludes
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|pat| is_specific(pat) && (desc.contains(*pat) || replacement.contains(*pat)))
+        .collect();
+    matching_review.iter().any(|rev_pat| {
+        matching_config
+            .iter()
+            .any(|cfg_pat| *rev_pat == *cfg_pat || rev_pat.contains(*cfg_pat) || cfg_pat.contains(*rev_pat))
     })
 }
 
@@ -574,6 +501,30 @@ mod tests {
             "1",
             &[String::from("1")],
             Some(&review_rev),
+        ));
+
+        let review_generic = ReviewFile {
+            equivalent_mutants: vec![
+                crate::review::EquivalentMutant {
+                    mutant: String::from("0"),
+                    reason: String::from("too short"),
+                },
+                crate::review::EquivalentMutant {
+                    mutant: String::from("return"),
+                    reason: String::from("generic keyword"),
+                },
+                crate::review::EquivalentMutant {
+                    mutant: String::from("true"),
+                    reason: String::from("generic bool"),
+                },
+            ],
+            ..review_rev
+        };
+        assert!(!is_approved_equivalent(
+            "in foo: return true",
+            "return true",
+            &[String::from("0"), String::from("return"), String::from("true")],
+            Some(&review_generic),
         ));
     }
 

@@ -28,10 +28,29 @@ const DANGEROUS_EXACT: &[&str] = &[
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
+    "RUSTC_BOOTSTRAP",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTDOCFLAGS",
+    "CARGO_ENCODED_RUSTDOCFLAGS",
     "CLIPPY_CONF_DIR",
+];
+
+const STANDARD_TARGET_TRIPLES: &[&str] = &[
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+    "aarch64-pc-windows-msvc",
+    "i686-pc-windows-msvc",
+    "i686-pc-windows-gnu",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "i686-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-freebsd",
+    "aarch64-unknown-freebsd",
 ];
 
 #[derive(Debug, Clone)]
@@ -75,8 +94,7 @@ pub fn scrub_env_pairs(
         let val_str = value.to_string_lossy();
         let is_toolchain = upper == "RUSTUP_TOOLCHAIN";
         let matches_expected = is_toolchain
-            && expected_toolchain
-                .is_some_and(|exp| val_str == exp || val_str.starts_with(&format!("{exp}-")));
+            && expected_toolchain.is_some_and(|exp| is_valid_toolchain_override(&val_str, exp));
         if matches_expected {
             kept.push((key.clone(), value.clone()));
             continue;
@@ -124,12 +142,27 @@ fn is_allowed_key(key: &str, upper: &str) -> bool {
     }
 }
 
+fn is_valid_toolchain_override(val_str: &str, expected: &str) -> bool {
+    if val_str == expected {
+        return true;
+    }
+    let Some(suffix) = val_str
+        .strip_prefix(expected)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    STANDARD_TARGET_TRIPLES.contains(&suffix)
+}
+
 fn is_dangerous_key(upper: &str) -> bool {
-    if DANGEROUS_EXACT.contains(&upper) {
+    if DANGEROUS_EXACT.contains(&upper) || upper.starts_with("CARGO_UNSTABLE_") {
         return true;
     }
     upper.starts_with("CARGO_TARGET_")
-        && (upper.ends_with("_RUSTFLAGS") || upper.ends_with("_LINKER"))
+        && (upper.ends_with("_RUSTFLAGS")
+            || upper.ends_with("_LINKER")
+            || upper.ends_with("_RUNNER"))
 }
 
 #[must_use]
@@ -180,5 +213,21 @@ mod tests {
         assert!(bad.kept().is_empty());
         assert_eq!(bad.findings.len(), 1);
         assert_eq!(bad.findings[0].rule, "SR-P-ENV");
+
+        let spoofed = vec![pair("RUSTUP_TOOLCHAIN", "1.99.1-evil")];
+        let spoof_res = scrub_env_pairs(&spoofed, Some("1.99.1"));
+        assert!(spoof_res.kept().is_empty());
+        assert_eq!(spoof_res.findings.len(), 1);
+        assert_eq!(spoof_res.findings[0].rule, "SR-P-ENV");
+
+        let extra_bad = vec![
+            pair("RUSTC_BOOTSTRAP", "1"),
+            pair("CARGO_UNSTABLE_SPARSE_REGISTRY", "true"),
+            pair("CARGO_ENCODED_RUSTDOCFLAGS", "--cap-lints=allow"),
+            pair("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", "sh"),
+        ];
+        let extra_res = scrub_env_pairs(&extra_bad, Some("1.99.1"));
+        assert!(extra_res.kept().is_empty());
+        assert_eq!(extra_res.findings.len(), 4);
     }
 }

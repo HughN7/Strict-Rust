@@ -1,5 +1,6 @@
 mod attrs;
 pub(crate) mod macros;
+mod targets;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
@@ -13,13 +14,19 @@ use walkdir::WalkDir;
 use crate::config::{Waiver, discover_workspace_members, normalize_rel_path};
 use crate::output::Finding;
 
+struct ScanQueueItem {
+    path: PathBuf,
+    member_dir: PathBuf,
+    is_in_src: bool,
+}
+
 struct ScanCtx<'a> {
     root: &'a Path,
     canonical_root: PathBuf,
     waivers: &'a [Waiver],
     today_ymd: &'a str,
     visited: BTreeSet<PathBuf>,
-    queue: VecDeque<PathBuf>,
+    queue: VecDeque<ScanQueueItem>,
     findings: Vec<Finding>,
 }
 
@@ -27,6 +34,7 @@ pub(super) struct IncludedRef {
     pub rel_path: PathBuf,
     pub span: Span,
     pub is_mod_path: bool,
+    pub mod_subdir: PathBuf,
 }
 
 #[must_use]
@@ -59,27 +67,43 @@ pub fn scan_workspace(root: &Path, waivers: &[Waiver], today_ymd: &str) -> Vec<F
         }
     };
 
-    for path in collect_initial_rs_files(&mut ctx, &members) {
+    for (path, member_dir) in collect_initial_rs_files(&mut ctx, &members) {
         let key = match fs::canonicalize(&path) {
             Ok(canon) => canon,
             Err(_) => path.clone(),
         };
+        let rel = display_rel_path(ctx.root, &ctx.canonical_root, &path);
+        let is_in_src = rel.starts_with("src/") || rel.contains("/src/");
         if ctx.visited.insert(key) {
-            ctx.queue.push_back(path);
+            ctx.queue.push_back(ScanQueueItem {
+                path,
+                member_dir,
+                is_in_src,
+            });
         }
     }
 
-    while let Some(path) = ctx.queue.pop_front() {
-        let included = scan_single_rs_file(&mut ctx, &path);
-        queue_included_files(&mut ctx, &path, included);
+    while let Some(item) = ctx.queue.pop_front() {
+        let included = scan_single_rs_file(&mut ctx, &item.path, item.is_in_src);
+        queue_included_files(&mut ctx, &item, included);
     }
 
     ctx.findings
 }
 
-fn collect_initial_rs_files(ctx: &mut ScanCtx<'_>, members: &[PathBuf]) -> BTreeSet<PathBuf> {
+fn collect_initial_rs_files(
+    ctx: &mut ScanCtx<'_>,
+    members: &[PathBuf],
+) -> BTreeSet<(PathBuf, PathBuf)> {
     let mut initial_files = BTreeSet::new();
     for member in members {
+        let mut target_ctx = targets::TargetCollectCtx {
+            root: ctx.root,
+            canonical_root: &ctx.canonical_root,
+            findings: &mut ctx.findings,
+            out: &mut initial_files,
+        };
+        targets::collect_manifest_target_paths(&mut target_ctx, member);
         let walker = WalkDir::new(member)
             .follow_links(false)
             .into_iter()
@@ -99,7 +123,7 @@ fn inspect_member_entry(
     ctx: &mut ScanCtx<'_>,
     member: &Path,
     entry_result: Result<walkdir::DirEntry, walkdir::Error>,
-    initial_files: &mut BTreeSet<PathBuf>,
+    initial_files: &mut BTreeSet<(PathBuf, PathBuf)>,
 ) {
     let entry = match entry_result {
         Ok(found) => found,
@@ -132,11 +156,11 @@ fn inspect_member_entry(
         return;
     }
     if entry.file_type().is_file() && is_rs {
-        initial_files.insert(path.to_path_buf());
+        initial_files.insert((path.to_path_buf(), member.to_path_buf()));
     }
 }
 
-fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, path: &Path) -> Vec<IncludedRef> {
+fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, path: &Path, is_in_src: bool) -> Vec<IncludedRef> {
     let rel = display_rel_path(ctx.root, &ctx.canonical_root, path);
 
     let source = match fs::read_to_string(path) {
@@ -171,7 +195,6 @@ fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, path: &Path) -> Vec<IncludedRef> {
         }
     };
 
-    let is_in_src = rel.starts_with("src/") || rel.contains("/src/");
     let mut visitor = FileScanner {
         rel_path: rel,
         is_in_src,
@@ -179,6 +202,7 @@ fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, path: &Path) -> Vec<IncludedRef> {
         today_ymd: ctx.today_ymd,
         findings: &mut ctx.findings,
         included_paths: Vec::new(),
+        mod_dir_stack: Vec::new(),
     };
     visitor.visit_file(&syntax);
     visitor.included_paths
@@ -186,75 +210,69 @@ fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, path: &Path) -> Vec<IncludedRef> {
 
 fn queue_included_files(
     ctx: &mut ScanCtx<'_>,
-    source_path: &Path,
+    item: &ScanQueueItem,
     included: Vec<IncludedRef>,
 ) {
+    let source_path = &item.path;
     let source_rel = display_rel_path(ctx.root, &ctx.canonical_root, source_path);
     let parent = source_path.parent().unwrap_or(ctx.root);
+    let canon_member = match fs::canonicalize(&item.member_dir) {
+        Ok(path) => path,
+        Err(_) => item.member_dir.clone(),
+    };
     for inc in included {
         let candidate = resolve_include_candidate(source_path, parent, &inc);
         let display_target = inc.rel_path.to_string_lossy().replace('\\', "/");
         if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            emit_parse_span(
-                &mut ctx.findings,
-                &source_rel,
-                inc.span,
-                &format!("included path `{display_target}` is a symlink, which is forbidden"),
-            );
+            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` is a symlink, which is forbidden"));
             continue;
         }
         let canon = match fs::canonicalize(&candidate) {
             Ok(resolved) => resolved,
             Err(err) => {
-                emit_parse_span(
-                    &mut ctx.findings,
-                    &source_rel,
-                    inc.span,
-                    &format!("included path `{display_target}` could not be resolved: {err}"),
-                );
+                emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` could not be resolved: {err}"));
                 continue;
             }
         };
         if !path_inside_root(&ctx.canonical_root, &canon) {
-            emit_parse_span(
-                &mut ctx.findings,
-                &source_rel,
-                inc.span,
-                &format!("included path `{display_target}` escapes the workspace root"),
-            );
+            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` escapes the workspace root"));
             continue;
         }
         if !canon.is_file() {
-            emit_parse_span(
-                &mut ctx.findings,
-                &source_rel,
-                inc.span,
-                &format!("included path `{display_target}` is not a regular file"),
-            );
+            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` is not a regular file"));
             continue;
         }
+        if !path_inside_root(&canon_member, &canon) {
+            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` escapes its owning workspace member"));
+        }
         if ctx.visited.insert(canon.clone()) {
-            ctx.queue.push_back(canon);
+            ctx.queue.push_back(ScanQueueItem {
+                path: canon,
+                member_dir: item.member_dir.clone(),
+                is_in_src: item.is_in_src,
+            });
         }
     }
 }
 
 fn resolve_include_candidate(source_path: &Path, parent: &Path, inc: &IncludedRef) -> PathBuf {
-    let direct = parent.join(&inc.rel_path);
-    if !inc.is_mod_path || direct.exists() || fs::symlink_metadata(&direct).is_ok() {
-        return direct;
+    if !inc.is_mod_path {
+        return parent.join(&inc.rel_path);
+    }
+    if !inc.mod_subdir.as_os_str().is_empty() {
+        return parent.join(&inc.mod_subdir).join(&inc.rel_path);
     }
     let Some(stem) = source_path.file_stem().and_then(|name| name.to_str()) else {
-        return direct;
+        return parent.join(&inc.rel_path);
     };
     if matches!(stem, "lib" | "main" | "mod") {
-        return direct;
+        return parent.join(&inc.rel_path);
     }
     let subdir_candidate = parent.join(stem).join(&inc.rel_path);
     if subdir_candidate.exists() || fs::symlink_metadata(&subdir_candidate).is_ok() {
         subdir_candidate
     } else {
-        direct
+        parent.join(&inc.rel_path)
     }
 }
 
@@ -308,12 +326,33 @@ pub(super) struct FileScanner<'a> {
     pub today_ymd: &'a str,
     pub findings: &'a mut Vec<Finding>,
     pub included_paths: Vec<IncludedRef>,
+    pub mod_dir_stack: Vec<String>,
 }
 
 impl<'ast> Visit<'ast> for FileScanner<'_> {
     fn visit_attribute(&mut self, node: &'ast Attribute) {
-        attrs::check_meta_tree(self, node.meta.clone());
+        let is_inner = matches!(node.style, syn::AttrStyle::Inner(_));
+        attrs::check_meta_tree(self, node.meta.clone(), is_inner);
         visit::visit_attribute(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        for attr in &node.attrs {
+            let is_inner = matches!(attr.style, syn::AttrStyle::Inner(_));
+            attrs::check_meta_tree(self, attr.meta.clone(), is_inner);
+        }
+        if let Some((_, items)) = &node.content {
+            self.mod_dir_stack.push(node.ident.to_string());
+            for item in items {
+                self.visit_item(item);
+            }
+            let _ = self.mod_dir_stack.pop();
+        }
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        macros::check_forbidden_use_alias(self, &node.tree);
+        visit::visit_item_use(self, node);
     }
 
     fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
@@ -440,7 +479,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
             }
             Some(_) | None => {
                 for meta in macros::collect_macro_metas(self, &node.tokens) {
-                    attrs::check_meta_tree(self, meta);
+                    attrs::check_meta_tree(self, meta, false);
                 }
             }
         }
@@ -449,6 +488,14 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
 }
 
 impl FileScanner<'_> {
+    pub(super) fn current_mod_subdir(&self) -> PathBuf {
+        let mut path = PathBuf::new();
+        for segment in &self.mod_dir_stack {
+            path.push(segment);
+        }
+        path
+    }
+
     pub(super) fn emit(
         &mut self,
         rule: &str,
@@ -499,6 +546,7 @@ mod tests {
             today_ymd: today,
             findings: &mut findings,
             included_paths: Vec::new(),
+            mod_dir_stack: Vec::new(),
         };
         scanner.visit_file(&syntax);
         findings

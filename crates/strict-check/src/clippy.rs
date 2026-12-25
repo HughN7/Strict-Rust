@@ -211,7 +211,7 @@ struct DiagnosticSpan {
 pub fn run_clippy(root: &Path, env: &ScrubbedEnv) -> (Vec<Finding>, bool) {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
-        .args(["clippy", "--all-targets", "--all-features", "--message-format=json"]);
+        .args(["clippy", "--workspace", "--all-targets", "--all-features", "--message-format=json"]);
     env.apply_to_command(&mut cmd);
 
     let output = match cmd.output() {

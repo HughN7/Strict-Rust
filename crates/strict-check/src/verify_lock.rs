@@ -1,13 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
-use syn::Item;
-
-use crate::config::{
-    LockFile, StrictRustConfig, discover_workspace_members, normalize_rel_path,
-    sha256_file_normalized,
-};
+use crate::config::{LockFile, StrictRustConfig, sha256_file_normalized};
 use crate::env_scrub::ScrubbedEnv;
 use crate::lock;
 use crate::nextest;
@@ -16,6 +10,7 @@ use crate::review::{self, ReviewFile};
 use crate::verify_git::{
     collect_touched_paths, is_file_changed_vs_rev, is_lock_changed_vs_base, resolve_merge_base,
 };
+use crate::verify_mods::verify_locked_test_modules;
 
 pub(crate) struct LockVerifyState {
     pub locked_files_changed: usize,
@@ -131,6 +126,15 @@ fn verify_lock_and_review(
         Err(err) => {
             if lock_changed {
                 emit_lock_changed_error(req.base, &err.to_string(), findings);
+            } else {
+                findings.push(
+                    Finding::error(
+                        "SR-T-LOCK-CHANGED",
+                        format!("locked review `{}` could not be loaded: {err}", req.lock_doc.review),
+                        "restore the review file or re-run test review and `strict-check lock`",
+                    )
+                    .with_file(&req.lock_doc.review),
+                );
             }
             return (String::from("FAIL"), None, false);
         }
@@ -150,12 +154,30 @@ fn verify_lock_and_review(
             lock_changed,
         );
     }
-    if lock_changed {
-        for msg in rev_errors {
+    emit_invalid_review_errors(req, lock_changed, rev_errors, findings);
+    (String::from("FAIL"), None, false)
+}
+
+fn emit_invalid_review_errors(
+    req: &LockCheckRequest<'_>,
+    lock_changed: bool,
+    rev_errors: Vec<String>,
+    findings: &mut Vec<Finding>,
+) {
+    for msg in rev_errors {
+        if lock_changed {
             emit_lock_changed_error(req.base, &msg, findings);
+            continue;
         }
+        findings.push(
+            Finding::error(
+                "SR-T-LOCK-CHANGED",
+                format!("locked review `{}` is invalid: {msg}", req.lock_doc.review),
+                "have a fresh test-reviewer write a passing review and re-run `strict-check lock`",
+            )
+            .with_file(&req.lock_doc.review),
+        );
     }
-    (String::from("FAIL"), Some(review_doc), false)
 }
 
 fn load_locked_test_files(
@@ -288,115 +310,6 @@ fn check_protected_completeness(
         findings.push(Finding::error("SR-T-NEW-PROTECTED", format!("protected file `{rel_path}` on disk is missing from strict-rust.lock"), "remove the unlisted protected file or have the human re-run `strict-check lock` after review").with_file(rel_path));
     }
     missing_count
-}
-
-fn verify_locked_test_modules(root: &Path, lock_doc: &LockFile, findings: &mut Vec<Finding>) {
-    let module_paths = collect_test_module_paths(root, lock_doc);
-    for rel_path in module_paths {
-        verify_parent_mod_for_tests(root, &rel_path, findings);
-    }
-}
-
-fn collect_test_module_paths(root: &Path, lock_doc: &LockFile) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
-    for rel_path in lock_doc.files.keys() {
-        if rel_path.starts_with("crates/")
-            && rel_path.contains("/src/")
-            && (rel_path.ends_with("/tests.rs") || rel_path.ends_with("/tests/mod.rs"))
-        {
-            paths.insert(rel_path.clone());
-        }
-    }
-    if let Ok(members) = discover_workspace_members(root) {
-        for member in members {
-            add_disk_member_test_modules(root, &member, &mut paths);
-        }
-    }
-    paths
-}
-
-fn add_disk_member_test_modules(root: &Path, member: &Path, paths: &mut BTreeSet<String>) {
-    for candidate in [
-        member.join("src").join("tests.rs"),
-        member.join("src").join("tests").join("mod.rs"),
-    ] {
-        if candidate.is_file()
-            && let Some(rel) = normalize_rel_path(root, &candidate)
-        {
-            paths.insert(rel);
-        }
-    }
-}
-
-fn verify_parent_mod_for_tests(root: &Path, rel_path: &str, findings: &mut Vec<Finding>) {
-    let Some(parent_dir) = rel_path
-        .strip_suffix("/tests/mod.rs")
-        .or_else(|| rel_path.strip_suffix("/tests.rs"))
-    else {
-        return;
-    };
-
-    let candidate_rels: Vec<String> = if parent_dir.ends_with("/src") {
-        vec![format!("{parent_dir}/lib.rs"), format!("{parent_dir}/main.rs")]
-    } else {
-        vec![format!("{parent_dir}/mod.rs"), format!("{parent_dir}.rs")]
-    };
-
-    let existing: Vec<String> = candidate_rels
-        .into_iter()
-        .filter(|rel| root.join(rel).is_file())
-        .collect();
-    if existing.is_empty() {
-        findings.push(Finding::error("SR-T-NAMES", format!("test module `{rel_path}` has no parent module file in `{parent_dir}`"), "declare `#[cfg(test)] mod tests;` in the parent module or remove the disconnected tests file").with_file(rel_path));
-        return;
-    }
-
-    let mut found_external = false;
-    for parent_rel in &existing {
-        let (ext, inline) = inspect_parent_module_file(root, parent_rel, findings);
-        if ext {
-            found_external = true;
-        }
-        if inline {
-            findings.push(Finding::error("SR-T-NAMES", format!("parent module `{parent_rel}` defines an inline `mod tests {{ ... }}` block instead of external `mod tests;` for `{rel_path}`"), "replace the inline `mod tests { ... }` stub with `#[cfg(test)] mod tests;`").with_file(parent_rel));
-        }
-    }
-
-    if !found_external {
-        findings.push(Finding::error("SR-T-NAMES", format!("locked test module `{rel_path}` is disconnected (missing external `mod tests;` declaration)"), "restore `#[cfg(test)] mod tests;` in the parent module").with_file(rel_path));
-    }
-}
-
-fn inspect_parent_module_file(
-    root: &Path,
-    parent_rel: &str,
-    findings: &mut Vec<Finding>,
-) -> (bool, bool) {
-    let Ok(src) = fs::read_to_string(root.join(parent_rel)) else {
-        findings.push(Finding::error("SR-T-NAMES", format!("failed to read parent module `{parent_rel}`"), "ensure the parent module file is readable").with_file(parent_rel));
-        return (false, false);
-    };
-    let Ok(parsed) = syn::parse_file(&src) else {
-        findings.push(Finding::error("SR-T-NAMES", format!("failed to parse parent module `{parent_rel}` while checking `mod tests;`"), "fix Rust syntax errors in the parent module").with_file(parent_rel));
-        return (false, false);
-    };
-
-    let mut has_external = false;
-    let mut has_inline = false;
-    for item in &parsed.items {
-        let Item::Mod(item_mod) = item else {
-            continue;
-        };
-        if item_mod.ident != "tests" {
-            continue;
-        }
-        if item_mod.content.is_some() {
-            has_inline = true;
-        } else if !item_mod.attrs.iter().any(|attr| attr.path().is_ident("path")) {
-            has_external = true;
-        }
-    }
-    (has_external, has_inline)
 }
 
 fn verify_locked_test_names(

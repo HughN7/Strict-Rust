@@ -39,7 +39,7 @@ fn step_macro_tree(
     pos: usize,
     stack: &mut Vec<TokenStream>,
 ) -> usize {
-    if let Some((advance, attr_stream)) = extract_macro_attr_stream(trees, pos) {
+    if let Some((advance, attr_stream, _is_inner)) = extract_macro_attr_stream(trees, pos) {
         check_macro_attr_stream(ctx.rel_file, &attr_stream, ctx.findings);
         return pos.saturating_add(advance);
     }

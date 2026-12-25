@@ -205,6 +205,13 @@ All Stage 0 verification gates passed on Windows MSVC (`--offline`, VS2022 `vcva
   - **Anti-cheat (`anti_cheat*.rs`):** Added `Expr::RawAddr` and `Expr::Yield` traversal; detected `Expr::MethodCall` inside `kani::assume(...)`; rejected control-flow/block/macro sub-expressions and self-canceling `^`/`-`/`/`/`%` operations inside `kani::assume(...)`; preserved `kani_depth` into nested helper functions inside `#[kani::proof]` and into `#[cfg(kani)]` trait default methods; tracked scoped `use kani::any` / `use kani::any as ...` aliases (while keeping bare `assume(...)` forbidden) and per-field `Struct { x: kani::any() }` / tuple symbolic tracking.
   - **Verus runner (`verus.rs`):** Prevented fallback `proof fn` counting from masking explicit `verification results:: 0 verified, 0 errors` summaries.
 
+## Round 1 Adversarial Audit Remediation (`S4-04` real-world catch)
+- **Transitive `SR-D-AGE` catch on `template/Cargo.lock`:** Fixing `S4-04` (removing the `!ctx.all_catalog.contains(...)` guard so *all* `crates.io` registry dependencies — direct and transitive — are checked against `min_publish_age_days = 7`) caught two brand-new transitive releases already sitting in `template/Cargo.lock`:
+  - `libc 0.2.192` (`pubtime = "2026-12-20T00:52:09Z"`, `5.8d` old)
+  - `rustix 1.1.7` (`pubtime = "2026-12-22T00:41:26Z"`, `3.8d` old)
+- **Resolution:** Downgraded `rustix` first (`cargo update --offline -p rustix --precise 1.1.6`, `59.8d` old) and then `libc` (`cargo update --offline -p libc --precise 0.2.191`, `69.9d` old) inside `template/`, and bundled `template/Cargo.lock` in `init.rs` `BASE_TEMPLATE_FILES` so freshly initialized projects inherit aged transitive pins.
+
+
 
 
 

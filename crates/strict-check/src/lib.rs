@@ -14,6 +14,7 @@ pub mod hook_policy;
 pub mod init;
 pub mod lock;
 pub mod mutants;
+mod mutants_diff;
 pub mod nextest;
 pub mod output;
 pub mod policy;
@@ -27,6 +28,7 @@ pub mod spec_review;
 pub mod verify;
 mod verify_git;
 mod verify_lock;
+mod verify_mods;
 mod waiver;
 
 use std::env;

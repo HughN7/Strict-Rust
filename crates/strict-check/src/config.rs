@@ -259,6 +259,15 @@ pub fn load_waivers(root: &Path) -> Result<Vec<Waiver>, StrictCheckError> {
     let parsed: WaiversFile = toml::from_str(&content).map_err(|err| {
         StrictCheckError::Config(format!("failed to parse strict-rust.waivers.toml: {err}"))
     })?;
+    let mut seen_ids = BTreeSet::new();
+    for waiver in &parsed.waiver {
+        if !seen_ids.insert(waiver.id.as_str()) {
+            return Err(StrictCheckError::Config(format!(
+                "duplicate waiver id `{}` in strict-rust.waivers.toml",
+                waiver.id
+            )));
+        }
+    }
     Ok(parsed.waiver)
 }
 
@@ -418,7 +427,11 @@ pub fn discover_workspace_members(root: &Path) -> Result<Vec<PathBuf>, StrictChe
         include_set,
         exclude_set,
     };
-    Ok(collect_matching_members(root, &globs))
+    let mut members = collect_matching_members(root, &globs);
+    if value.get("package").is_some() && !members.iter().any(|member| member == root) {
+        members.insert(0, root.to_path_buf());
+    }
+    Ok(members)
 }
 
 fn parse_workspace_globs(value: &toml::Value, key: &str) -> Vec<String> {

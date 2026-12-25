@@ -33,12 +33,14 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "CLIPPY_CONF_DIR",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_ENCODED_RUSTDOCFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
     "CARGO_BUILD_RUSTDOCFLAGS",
     "CARGO_BUILD_RUSTC",
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
+    "RUSTC_BOOTSTRAP",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTDOCFLAGS",
@@ -72,23 +74,29 @@ fn check_repo_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
         });
 
     for entry_result in walker {
-        let Ok(entry) = entry_result else {
-            continue;
+        let entry = match entry_result {
+            Ok(found) => found,
+            Err(err) => {
+                findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("failed to traverse repository for cargo configs: {err}"), "fix directory permissions and broken symlinks").with_file("."));
+                continue;
+            }
         };
-        if !entry.file_type().is_file() || !is_cargo_config_file(entry.path()) {
+        let path = entry.path();
+        let is_symlink_cargo = entry.file_type().is_symlink()
+            && (path.file_name().and_then(|name| name.to_str()) == Some(".cargo")
+                || is_cargo_config_file(path));
+        if is_symlink_cargo {
+            let rel = normalize_rel_path(root, path)
+                .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
+            findings.push(Finding::error("SR-P-CARGO-CONFIG", "symlinked `.cargo` or cargo config file is forbidden inside the repository", "remove symlinked `.cargo` directories and config files").with_file(rel));
             continue;
         }
-        let path = entry.path();
+        if !entry.file_type().is_file() || !is_cargo_config_file(path) {
+            continue;
+        }
         let rel = normalize_rel_path(root, path)
             .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
-        findings.push(
-            Finding::error(
-                "SR-P-CARGO-CONFIG",
-                "cargo config file is forbidden inside the repository",
-                "remove `.cargo/config` and `.cargo/config.toml` from the repository",
-            )
-            .with_file(rel),
-        );
+        findings.push(Finding::error("SR-P-CARGO-CONFIG", "cargo config file is forbidden inside the repository", "remove `.cargo/config` and `.cargo/config.toml` from the repository").with_file(rel));
     }
 }
 
@@ -180,6 +188,18 @@ fn check_external_cargo_config(config_path: &Path, findings: &mut Vec<Finding>) 
             );
         }
     }
+    for table_key in ["source", "patch", "unstable"] {
+        if value.get(table_key).is_some() {
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("external cargo config sets forbidden table `[{table_key}]`"),
+                    "remove [source]/[patch]/[unstable] overrides from ancestor and CARGO_HOME cargo configs",
+                )
+                .with_file(display_path.clone()),
+            );
+        }
+    }
     check_external_env_table(&value, &display_path, findings);
     check_external_target_tables(&value, &display_path, findings);
 }
@@ -204,11 +224,13 @@ fn check_external_env_table(value: &toml::Value, display_path: &str, findings: &
 }
 
 fn is_forbidden_external_env_key(upper: &str) -> bool {
-    if FORBIDDEN_ENV_KEYS.contains(&upper) {
+    if FORBIDDEN_ENV_KEYS.contains(&upper) || upper.starts_with("CARGO_UNSTABLE_") {
         return true;
     }
     upper.starts_with("CARGO_TARGET_")
-        && (upper.ends_with("_RUSTFLAGS") || upper.ends_with("_LINKER"))
+        && (upper.ends_with("_RUSTFLAGS")
+            || upper.ends_with("_LINKER")
+            || upper.ends_with("_RUNNER"))
 }
 
 fn check_external_target_tables(
@@ -223,12 +245,15 @@ fn check_external_target_tables(
         let Some(table) = cfg.as_table() else {
             continue;
         };
-        for forbidden in ["rustflags", "linker"].into_iter().filter(|key| table.contains_key(*key)) {
+        for forbidden in ["rustflags", "linker", "runner"]
+            .into_iter()
+            .filter(|key| table.contains_key(*key))
+        {
             findings.push(
                 Finding::error(
                     "SR-P-CARGO-CONFIG",
                     format!("external cargo config sets forbidden key `target.{triple}.{forbidden}`"),
-                    "remove target rustflags/linker overrides from ancestor and CARGO_HOME cargo configs",
+                    "remove target rustflags/linker/runner overrides from ancestor and CARGO_HOME cargo configs",
                 )
                 .with_file(display_path.to_owned()),
             );
@@ -246,27 +271,29 @@ fn check_nested_clippy_files(root: &Path, findings: &mut Vec<Finding>) {
         });
 
     for entry_result in walker {
-        let Ok(entry) = entry_result else {
-            continue;
+        let entry = match entry_result {
+            Ok(found) => found,
+            Err(err) => {
+                findings.push(Finding::error("SR-P-CLIPPY-KEYS", format!("failed to traverse repository for clippy configs: {err}"), "fix directory permissions and broken symlinks").with_file("."));
+                continue;
+            }
         };
-        if !entry.file_type().is_file() {
-            continue;
-        }
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|file_name| file_name.to_str()) else {
             continue;
         };
-        if name == ".clippy.toml" || (name == "clippy.toml" && path.parent() != Some(root)) {
+        let is_clippy_name = name == ".clippy.toml" || name == "clippy.toml";
+        let is_bad_location = name == ".clippy.toml" || (name == "clippy.toml" && path.parent() != Some(root));
+        if entry.file_type().is_symlink() && is_clippy_name {
             let rel = normalize_rel_path(root, path)
                 .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
-            findings.push(
-                Finding::error(
-                    "SR-P-CLIPPY-KEYS",
-                    format!("unexpected clippy config file `{name}` outside workspace root"),
-                    "keep only the root `clippy.toml` and remove nested or hidden clippy configs",
-                )
-                .with_file(rel),
-            );
+            findings.push(Finding::error("SR-P-CLIPPY-KEYS", format!("symlinked clippy config file `{name}` is forbidden"), "replace symlink with a regular root `clippy.toml`").with_file(rel));
+            continue;
+        }
+        if entry.file_type().is_file() && is_bad_location {
+            let rel = normalize_rel_path(root, path)
+                .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
+            findings.push(Finding::error("SR-P-CLIPPY-KEYS", format!("unexpected clippy config file `{name}` outside workspace root"), "keep only the root `clippy.toml` and remove nested or hidden clippy configs").with_file(rel));
         }
     }
 }

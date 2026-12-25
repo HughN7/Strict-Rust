@@ -282,6 +282,18 @@ fn check_dep_table(
             check_catalog_membership(table_ctx, dep_key, ctx);
             continue;
         };
+        if table.contains_key("registry") {
+            ctx.has_external_deps = true;
+            ctx.findings.push(
+                Finding::error(
+                    "SR-D-CATALOG",
+                    format!("alternative registry dependency `{dep_key}` in [{}] is forbidden", table_ctx.section),
+                    "remove `registry = ...` and use vetted crates.io releases from [catalog]",
+                )
+                .with_file(table_ctx.rel_manifest),
+            );
+            continue;
+        }
         if table.contains_key("git") {
             ctx.has_external_deps = true;
             ctx.findings.push(
@@ -356,6 +368,18 @@ fn check_override_entries(
             check_catalog_membership(table_ctx, base_name, ctx);
             continue;
         };
+        if table.contains_key("registry") {
+            ctx.has_external_deps = true;
+            ctx.findings.push(
+                Finding::error(
+                    "SR-D-CATALOG",
+                    format!("alternative registry override `{entry_key}` in [{}] is forbidden", table_ctx.section),
+                    "remove `registry = ...` overrides and use vetted crates.io releases",
+                )
+                .with_file(table_ctx.rel_manifest),
+            );
+            continue;
+        }
         if table.contains_key("git") {
             ctx.has_external_deps = true;
             ctx.findings.push(

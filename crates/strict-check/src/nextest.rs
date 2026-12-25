@@ -31,7 +31,7 @@ struct NextestTestCase {
 pub fn list_tests(root: &Path, env: &ScrubbedEnv) -> Result<Vec<String>, StrictCheckError> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
-        .args(["nextest", "list", "--all-features", "--message-format", "json"]);
+        .args(["nextest", "list", "--workspace", "--all-features", "--message-format", "json"]);
     env.apply_to_command(&mut cmd);
 
     let output = cmd.output().map_err(|err| {
@@ -72,7 +72,7 @@ pub fn list_tests(root: &Path, env: &ScrubbedEnv) -> Result<Vec<String>, StrictC
 pub fn run_nextest(root: &Path, env: &ScrubbedEnv) -> Vec<Finding> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
-        .args(["nextest", "run", "--all-features"]);
+        .args(["nextest", "run", "--workspace", "--all-features"]);
     env.apply_to_command(&mut cmd);
 
     let output = match cmd.output() {
