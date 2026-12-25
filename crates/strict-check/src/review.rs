@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::StrictCheckError;
 use crate::config::sha256_file_normalized;
+use crate::lock;
+use crate::spec_lint::FenceState;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ReviewFile {
@@ -50,7 +52,11 @@ pub fn parse_spec_scenarios(root: &Path) -> Result<Vec<String>, StrictCheckError
     })?;
 
     let mut ids = BTreeSet::new();
+    let mut fence = FenceState::default();
     for line in content.lines() {
+        if fence.advance(line) {
+            continue;
+        }
         let Some(rest) = line.strip_prefix("## ") else {
             continue;
         };
@@ -58,8 +64,10 @@ pub fn parse_spec_scenarios(root: &Path) -> Result<Vec<String>, StrictCheckError
             .split(|ch: char| ch == ':' || ch.is_whitespace())
             .next()
             .unwrap_or("");
-        if is_scenario_id(token) {
-            ids.insert(token.to_owned());
+        if is_scenario_id(token) && !ids.insert(token.to_owned()) {
+            return Err(StrictCheckError::Config(format!(
+                "duplicate scenario heading `{token}` in spec/behaviour.md"
+            )));
         }
     }
 
@@ -83,16 +91,24 @@ pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, S
     let mut names = Vec::new();
     for entry in fs::read_dir(&review_dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if file_name.ends_with(".json") {
-            names.push(file_name.to_owned());
+        if file_name.starts_with("spec-") || !file_name.ends_with(".json") {
+            continue;
         }
+        if file_type.is_symlink() {
+            return Err(StrictCheckError::Config(format!(
+                "symlink `{}` is not allowed in review/",
+                path.display()
+            )));
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        names.push(file_name.to_owned());
     }
 
     names.sort();
@@ -105,17 +121,28 @@ pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, S
 }
 
 pub fn load_review(root: &Path, rel_path: &str) -> Result<ReviewFile, StrictCheckError> {
-    if rel_path.is_empty()
-        || rel_path.contains('\\')
-        || rel_path.contains("..")
-        || !rel_path.starts_with("review/")
-        || !rel_path.ends_with(".json")
-    {
+    let is_valid_rel = rel_path
+        .strip_prefix("review/")
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.starts_with("spec-")
+                && rest.ends_with(".json")
+        });
+    if rel_path.contains('\\') || rel_path.contains("..") || !is_valid_rel {
         return Err(StrictCheckError::Config(format!(
-            "invalid review path `{rel_path}` (must be review/<id>.json)"
+            "invalid test review path `{rel_path}` (must be single-segment review/<non-spec-id>.json)"
         )));
     }
     let path = root.join(rel_path);
+    let meta = fs::symlink_metadata(&path).map_err(|err| {
+        StrictCheckError::Config(format!("failed to read review `{rel_path}`: {err}"))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(StrictCheckError::Config(format!(
+            "review `{rel_path}` cannot be a symlink"
+        )));
+    }
     let content = fs::read_to_string(&path).map_err(|err| {
         StrictCheckError::Config(format!("failed to read review `{rel_path}`: {err}"))
     })?;
@@ -210,6 +237,17 @@ fn validate_review_scenarios(
     scenario_ids: &[String],
     errors: &mut Vec<String>,
 ) {
+    let mut seen_ids = BTreeSet::new();
+    for scenario in &review.scenarios {
+        if !seen_ids.insert(scenario.id.as_str()) {
+            errors.push(format!(
+                "duplicate scenario `{}` in review.scenarios",
+                scenario.id
+            ));
+        }
+        validate_scenario_tests(scenario, errors);
+    }
+
     for scenario_id in scenario_ids {
         let matching = review
             .scenarios
@@ -236,9 +274,22 @@ fn validate_review_scenarios(
     }
 }
 
+fn validate_scenario_tests(scenario: &ReviewScenario, errors: &mut Vec<String>) {
+    let needle = lock::scenario_needle(&scenario.id);
+    for test_name in &scenario.tests {
+        if test_name.trim().is_empty() || !lock::scenario_matches_test(&scenario.id, test_name) {
+            errors.push(format!(
+                "review scenario `{}` lists test `{test_name}` which does not match `{needle}`",
+                scenario.id
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn scenario_id_format() {
@@ -247,5 +298,57 @@ mod tests {
         assert!(!is_scenario_id("SR-"));
         assert!(!is_scenario_id("SR-abc"));
         assert!(!is_scenario_id("001"));
+    }
+
+    #[test]
+    fn parse_spec_scenarios_rejects_duplicates() {
+        let Ok(tmp) = TempDir::new() else {
+            return;
+        };
+        if fs::create_dir_all(tmp.path().join("spec")).is_err() {
+            return;
+        }
+        if fs::write(
+            tmp.path().join("spec/behaviour.md"),
+            "## SR-001: First\n## SR-001: Duplicate\n",
+        )
+        .is_err()
+        {
+            return;
+        }
+        let res = parse_spec_scenarios(tmp.path());
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn validate_review_scenarios_rejects_duplicates_and_mismatched_tests() {
+        let review = ReviewFile {
+            schema: 1,
+            verdict: String::from("pass"),
+            reviewer: ReviewerMeta {
+                tool: String::from("claude"),
+                model: String::from("m"),
+                fresh_session: true,
+            },
+            files: BTreeMap::new(),
+            scenarios: vec![
+                ReviewScenario {
+                    id: String::from("SR-001"),
+                    tests: vec![String::from("behaviour::sr_0010_wrong")],
+                    ok: true,
+                },
+                ReviewScenario {
+                    id: String::from("SR-001"),
+                    tests: vec![String::from("behaviour::sr_001_ok")],
+                    ok: true,
+                },
+            ],
+            problems: Vec::new(),
+            equivalent_mutants: Vec::new(),
+        };
+        let mut errors = Vec::new();
+        validate_review_scenarios(&review, &[String::from("SR-001")], &mut errors);
+        assert!(errors.iter().any(|msg| msg.contains("duplicate scenario")));
+        assert!(errors.iter().any(|msg| msg.contains("does not match")));
     }
 }

@@ -1,20 +1,26 @@
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::clippy;
 use crate::config::{
-    LockFile, StrictRustConfig, Waiver, load_config, load_lock, load_toolchain_channel,
-    load_waivers, today_utc_ymd,
+    AssuranceTier, LockFile, StrictRustConfig, Waiver, load_config, load_lock,
+    load_toolchain_channel, load_waivers, today_utc_ymd,
 };
 use crate::deps::{self, DepsCheckRequest};
 use crate::env_scrub::{self, ScrubbedEnv};
+use crate::hardened;
 use crate::mutants::{self, MutationRequest, MutationSummary};
 use crate::nextest;
 use crate::output::{Finding, Report, Severity};
 use crate::policy;
+use crate::proof::{self, ProofVerifySummary};
 use crate::receipt::Receipt;
 use crate::review::{self, ReviewFile};
 use crate::scanner;
+use crate::spec_lint;
+use crate::spec_review;
 use crate::verify_git::resolve_short_sha;
 use crate::verify_lock::{LockCheckRequest, LockVerifyState, verify_lock_section};
 
@@ -33,14 +39,22 @@ struct VerifyInputs {
     lock_file: Option<LockFile>,
 }
 
+struct TestRunResult {
+    total_failures: usize,
+    failed_lines: Vec<String>,
+}
+
 struct ReceiptInputs<'a> {
+    compiled_ok: bool,
     registered_waivers: usize,
     scenarios_total: usize,
-    test_failures: usize,
+    test_run: &'a TestRunResult,
+    lock_file: Option<&'a LockFile>,
     lock_state: &'a LockVerifyState,
     deps_outside_catalog: usize,
     deps_too_new: usize,
     mutants: &'a MutationSummary,
+    proof: &'a ProofVerifySummary,
 }
 
 #[must_use]
@@ -59,6 +73,8 @@ pub fn run_verify(root: &Path, base: &str, ci: bool) -> Report {
 
     // Pass None for lock_mismatch_severity so verify reports SR-T-HASH (error) without duplicate SR-P-LOCK.
     ctx.findings.extend(policy::check_policy(root, None));
+    run_verify_spec_gates(&mut ctx, &inputs);
+
     let today = today_utc_ymd();
     ctx.findings
         .extend(scanner::scan_workspace(root, &inputs.waivers, &today));
@@ -66,29 +82,40 @@ pub fn run_verify(root: &Path, base: &str, ci: bool) -> Report {
     let (clippy_findings, compiled_ok) = clippy::run_clippy(root, &ctx.scrubbed);
     ctx.findings.extend(clippy_findings);
 
-    let test_failures = run_verify_tests(&mut ctx, compiled_ok);
+    let test_run = run_verify_tests(&mut ctx, compiled_ok);
     let lock_state = run_verify_lock(&mut ctx, compiled_ok, &inputs);
     let (outside_catalog, too_new) = run_verify_deps(&mut ctx, inputs.config.as_ref());
     let mut_summary =
         run_verify_mutants(&mut ctx, compiled_ok, &inputs, lock_state.loaded_review.as_ref());
+    run_verify_hardened(&mut ctx, inputs.config.as_ref());
+    let proof_summary = proof::verify_proof_gates(
+        ctx.root,
+        inputs.config.as_ref(),
+        &ctx.scrubbed,
+        &mut ctx.findings,
+    );
 
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut report = Report::from_findings("verify", std::mem::take(&mut ctx.findings), duration_ms);
     let receipt_inputs = ReceiptInputs {
+        compiled_ok,
         registered_waivers: inputs.waivers.len(),
         scenarios_total: inputs.spec_scenarios.len(),
-        test_failures,
+        test_run: &test_run,
+        lock_file: inputs.lock_file.as_ref(),
         lock_state: &lock_state,
         deps_outside_catalog: outside_catalog,
         deps_too_new: too_new,
         mutants: &mut_summary,
+        proof: &proof_summary,
     };
-    let receipt = build_verify_receipt(
-        &ctx,
-        inputs.config.as_ref(),
-        &receipt_inputs,
-        &report,
-    );
+    let receipt = build_verify_receipt(&ctx, inputs.config.as_ref(), &receipt_inputs, &report);
+    write_receipt_or_warn(root, &receipt, &mut report);
+    report.receipt = Some(receipt);
+    report
+}
+
+fn write_receipt_or_warn(root: &Path, receipt: &Receipt, report: &mut Report) {
     if let Err(err) = receipt.write_json(root) {
         report.findings.push(
             Finding::warn(
@@ -99,8 +126,26 @@ pub fn run_verify(root: &Path, base: &str, ci: bool) -> Report {
             .with_file("target/strict-rust/receipt.json"),
         );
     }
-    report.receipt = Some(receipt);
-    report
+}
+
+fn run_verify_spec_gates(ctx: &mut VerifyCtx<'_>, inputs: &VerifyInputs) {
+    let spec_res = spec_lint::lint_spec_file(ctx.root);
+    ctx.findings.extend(spec_res.findings);
+    let require_spec_review = inputs
+        .config
+        .as_ref()
+        .is_some_and(StrictRustConfig::require_spec_review);
+    let review_scenarios = if inputs.spec_scenarios.is_empty() {
+        &spec_res.scenario_ids
+    } else {
+        &inputs.spec_scenarios
+    };
+    ctx.findings.extend(spec_review::check_spec_review(
+        ctx.root,
+        require_spec_review,
+        review_scenarios,
+        true,
+    ));
 }
 
 fn load_verify_inputs(root: &Path, findings: &mut Vec<Finding>) -> VerifyInputs {
@@ -140,17 +185,30 @@ fn load_verify_inputs(root: &Path, findings: &mut Vec<Finding>) -> VerifyInputs 
     }
 }
 
-fn run_verify_tests(ctx: &mut VerifyCtx<'_>, compiled_ok: bool) -> usize {
+fn run_verify_tests(ctx: &mut VerifyCtx<'_>, compiled_ok: bool) -> TestRunResult {
     if !compiled_ok {
-        return 0;
+        return TestRunResult {
+            total_failures: 0,
+            failed_lines: Vec::new(),
+        };
     }
     let nextest_findings = nextest::run_nextest(ctx.root, &ctx.scrubbed);
-    let failures = nextest_findings
-        .iter()
-        .filter(|finding| matches!(finding.severity, Severity::Error))
-        .count();
+    let mut total_failures: usize = 0;
+    let mut failed_lines = Vec::new();
+    for finding in &nextest_findings {
+        if !matches!(finding.severity, Severity::Error) {
+            continue;
+        }
+        total_failures = total_failures.saturating_add(1);
+        if finding.message.starts_with("test failed: ") {
+            failed_lines.push(finding.message.clone());
+        }
+    }
     ctx.findings.extend(nextest_findings);
-    failures
+    TestRunResult {
+        total_failures,
+        failed_lines,
+    }
 }
 
 fn run_verify_lock(
@@ -239,6 +297,19 @@ fn run_verify_mutants(
     summary
 }
 
+fn run_verify_hardened(ctx: &mut VerifyCtx<'_>, config: Option<&StrictRustConfig>) {
+    let Some(cfg) = config else {
+        return;
+    };
+    let Some(tier) = cfg.assurance_tier() else {
+        return;
+    };
+    if tier >= AssuranceTier::Hardened {
+        ctx.findings
+            .extend(hardened::run_hardened_gates(ctx.root, cfg, &ctx.scrubbed));
+    }
+}
+
 fn build_verify_receipt(
     ctx: &VerifyCtx<'_>,
     config: Option<&StrictRustConfig>,
@@ -261,7 +332,11 @@ fn build_verify_receipt(
         Some(cfg) => (percent_u32(cfg.mutation.score_soft_floor).unwrap_or(80), cfg.min_publish_age_days),
         None => (80_u32, 7_u64),
     };
-    let locked_tests_passed = inputs.lock_state.locked_tests_total.saturating_sub(inputs.test_failures);
+    let locked_tests_passed = compute_locked_tests_passed(
+        inputs.compiled_ok,
+        inputs.lock_file,
+        inputs.test_run,
+    );
     Receipt {
         verdict: String::from(if report.summary.errors == 0 { "PASS" } else { "FAIL" }),
         mode: String::from(if ctx.ci { "CI" } else { "local" }),
@@ -285,10 +360,141 @@ fn build_verify_receipt(
         new_deps_outside_catalog: inputs.deps_outside_catalog,
         new_deps_too_new: inputs.deps_too_new,
         min_publish_age_days: min_age_days,
-        declared_capabilities: String::from("fs none, net none (declared, not proven)"),
+        declared_capabilities: derive_declared_capabilities(ctx.root),
+        assurance: inputs.proof.assurance.clone(),
+        proof_backend: inputs.proof.backend.clone(),
+        proof_status: inputs.proof.status.clone(),
+        proofs_checked: inputs.proof.proofs_checked,
+        proof_cheats_found: inputs.proof.cheats_found,
         not_checked: String::from("business rules, unsafe inside deps"),
         findings: report.findings.clone(),
     }
+}
+
+fn compute_locked_tests_passed(
+    compiled_ok: bool,
+    lock_file: Option<&LockFile>,
+    test_run: &TestRunResult,
+) -> usize {
+    if !compiled_ok {
+        return 0;
+    }
+    let Some(lock_doc) = lock_file else {
+        return 0;
+    };
+    let total = lock_doc.tests.names.len();
+    if test_run.total_failures == 0 {
+        return total;
+    }
+    let parsed_fails: Vec<(&str, &str)> = test_run
+        .failed_lines
+        .iter()
+        .filter_map(|line| parse_nextest_fail_line(line))
+        .collect();
+    if parsed_fails.is_empty() {
+        return total.saturating_sub(test_run.total_failures.min(total));
+    }
+
+    let mut failed_locked: BTreeSet<&str> = BTreeSet::new();
+    for locked_name in &lock_doc.tests.names {
+        let hit = parsed_fails
+            .iter()
+            .any(|(suite, case)| nextest_fail_matches_locked(suite, case, locked_name));
+        if hit {
+            failed_locked.insert(locked_name.as_str());
+        }
+    }
+    total.saturating_sub(failed_locked.len().min(total))
+}
+
+fn parse_nextest_fail_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.strip_prefix("test failed: ").unwrap_or(line).trim();
+    let (_, after_bracket) = trimmed.split_once("] ")?;
+    let mut tokens = after_bracket.split_whitespace().peekable();
+    if let Some(first) = tokens.peek().copied()
+        && first.starts_with('(')
+        && first.ends_with(')')
+    {
+        let _ = tokens.next();
+    }
+    let first = tokens.next()?;
+    let second = tokens.next();
+    match second {
+        Some(case) => Some((first, case)),
+        None => Some(("", first)),
+    }
+}
+
+fn nextest_fail_matches_locked(suite: &str, case: &str, locked_name: &str) -> bool {
+    if suite.is_empty() {
+        return case == locked_name;
+    }
+    let Some((bin, expected_case)) = locked_name.split_once("::") else {
+        return case == locked_name;
+    };
+    if case != expected_case {
+        return false;
+    }
+    suite == bin || suite.ends_with(&format!("::{bin}"))
+}
+
+fn derive_declared_capabilities(root: &Path) -> String {
+    let clippy_path = root.join("clippy.toml");
+    let Ok(clippy_src) = fs::read_to_string(clippy_path) else {
+        return String::from("unknown (clippy.toml unavailable)");
+    };
+    let Ok(clippy_val) = toml::from_str::<toml::Value>(&clippy_src) else {
+        return String::from("unknown (clippy.toml invalid)");
+    };
+    let disallowed = collect_disallowed_paths(&clippy_val);
+    let fs_banned = disallowed.iter().any(|path| path.starts_with("std::fs::"));
+    let net_banned = disallowed.iter().any(|path| path.starts_with("std::net::"));
+    let has_cap_std = cargo_lock_has_package(root, "cap-std");
+
+    let fs_cap = if has_cap_std && fs_banned {
+        "fs cap-std"
+    } else if has_cap_std {
+        "fs cap-std + std::fs"
+    } else if fs_banned {
+        "fs none"
+    } else {
+        "fs std::fs"
+    };
+    let net_cap = if net_banned { "net none" } else { "net std::net" };
+    format!("{fs_cap}, {net_cap} (declared, not proven)")
+}
+
+fn collect_disallowed_paths(clippy_val: &toml::Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    for key in ["disallowed-methods", "disallowed-types"] {
+        let Some(entries) = clippy_val.get(key).and_then(toml::Value::as_array) else {
+            continue;
+        };
+        let extracted = entries.iter().filter_map(|entry| {
+            entry
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .or_else(|| entry.as_str())
+                .map(str::to_owned)
+        });
+        paths.extend(extracted);
+    }
+    paths
+}
+
+fn cargo_lock_has_package(root: &Path, target: &str) -> bool {
+    let Ok(content) = fs::read_to_string(root.join("Cargo.lock")) else {
+        return false;
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&content) else {
+        return false;
+    };
+    let Some(packages) = parsed.get("package").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    packages
+        .iter()
+        .any(|pkg| pkg.get("name").and_then(toml::Value::as_str) == Some(target))
 }
 
 fn compute_mutation_score_pct(killed: usize, denom: usize) -> Option<u32> {
@@ -303,4 +509,74 @@ fn compute_mutation_score_pct(killed: usize, denom: usize) -> Option<u32> {
 fn percent_u32(ratio: f64) -> Option<u32> {
     let pct_float = (ratio * 100.0).round();
     format!("{pct_float:.0}").parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn nextest_failure_matching_ignores_inline_builder_tests() {
+        let locked = vec![
+            String::from("app_core::tests::sr_001_overflow"),
+            String::from("behaviour::sr_001_sum"),
+        ];
+        let test_run = TestRunResult {
+            total_failures: 2,
+            failed_lines: vec![
+                String::from("test failed: FAIL [   0.002s] app_core builder_inline::helper_fail"),
+                String::from("test failed: FAIL [   0.003s] app_core::behaviour sr_001_sum"),
+            ],
+        };
+        let lock_doc = LockFile {
+            schema: 1,
+            strict_check_version: String::from("0.1.0"),
+            locked_at: String::new(),
+            review: String::new(),
+            files: std::collections::BTreeMap::new(),
+            tests: crate::config::LockedTests { names: locked },
+            scenarios: crate::config::LockedScenarios::default(),
+        };
+        assert_eq!(
+            compute_locked_tests_passed(true, Some(&lock_doc), &test_run),
+            1
+        );
+        assert_eq!(
+            compute_locked_tests_passed(false, Some(&lock_doc), &test_run),
+            0
+        );
+    }
+
+    #[test]
+    fn declared_capabilities_reflects_clippy_and_cargo_lock() {
+        let Ok(tmp) = TempDir::new() else {
+            return;
+        };
+        if fs::write(
+            tmp.path().join("clippy.toml"),
+            "disallowed-methods = [{ path = \"std::fs::read\" }]\ndisallowed-types = [{ path = \"std::net::TcpStream\" }]\n",
+        )
+        .is_err()
+        {
+            return;
+        }
+        assert_eq!(
+            derive_declared_capabilities(tmp.path()),
+            "fs none, net none (declared, not proven)"
+        );
+
+        if fs::write(
+            tmp.path().join("Cargo.lock"),
+            "[[package]]\nname = \"cap-std\"\nversion = \"3.0.0\"\n",
+        )
+        .is_err()
+        {
+            return;
+        }
+        assert_eq!(
+            derive_declared_capabilities(tmp.path()),
+            "fs cap-std, net none (declared, not proven)"
+        );
+    }
 }

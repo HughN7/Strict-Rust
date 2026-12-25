@@ -102,9 +102,6 @@ pub fn run_init(root: &Path, agents: Option<&[AgentTool]>) -> Report {
 }
 
 fn collect_init_files(agents: Option<&[AgentTool]>) -> BTreeMap<String, String> {
-    let mut files = base_template_files();
-    files.extend(adapters::ci_files());
-
     let selected: Vec<AgentTool> = match agents {
         Some(list) if !list.is_empty() => list.to_vec(),
         Some(_) | None => vec![
@@ -113,6 +110,10 @@ fn collect_init_files(agents: Option<&[AgentTool]>) -> BTreeMap<String, String> 
             AgentTool::Antigravity,
         ],
     };
+
+    let mut files = base_template_files(&selected);
+    files.extend(adapters::ci_files());
+
     for agent in selected {
         let adapter_files = match agent {
             AgentTool::Claude => adapters::claude_adapter_files(),
@@ -124,16 +125,43 @@ fn collect_init_files(agents: Option<&[AgentTool]>) -> BTreeMap<String, String> 
     files
 }
 
-fn base_template_files() -> BTreeMap<String, String> {
+fn base_template_files(selected_agents: &[AgentTool]) -> BTreeMap<String, String> {
     let mut files: BTreeMap<String, String> = BASE_TEMPLATE_FILES
         .iter()
         .map(|(path, content)| (String::from(*path), String::from(*content)))
         .collect();
+    if let Some(raw_toml) = files.get("strict-rust.toml").cloned() {
+        files.insert(
+            String::from("strict-rust.toml"),
+            update_strict_rust_agents(&raw_toml, selected_agents),
+        );
+    }
     files.insert(
         String::from("AGENTS.md"),
         String::from(adapters::template_agents_md()),
     );
     files
+}
+
+fn update_strict_rust_agents(raw_toml: &str, selected: &[AgentTool]) -> String {
+    let mut labels = Vec::new();
+    for agent in selected {
+        let quoted = match agent {
+            AgentTool::Claude => "\"claude\"",
+            AgentTool::Codex => "\"codex\"",
+            AgentTool::Antigravity => "\"antigravity\"",
+        };
+        if !labels.contains(&quoted) {
+            labels.push(quoted);
+        }
+    }
+    let replacement = format!("enabled = [{}]", labels.join(", "));
+    let target = "enabled = [\"claude\", \"codex\", \"antigravity\"]";
+    if raw_toml.contains(target) {
+        raw_toml.replacen(target, &replacement, 1)
+    } else {
+        raw_toml.to_owned()
+    }
 }
 
 fn write_init_files(root: &Path, files: BTreeMap<String, String>, findings: &mut Vec<Finding>) {
@@ -253,4 +281,26 @@ fn render_deny_toml(build_crates: &BTreeSet<String>) -> String {
     format!(
         "[graph]\nall-features = true\n\n[advisories]\nyanked = \"deny\"\n\n[bans]\nwildcards = \"deny\"\nmultiple-versions = \"warn\"\n\n[bans.build]\nallow-build-scripts = [\n{allow_list}]\n\n[sources]\nunknown-registry = \"deny\"\nunknown-git = \"deny\"\n\n[licenses]\nallow = [\"MIT\", \"Apache-2.0\", \"Unicode-3.0\", \"BSD-3-Clause\"]\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_init_files_updates_enabled_agents_in_strict_rust_toml() {
+        let claude_only = collect_init_files(Some(&[AgentTool::Claude, AgentTool::Claude]));
+        let toml_text = claude_only.get("strict-rust.toml").map(String::as_str);
+        assert!(toml_text.is_some_and(|text| text.contains("enabled = [\"claude\"]")));
+        assert!(claude_only.contains_key(".claude/builder.settings.json"));
+        assert!(!claude_only.contains_key(".codex/config.toml"));
+        assert!(!claude_only.contains_key(".agents/hooks.json"));
+
+        let all_default = collect_init_files(None);
+        let default_toml = all_default.get("strict-rust.toml").map(String::as_str);
+        assert!(
+            default_toml
+                .is_some_and(|text| text.contains("enabled = [\"claude\", \"codex\", \"antigravity\"]"))
+        );
+    }
 }

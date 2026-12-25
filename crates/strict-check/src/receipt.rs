@@ -31,6 +31,11 @@ pub struct Receipt {
     pub new_deps_too_new: usize,
     pub min_publish_age_days: u64,
     pub declared_capabilities: String,
+    pub assurance: String,
+    pub proof_backend: String,
+    pub proof_status: String,
+    pub proofs_checked: usize,
+    pub proof_cheats_found: usize,
     pub not_checked: String,
     pub findings: Vec<Finding>,
 }
@@ -62,6 +67,8 @@ impl Receipt {
              {:<39}{} (soft floor {}%)\n\
              {:<39}{} outside catalog, {} newer than {} days\n\
              {:<39}{}\n\
+             {:<39}{}\n\
+             {:<39}{} ({}, {} checked, {} cheats)\n\
              {:<39}{}\n",
             self.verdict, self.mode, self.strict_check_version, self.base_ref,
             "Unsafe in workspace source:", self.unsafe_count,
@@ -73,6 +80,8 @@ impl Receipt {
             "Mutation score:", score_display, self.score_soft_floor_pct,
             "New dependencies:", self.new_deps_outside_catalog, self.new_deps_too_new, self.min_publish_age_days,
             "Declared capabilities:", self.declared_capabilities,
+            "Assurance tier:", self.assurance,
+            "Proof verification:", self.proof_backend, self.proof_status, self.proofs_checked, self.proof_cheats_found,
             "Not checked:", self.not_checked,
         );
         if !self.findings.is_empty() {

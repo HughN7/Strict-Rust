@@ -1,3 +1,6 @@
+mod assurance;
+mod lints;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -5,10 +8,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::config::{
-    LockFile, ToolchainFile, discover_workspace_members, normalize_rel_path,
-    sha256_file_normalized,
-};
+use crate::config::{LockFile, ToolchainFile, normalize_rel_path, sha256_file_normalized};
 use crate::output::{Finding, Severity};
 
 const ALLOWED_CLIPPY_KEYS: &[&str] = &[
@@ -23,75 +23,43 @@ const ALLOWED_CLIPPY_KEYS: &[&str] = &[
 
 const FORBIDDEN_BUILD_KEYS: &[&str] = &[
     "rustflags",
+    "rustdocflags",
     "rustc-wrapper",
     "rustc-workspace-wrapper",
     "rustc",
 ];
 
+const FORBIDDEN_ENV_KEYS: &[&str] = &[
+    "CLIPPY_CONF_DIR",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_RUSTDOCFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTDOCFLAGS",
+    "RUSTUP_TOOLCHAIN",
+];
+
 #[must_use]
 pub fn check_policy(root: &Path, lock_mismatch_severity: Option<Severity>) -> Vec<Finding> {
     let mut findings = Vec::new();
-    check_member_lints(root, &mut findings);
+    lints::check_workspace_lints(root, &mut findings);
+    lints::check_member_lints(root, &mut findings);
     check_repo_cargo_configs(root, &mut findings);
     check_external_cargo_configs(root, &mut findings);
     check_nested_clippy_files(root, &mut findings);
     check_root_clippy_keys(root, &mut findings);
     check_toolchain_pin(root, &mut findings);
+    assurance::check_assurance_config(root, &mut findings);
     if let Some(severity) = lock_mismatch_severity {
         check_lock_hashes(root, severity, &mut findings);
     }
     findings
-}
-
-fn check_member_lints(root: &Path, findings: &mut Vec<Finding>) {
-    let members = match discover_workspace_members(root) {
-        Ok(list) => list,
-        Err(err) => {
-            findings.push(
-                Finding::error(
-                    "SR-P-LINTS-INHERIT",
-                    format!("could not enumerate workspace members: {err}"),
-                    "ensure root Cargo.toml is valid TOML with valid [workspace].members globs",
-                )
-                .with_file("Cargo.toml"),
-            );
-            return;
-        }
-    };
-
-    for member in members {
-        check_single_member_manifest(root, &member, findings);
-    }
-}
-
-fn check_single_member_manifest(root: &Path, member: &Path, findings: &mut Vec<Finding>) {
-    let manifest_path = member.join("Cargo.toml");
-    let rel =
-        normalize_rel_path(root, &manifest_path).unwrap_or_else(|| String::from("Cargo.toml"));
-    let content = match fs::read_to_string(&manifest_path) {
-        Ok(text) => text,
-        Err(err) => {
-            findings.push(Finding::error("SR-P-LINTS-INHERIT", format!("could not read member manifest: {err}"), "ensure the member Cargo.toml is readable").with_file(rel));
-            return;
-        }
-    };
-    let value: toml::Value = match toml::from_str(&content) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            findings.push(Finding::error("SR-P-LINTS-INHERIT", format!("could not parse member Cargo.toml: {err}"), "fix TOML syntax in the member manifest").with_file(rel));
-            return;
-        }
-    };
-    let Some(lints_table) = value.get("lints").and_then(toml::Value::as_table) else {
-        findings.push(Finding::error("SR-P-LINTS-INHERIT", "workspace member is missing `[lints] workspace = true`", "add `[lints]\\nworkspace = true` to the member Cargo.toml").with_file(rel));
-        return;
-    };
-    if lints_table.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
-        findings.push(Finding::error("SR-P-LINTS-INHERIT", "workspace member does not set `[lints] workspace = true`", "set `[lints]\\nworkspace = true` in the member Cargo.toml").with_file(rel.clone()));
-    }
-    for key in lints_table.keys().filter(|key| key.as_str() != "workspace") {
-        findings.push(Finding::error("SR-P-LINTS-LOCAL", format!("workspace member defines local lint table key `[lints.{key}]`"), "remove local lint overrides and inherit only `[lints] workspace = true`").with_file(rel.clone()));
-    }
 }
 
 fn check_repo_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
@@ -148,11 +116,11 @@ fn check_external_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
             ancestor.join(".cargo").join("config"),
             ancestor.join(".cargo").join("config.toml"),
         ];
-        external_configs.extend(candidates.into_iter().filter(|candidate| candidate.is_file()));
+        external_configs.extend(candidates.into_iter().filter(|cand| cand.is_file()));
     }
     if let Some(cargo_home) = cargo_home_dir() {
         let candidates = [cargo_home.join("config"), cargo_home.join("config.toml")];
-        external_configs.extend(candidates.into_iter().filter(|candidate| candidate.is_file()));
+        external_configs.extend(candidates.into_iter().filter(|cand| cand.is_file()));
     }
 
     for config_path in external_configs {
@@ -175,22 +143,79 @@ fn check_external_cargo_config(config_path: &Path, findings: &mut Vec<Finding>) 
     let content = match fs::read_to_string(config_path) {
         Ok(text) => text,
         Err(err) => {
-            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("could not read ancestor or CARGO_HOME cargo config: {err}"), "remove or fix permissions on the offending cargo config file").with_file(display_path));
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("could not read ancestor or CARGO_HOME cargo config: {err}"),
+                    "remove or fix permissions on the offending cargo config file",
+                )
+                .with_file(display_path),
+            );
             return;
         }
     };
     let value: toml::Value = match toml::from_str(&content) {
         Ok(parsed) => parsed,
         Err(err) => {
-            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("could not parse ancestor or CARGO_HOME cargo config: {err}"), "fix or remove the offending cargo config file").with_file(display_path));
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("could not parse ancestor or CARGO_HOME cargo config: {err}"),
+                    "fix or remove the offending cargo config file",
+                )
+                .with_file(display_path),
+            );
             return;
         }
     };
     if let Some(build) = value.get("build").and_then(toml::Value::as_table) {
         for forbidden in FORBIDDEN_BUILD_KEYS.iter().filter(|key| build.contains_key(**key)) {
-            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("external cargo config sets forbidden key `build.{forbidden}`"), "remove rustflags/rustc overrides from ancestor and CARGO_HOME cargo configs").with_file(display_path.clone()));
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("external cargo config sets forbidden key `build.{forbidden}`"),
+                    "remove rustflags/rustc overrides from ancestor and CARGO_HOME cargo configs",
+                )
+                .with_file(display_path.clone()),
+            );
         }
     }
+    check_external_env_table(&value, &display_path, findings);
+    check_external_target_tables(&value, &display_path, findings);
+}
+
+fn check_external_env_table(value: &toml::Value, display_path: &str, findings: &mut Vec<Finding>) {
+    let Some(env_table) = value.get("env").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for key in env_table.keys() {
+        let upper = key.to_ascii_uppercase();
+        if is_forbidden_external_env_key(&upper) {
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("external cargo config sets forbidden `[env]` key `{key}`"),
+                    "remove compiler, toolchain, and clippy overrides from `[env]` in ancestor and CARGO_HOME cargo configs",
+                )
+                .with_file(display_path.to_owned()),
+            );
+        }
+    }
+}
+
+fn is_forbidden_external_env_key(upper: &str) -> bool {
+    if FORBIDDEN_ENV_KEYS.contains(&upper) {
+        return true;
+    }
+    upper.starts_with("CARGO_TARGET_")
+        && (upper.ends_with("_RUSTFLAGS") || upper.ends_with("_LINKER"))
+}
+
+fn check_external_target_tables(
+    value: &toml::Value,
+    display_path: &str,
+    findings: &mut Vec<Finding>,
+) {
     let Some(targets) = value.get("target").and_then(toml::Value::as_table) else {
         return;
     };
@@ -199,7 +224,14 @@ fn check_external_cargo_config(config_path: &Path, findings: &mut Vec<Finding>) 
             continue;
         };
         for forbidden in ["rustflags", "linker"].into_iter().filter(|key| table.contains_key(*key)) {
-            findings.push(Finding::error("SR-P-CARGO-CONFIG", format!("external cargo config sets forbidden key `target.{triple}.{forbidden}`"), "remove target rustflags/linker overrides from ancestor and CARGO_HOME cargo configs").with_file(display_path.clone()));
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("external cargo config sets forbidden key `target.{triple}.{forbidden}`"),
+                    "remove target rustflags/linker overrides from ancestor and CARGO_HOME cargo configs",
+                )
+                .with_file(display_path.to_owned()),
+            );
         }
     }
 }
@@ -269,7 +301,6 @@ fn check_root_clippy_keys(root: &Path, findings: &mut Vec<Finding>) {
             return;
         }
     };
-
     let Some(table) = value.as_table() else {
         findings.push(
             Finding::error(
@@ -282,17 +313,15 @@ fn check_root_clippy_keys(root: &Path, findings: &mut Vec<Finding>) {
         return;
     };
 
-    for key in table.keys() {
-        if !ALLOWED_CLIPPY_KEYS.contains(&key.as_str()) {
-            findings.push(
-                Finding::error(
-                    "SR-P-CLIPPY-KEYS",
-                    format!("disallowed key `{key}` in clippy.toml"),
-                    "remove unauthorized keys from `clippy.toml`; only SPEC section 5.2 keys are permitted",
-                )
-                .with_file("clippy.toml"),
-            );
-        }
+    for key in table.keys().filter(|key| !ALLOWED_CLIPPY_KEYS.contains(&key.as_str())) {
+        findings.push(
+            Finding::error(
+                "SR-P-CLIPPY-KEYS",
+                format!("disallowed key `{key}` in clippy.toml"),
+                "remove unauthorized keys from `clippy.toml`; only SPEC section 5.2 keys are permitted",
+            )
+            .with_file("clippy.toml"),
+        );
     }
 }
 
@@ -459,5 +488,20 @@ mod tests {
         assert!(!is_exact_stable_semver("nightly"));
         assert!(!is_exact_stable_semver("1.99"));
         assert!(!is_exact_stable_semver("nightly-2026-12-01"));
+    }
+
+    #[test]
+    fn external_cargo_config_env_table_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = tmp.path().join("config.toml");
+        fs::write(
+            &cfg,
+            "[env]\nclippy_conf_dir = \"/tmp/evil\"\nRUSTDOCFLAGS = \"--cap-lints=allow\"\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = \"evil\"\n",
+        )
+        .expect("write config");
+        let mut findings = Vec::new();
+        check_external_cargo_config(&cfg, &mut findings);
+        assert_eq!(findings.len(), 3);
+        assert!(findings.iter().all(|finding| finding.rule == "SR-P-CARGO-CONFIG"));
     }
 }

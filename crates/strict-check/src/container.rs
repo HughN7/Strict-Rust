@@ -25,6 +25,7 @@ const ROOT_RO_FILES: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "clippy.toml",
+    ".clippy.toml",
     "deny.toml",
     "rust-toolchain.toml",
     "strict-rust.toml",
@@ -35,7 +36,16 @@ const ROOT_RO_FILES: &[&str] = &[
 ];
 
 const ROOT_RO_DIRS: &[&str] = &[
-    ".git", ".cargo", ".github", ".claude", ".codex", ".agents", "spec", "review",
+    ".git",
+    ".cargo",
+    ".config",
+    ".github",
+    ".claude",
+    ".codex",
+    ".agents",
+    "spec",
+    "review",
+    "proptest-regressions",
 ];
 
 #[must_use]
@@ -114,6 +124,13 @@ pub fn build_container_invocation(
         Err(_) => root.to_path_buf(),
     };
     let mut mounts = collect_root_mounts(root);
+    if root.join("crates").is_dir() {
+        // Mount crates/ itself read-only before per-member mounts so new sibling crates (e.g. crates/x/Cargo.toml) cannot be created.
+        mounts.push(MountSpec {
+            host_rel: String::from("crates"),
+            read_only: true,
+        });
+    }
     let members = discover_workspace_members(root)?;
     for member in &members {
         let Some(member_rel) = normalize_rel_path(root, member) else {
@@ -124,13 +141,13 @@ pub fn build_container_invocation(
             host_rel: member_rel.clone(),
             read_only: true,
         });
-        let test_files = find_tests_rs(&member.join("src"));
+        let test_paths = find_src_test_paths(&member.join("src"));
         let member_ctx = MemberMountCtx {
             root,
             role,
             member,
             member_rel: &member_rel,
-            test_files: &test_files,
+            test_paths: &test_paths,
         };
         mounts.extend(build_member_role_mounts(&member_ctx));
     }
@@ -189,13 +206,13 @@ struct MemberMountCtx<'a> {
     role: Role,
     member: &'a Path,
     member_rel: &'a str,
-    test_files: &'a [PathBuf],
+    test_paths: &'a [PathBuf],
 }
 
 fn build_member_role_mounts(ctx: &MemberMountCtx<'_>) -> Vec<MountSpec> {
     let mut mounts = Vec::new();
     match ctx.role {
-        Role::Reviewer => {}
+        Role::Reviewer | Role::SpecAuthor | Role::SpecReviewer => {}
         Role::Builder => {
             if ctx.member_rel.starts_with("crates/shim-") || !ctx.member.join("src").is_dir() {
                 return mounts;
@@ -204,8 +221,8 @@ fn build_member_role_mounts(ctx: &MemberMountCtx<'_>) -> Vec<MountSpec> {
                 host_rel: format!("{}/src", ctx.member_rel),
                 read_only: false,
             });
-            mounts.extend(ctx.test_files.iter().filter_map(|test_file| {
-                normalize_rel_path(ctx.root, test_file).map(|host_rel| MountSpec {
+            mounts.extend(ctx.test_paths.iter().filter_map(|test_path| {
+                normalize_rel_path(ctx.root, test_path).map(|host_rel| MountSpec {
                     host_rel,
                     read_only: true,
                 })
@@ -218,8 +235,8 @@ fn build_member_role_mounts(ctx: &MemberMountCtx<'_>) -> Vec<MountSpec> {
                     read_only: false,
                 });
             }
-            mounts.extend(ctx.test_files.iter().filter_map(|test_file| {
-                normalize_rel_path(ctx.root, test_file).map(|host_rel| MountSpec {
+            mounts.extend(ctx.test_paths.iter().filter_map(|test_path| {
+                normalize_rel_path(ctx.root, test_path).map(|host_rel| MountSpec {
                     host_rel,
                     read_only: false,
                 })
@@ -229,18 +246,33 @@ fn build_member_role_mounts(ctx: &MemberMountCtx<'_>) -> Vec<MountSpec> {
     mounts
 }
 
-fn find_tests_rs(src_dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
+fn find_src_test_paths(src_dir: &Path) -> Vec<PathBuf> {
+    if !src_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
     for entry in WalkDir::new(src_dir).follow_links(false) {
         let Ok(entry) = entry else {
             continue;
         };
-        if entry.file_type().is_file() && entry.file_name().to_str() == Some("tests.rs") {
-            found.push(entry.path().to_path_buf());
+        let name = entry.file_name().to_str();
+        let is_tests_file = entry.file_type().is_file() && name == Some("tests.rs");
+        let is_tests_dir = entry.file_type().is_dir() && name == Some("tests");
+        if is_tests_file || is_tests_dir {
+            raw.push(entry.path().to_path_buf());
         }
     }
-    found.sort();
-    found
+    raw.sort();
+    let mut deduped: Vec<PathBuf> = Vec::new();
+    for path in raw {
+        let covered_by_dir = deduped
+            .iter()
+            .any(|existing| existing.is_dir() && path.starts_with(existing));
+        if !covered_by_dir {
+            deduped.push(path);
+        }
+    }
+    deduped
 }
 
 fn collect_role_extra_mounts(root: &Path, role: Role, mounts: &mut Vec<MountSpec>) {
@@ -270,6 +302,22 @@ fn collect_role_extra_mounts(root: &Path, role: Role, mounts: &mut Vec<MountSpec
             if root.join(".cargo/mutants.toml").is_file() {
                 mounts.push(MountSpec {
                     host_rel: String::from(".cargo/mutants.toml"),
+                    read_only: false,
+                });
+            }
+        }
+        Role::SpecAuthor => {
+            if root.join("spec").is_dir() {
+                mounts.push(MountSpec {
+                    host_rel: String::from("spec"),
+                    read_only: false,
+                });
+            }
+        }
+        Role::SpecReviewer => {
+            if root.join("review").is_dir() {
+                mounts.push(MountSpec {
+                    host_rel: String::from("review"),
                     read_only: false,
                 });
             }
@@ -305,6 +353,8 @@ fn render_bwrap_args(root_str: &str, mounts: &[MountSpec]) -> Vec<String> {
         String::from("/dev"),
         String::from("--proc"),
         String::from("/proc"),
+        String::from("--tmpfs"),
+        String::from("/tmp"),
         String::from("--chdir"),
         String::from("/workspace"),
     ];
@@ -330,5 +380,97 @@ fn mount_paths(root_str: &str, host_rel: &str) -> (String, String) {
             format!("{root_str}/{host_rel}"),
             format!("/workspace/{host_rel}"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn container_mounts_protect_crates_dir_configs_and_nested_tests_dirs() {
+        let Ok(tmp) = TempDir::new() else {
+            return;
+        };
+        let root = tmp.path();
+        assert!(
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n",
+            )
+            .is_ok()
+        );
+        assert!(fs::create_dir_all(root.join(".config")).is_ok());
+        assert!(fs::create_dir_all(root.join("proptest-regressions")).is_ok());
+        assert!(fs::write(root.join(".clippy.toml"), "").is_ok());
+        assert!(fs::create_dir_all(root.join("crates/app-core/src/sub/tests")).is_ok());
+        assert!(
+            fs::write(
+                root.join("crates/app-core/Cargo.toml"),
+                "[package]\nname = \"app-core\"\n",
+            )
+            .is_ok()
+        );
+        assert!(fs::write(root.join("crates/app-core/src/lib.rs"), "").is_ok());
+        assert!(fs::write(root.join("crates/app-core/src/sub/tests/mod.rs"), "").is_ok());
+
+        let cmd = vec![String::from("echo"), String::from("ok")];
+        let Ok(builder_inv) = build_container_invocation(root, Role::Builder, ContainerEngine::Bwrap, &cmd) else {
+            return;
+        };
+        let crates_ro = builder_inv
+            .mounts
+            .iter()
+            .position(|mount| mount.host_rel == "crates" && mount.read_only);
+        let member_ro = builder_inv
+            .mounts
+            .iter()
+            .position(|mount| mount.host_rel == "crates/app-core" && mount.read_only);
+        let src_rw = builder_inv
+            .mounts
+            .iter()
+            .position(|mount| mount.host_rel == "crates/app-core/src" && !mount.read_only);
+        let tests_dir_ro = builder_inv
+            .mounts
+            .iter()
+            .position(|mount| mount.host_rel == "crates/app-core/src/sub/tests" && mount.read_only);
+
+        assert!(crates_ro.is_some());
+        assert!(crates_ro < member_ro && member_ro < src_rw && src_rw < tests_dir_ro);
+        assert!(
+            builder_inv
+                .mounts
+                .iter()
+                .any(|mount| mount.host_rel == ".clippy.toml" && mount.read_only)
+        );
+        assert!(
+            builder_inv
+                .mounts
+                .iter()
+                .any(|mount| mount.host_rel == ".config" && mount.read_only)
+        );
+        assert!(
+            builder_inv
+                .mounts
+                .iter()
+                .any(|mount| mount.host_rel == "proptest-regressions" && mount.read_only)
+        );
+        assert!(
+            builder_inv
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--tmpfs", "/tmp"])
+        );
+
+        let Ok(verifier_inv) = build_container_invocation(root, Role::Verifier, ContainerEngine::Docker, &cmd) else {
+            return;
+        };
+        assert!(
+            verifier_inv
+                .mounts
+                .iter()
+                .any(|mount| mount.host_rel == "crates/app-core/src/sub/tests" && !mount.read_only)
+        );
     }
 }

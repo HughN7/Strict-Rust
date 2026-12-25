@@ -4,21 +4,6 @@ use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn strict_check_cmd() -> Result<Command, assert_cmd::cargo::CargoError> {
-    Command::cargo_bin("strict-check")
-}
-
-fn check_eq<T: PartialEq + std::fmt::Debug>(
-    actual: T,
-    expected: T,
-    context: &str,
-) -> TestResult {
-    if actual != expected {
-        return Err(format!("{context}: expected {expected:?}, got {actual:?}").into());
-    }
-    Ok(())
-}
-
 #[test]
 fn cli_lists_all_eight_subcommands_in_help() -> TestResult {
     strict_check_cmd()?
@@ -62,5 +47,20 @@ fn text_format_uses_two_line_layout() -> TestResult {
         .code(1)
         .stdout(predicate::str::contains("VIOLATION SR-UNKNOWN-RULE"))
         .stdout(predicate::str::contains("FIX HINT  "));
+    Ok(())
+}
+
+fn strict_check_cmd() -> Result<Command, assert_cmd::cargo::CargoError> {
+    Command::cargo_bin("strict-check")
+}
+
+fn check_eq<T: PartialEq + std::fmt::Debug>(
+    actual: T,
+    expected: T,
+    context: &str,
+) -> TestResult {
+    if actual != expected {
+        return Err(format!("{context}: expected {expected:?}, got {actual:?}").into());
+    }
     Ok(())
 }

@@ -10,31 +10,7 @@ use crate::cli::{AgentTool, Role};
 use crate::config::load_config;
 use crate::hook_policy::role_label;
 
-pub use crate::hook_policy::{evaluate_path_for_role, resolve_project_root};
-
-const CODEX_BASH_FORBIDDEN_SUBSTRINGS: &[&str] = &[
-    "git push",
-    "cargo publish",
-    "strict-rust.",
-    "tests.rs",
-    "/tests/",
-    "\\tests\\",
-    "Cargo.toml",
-    "Cargo.lock",
-    "clippy.toml",
-    "deny.toml",
-    "rust-toolchain.toml",
-    "review/",
-    "review\\",
-    "spec/",
-    "spec\\",
-    ".git",
-    ".codex",
-    ".claude",
-    ".agents",
-    "AGENTS.md",
-    "CLAUDE.md",
-];
+pub use crate::hook_policy::{evaluate_path_for_role, evaluate_shell_command, resolve_project_root};
 
 const APPLY_PATCH_PREFIXES: &[&str] = &[
     "*** Add File:",
@@ -127,13 +103,16 @@ pub fn evaluate_codex_hook(root: &Path, role: Role, payload: &[u8]) -> RunOutput
         Ok(parsed) => parsed,
         Err(reason) => return deny_output(AgentTool::Codex, role, &reason),
     };
-    let action_ctx = ActionEvalCtx {
-        root,
-        config: &config,
-        role,
-        tool: AgentTool::Codex,
-    };
-    evaluate_action(&action_ctx, &action)
+    match action {
+        CodexAction::Paths(paths) => match evaluate_paths_for_role(root, &config, role, &paths) {
+            Ok(()) => allow_output(AgentTool::Codex),
+            Err(reason) => deny_output(AgentTool::Codex, role, &reason),
+        },
+        CodexAction::Bash(command) => match evaluate_shell_command(role, &command) {
+            Ok(()) => allow_output(AgentTool::Codex),
+            Err(reason) => deny_output(AgentTool::Codex, role, &reason),
+        },
+    }
 }
 
 #[must_use]
@@ -168,38 +147,30 @@ pub fn evaluate_antigravity_hook(root: &Path, role: Role, payload: &[u8]) -> Run
         Ok(parsed) => parsed,
         Err(reason) => return deny_output(AgentTool::Antigravity, role, &reason),
     };
-    let action_ctx = ActionEvalCtx {
-        root: &project_root,
-        config: &config,
-        role,
-        tool: AgentTool::Antigravity,
-    };
-    evaluate_action(&action_ctx, &action)
-}
-
-struct ActionEvalCtx<'a> {
-    root: &'a Path,
-    config: &'a crate::config::StrictRustConfig,
-    role: Role,
-    tool: AgentTool,
-}
-
-fn evaluate_action(ctx: &ActionEvalCtx<'_>, action: &CodexAction) -> RunOutput {
     match action {
         CodexAction::Paths(paths) => {
-            let denied_reason = paths
-                .iter()
-                .find_map(|raw_path| evaluate_path_for_role(ctx.root, ctx.config, ctx.role, raw_path).err());
-            match denied_reason {
-                Some(reason) => deny_output(ctx.tool, ctx.role, &reason),
-                None => allow_output(ctx.tool),
+            match evaluate_paths_for_role(&project_root, &config, role, &paths) {
+                Ok(()) => allow_output(AgentTool::Antigravity),
+                Err(reason) => deny_output(AgentTool::Antigravity, role, &reason),
             }
         }
-        CodexAction::Bash(command) => match evaluate_codex_bash(command) {
-            Ok(()) => allow_output(ctx.tool),
-            Err(reason) => deny_output(ctx.tool, ctx.role, &reason),
+        CodexAction::Bash(command) => match evaluate_shell_command(role, &command) {
+            Ok(()) => allow_output(AgentTool::Antigravity),
+            Err(reason) => deny_output(AgentTool::Antigravity, role, &reason),
         },
     }
+}
+
+fn evaluate_paths_for_role(
+    root: &Path,
+    config: &crate::config::StrictRustConfig,
+    role: Role,
+    paths: &[String],
+) -> Result<(), String> {
+    for raw_path in paths {
+        evaluate_path_for_role(root, config, role, raw_path)?;
+    }
+    Ok(())
 }
 
 pub fn parse_codex_action(payload: &[u8]) -> Result<CodexAction, String> {
@@ -277,21 +248,6 @@ pub fn parse_apply_patch_paths(patch: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(paths)
-}
-
-fn evaluate_codex_bash(command: &str) -> Result<(), String> {
-    if command.trim().is_empty() {
-        return Err(String::from("empty Bash command"));
-    }
-    let lower = command.to_ascii_lowercase();
-    for needle in CODEX_BASH_FORBIDDEN_SUBSTRINGS {
-        if lower.contains(&needle.to_ascii_lowercase()) {
-            return Err(format!(
-                "Bash command references forbidden token or protected path `{needle}`"
-            ));
-        }
-    }
-    Ok(())
 }
 
 pub fn parse_antigravity_paths(payload: &[u8]) -> Result<Vec<String>, String> {

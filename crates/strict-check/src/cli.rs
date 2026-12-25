@@ -35,6 +35,8 @@ pub enum Role {
     Builder,
     Verifier,
     Reviewer,
+    SpecAuthor,
+    SpecReviewer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

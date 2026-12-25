@@ -42,6 +42,11 @@ const RULES: &[(&str, &str, &str)] = &[
         "Remove the `allow(...)` attribute and fix the underlying lint violation.",
     ),
     (
+        "SR-S-WARN",
+        "Any `warn(...)` attribute (inner, outer, or inside `cfg_attr(...)`) is forbidden because it downgrades `deny` lints.",
+        "Remove the `warn(...)` attribute and fix the underlying lint violation.",
+    ),
+    (
         "SR-S-EXPECT",
         "Any `expect(...)` attribute is forbidden unless its `reason` references a valid, unexpired waiver matching file and lint.",
         "Remove `#[expect(...)]` and fix the violation, or ask the human to add/renew a waiver in `strict-rust.waivers.toml`.",
@@ -240,6 +245,61 @@ const RULES: &[(&str, &str, &str)] = &[
         "SR-M-SCORE",
         "Mutation score in changed code fell below `mutation.score_soft_floor` (warning only).",
         "Add stronger behaviour and property tests for changed code.",
+    ),
+    (
+        "SR-SPEC-FORMAT",
+        "`spec/behaviour.md` must exist as valid UTF-8 with one or more unique `## SR-NNN: <title>` scenario headings and no untagged H2 headings.",
+        "Format every scenario heading in `spec/behaviour.md` as `## SR-NNN: <title>` with unique numeric IDs.",
+    ),
+    (
+        "SR-SPEC-GWT",
+        "Every scenario in `spec/behaviour.md` must follow a strict `Given` -> `When` -> `Then` sequence with non-empty clauses.",
+        "Structure each scenario with `Given <precondition>`, `When <action>`, and `Then <postcondition>` lines in order (using `And` only after one of them).",
+    ),
+    (
+        "SR-SPEC-VAGUE",
+        "Scenarios in `spec/behaviour.md` may not use ambiguous or untestable weasel words such as `properly`, `gracefully`, `as expected`, `fast`, `etc.`, or `TBD`.",
+        "Replace vague qualifiers with concrete, measurable postconditions and boundary values.",
+    ),
+    (
+        "SR-SPEC-REVIEW",
+        "Spec review `review/spec-<id>.json` must be produced in a fresh `spec-reviewer` session matching the current `spec/behaviour.md` hash and scenarios.",
+        "Run a fresh `spec-reviewer` session to write a passing `review/spec-<id>.json` matching `spec/behaviour.md`.",
+    ),
+    (
+        "SR-P-ASSURANCE",
+        "`assurance` in `strict-rust.toml` must be one of `\"standard\"`, `\"hardened\"`, or `\"critical\"`.",
+        "Set `assurance` in `strict-rust.toml` to `\"standard\"`, `\"hardened\"`, or `\"critical\"`.",
+    ),
+    (
+        "SR-H-BOLERO",
+        "Hardened and critical tiers require Bolero unified property/fuzz harnesses in workspace tests and run `cargo bolero test` when installed.",
+        "Add a `bolero::check!` or `bolero::test!` harness inside a `#[test]` function (or configure `[hardened].bolero_harnesses`) and install `cargo-bolero`.",
+    ),
+    (
+        "SR-H-NO-PANIC",
+        "Hardened and critical tiers verify `#[no_panic]` functions in configured crates via `cargo build --release` linker checks.",
+        "Configure `no-panic` in `[dependencies]` or `[hardened].no_panic_crates`, annotate target functions with `#[no_panic]`, and eliminate any reachable panic paths.",
+    ),
+    (
+        "SR-C-PURE-CORE",
+        "Pure-core crates listed in `[proof].core_crates` may not depend on ambient I/O crates, non-core workspace crates, or `std::fs`/`std::net`/`std::process`/`std::env`/`std::io`/`cap_std` APIs.",
+        "Move all ambient I/O to outer shell crates and keep pure-core crates free of I/O dependencies and paths.",
+    ),
+    (
+        "SR-C-PROOF-CHEAT",
+        "Proofs and workspace sources may not contain `admit()`, bare/non-Kani `assume()`, `#[verifier::external_body]`, or unconstrained/vacuous `kani::assume(...)` calls.",
+        "Remove proof-cheat escapes and constrain only valid symbolic `kani::any()` inputs inside `#[kani::proof]` or `#[cfg(kani)]` harnesses.",
+    ),
+    (
+        "SR-C-TOOL-MISSING",
+        "Critical assurance tier requires the configured formal prover (`cargo-kani` or `verus`) to be installed unless `[proof].allow_missing_tool = true`.",
+        "Install `cargo-kani` or `verus` on PATH, or set `[proof].allow_missing_tool = true` if temporarily running without the prover.",
+    ),
+    (
+        "SR-C-PROOF-FAIL",
+        "Formal verification with `cargo kani` or `verus` failed or verified zero proofs for `[proof].core_crates`.",
+        "Fix failing proof harnesses or add verified `#[kani::proof]` / `proof fn` items for the pure-core crates.",
     ),
 ];
 

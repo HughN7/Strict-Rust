@@ -7,7 +7,7 @@ exclude_dirs = []
 order = "callers-first"
 
 [workspace]
-packages = ["crates/strict-check"]
+packages = ["crates/strict-check", "crates/strict-hook-fuzz"]
 inherit = true
 
 [rules]

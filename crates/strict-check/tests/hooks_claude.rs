@@ -8,49 +8,6 @@ use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn repo_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("could not locate workspace root from CARGO_MANIFEST_DIR")?;
-    Ok(root.to_path_buf())
-}
-
-fn template_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    Ok(repo_root()?.join("template"))
-}
-
-fn run_hook_raw(
-    dir: &Path,
-    role: &str,
-    payload: &[u8],
-) -> Result<(Option<i32>, String), Box<dyn std::error::Error>> {
-    let output = Command::cargo_bin("strict-check")?
-        .current_dir(dir)
-        .args(["hook", "--role", role, "--tool", "claude"])
-        .write_stdin(payload)
-        .output()?;
-    Ok((
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    ))
-}
-
-fn hook_json(tool: &str, file_path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    Ok(serde_json::to_vec(&json!({
-        "tool_name": tool,
-        "tool_input": { "file_path": file_path }
-    }))?)
-}
-
-fn assert_code(actual: Option<i32>, expected: i32, ctx: &str, stderr: &str) -> TestResult {
-    if actual != Some(expected) {
-        return Err(format!("{ctx}: expected exit {expected}, got {actual:?}\nstderr: {stderr}").into());
-    }
-    Ok(())
-}
-
 #[test]
 fn claude_builder_allows_src_and_blocks_protected_paths() -> TestResult {
     let tpl = template_dir()?;
@@ -292,4 +249,47 @@ fn template_claude_adapter_files_match_generator_and_parse_as_json() -> TestResu
         return Err(".agents and .claude SKILL.md copies differ".into());
     }
     Ok(())
+}
+
+fn run_hook_raw(
+    dir: &Path,
+    role: &str,
+    payload: &[u8],
+) -> Result<(Option<i32>, String), Box<dyn std::error::Error>> {
+    let output = Command::cargo_bin("strict-check")?
+        .current_dir(dir)
+        .args(["hook", "--role", role, "--tool", "claude"])
+        .write_stdin(payload)
+        .output()?;
+    Ok((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn hook_json(tool: &str, file_path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(serde_json::to_vec(&json!({
+        "tool_name": tool,
+        "tool_input": { "file_path": file_path }
+    }))?)
+}
+
+fn assert_code(actual: Option<i32>, expected: i32, ctx: &str, stderr: &str) -> TestResult {
+    if actual != Some(expected) {
+        return Err(format!("{ctx}: expected exit {expected}, got {actual:?}\nstderr: {stderr}").into());
+    }
+    Ok(())
+}
+
+fn template_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    Ok(repo_root()?.join("template"))
+}
+
+fn repo_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("could not locate workspace root from CARGO_MANIFEST_DIR")?;
+    Ok(root.to_path_buf())
 }

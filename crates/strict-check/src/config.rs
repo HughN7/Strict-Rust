@@ -11,6 +11,95 @@ use walkdir::WalkDir;
 
 use crate::StrictCheckError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AssuranceTier {
+    Standard,
+    Hardened,
+    Critical,
+}
+
+impl AssuranceTier {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "standard" => Some(Self::Standard),
+            "hardened" => Some(Self::Hardened),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofBackend {
+    None,
+    Kani,
+    Verus,
+}
+
+impl ProofBackend {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "none" => Some(Self::None),
+            "kani" => Some(Self::Kani),
+            "verus" => Some(Self::Verus),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Kani => "kani",
+            Self::Verus => "verus",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SpecConfig {
+    #[serde(default)]
+    pub require_review: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct HardenedConfig {
+    #[serde(default)]
+    pub bolero_harnesses: Vec<String>,
+    #[serde(default)]
+    pub require_bolero: bool,
+    #[serde(default)]
+    pub no_panic_crates: Vec<String>,
+    #[serde(default)]
+    pub require_no_panic: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProofConfig {
+    #[serde(default = "default_proof_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub core_crates: Vec<String>,
+    #[serde(default)]
+    pub allow_missing_tool: bool,
+}
+
+impl Default for ProofConfig {
+    fn default() -> Self {
+        Self {
+            backend: String::from(ProofBackend::None.as_str()),
+            core_crates: Vec::new(),
+            allow_missing_tool: false,
+        }
+    }
+}
+
+pub fn default_proof_backend() -> String {
+    String::from(ProofBackend::None.as_str())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct StrictRustConfig {
     pub schema: u32,
@@ -20,6 +109,32 @@ pub struct StrictRustConfig {
     pub paths: PathsConfig,
     pub catalog: CatalogConfig,
     pub agents: AgentsConfig,
+    #[serde(default)]
+    pub spec: SpecConfig,
+    #[serde(default)]
+    pub hardened: HardenedConfig,
+    #[serde(default)]
+    pub proof: ProofConfig,
+}
+
+impl StrictRustConfig {
+    #[must_use]
+    pub fn assurance_tier(&self) -> Option<AssuranceTier> {
+        AssuranceTier::parse(&self.assurance)
+    }
+
+    #[must_use]
+    pub fn proof_backend(&self) -> Option<ProofBackend> {
+        ProofBackend::parse(&self.proof.backend)
+    }
+
+    #[must_use]
+    pub fn require_spec_review(&self) -> bool {
+        let tier = self.assurance_tier().unwrap_or(AssuranceTier::Standard);
+        self.spec
+            .require_review
+            .unwrap_or(tier != AssuranceTier::Standard)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

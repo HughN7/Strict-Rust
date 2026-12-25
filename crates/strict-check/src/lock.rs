@@ -15,6 +15,8 @@ use crate::env_scrub;
 use crate::nextest;
 use crate::output::{Finding, Report, Severity};
 use crate::review;
+use crate::spec_lint;
+use crate::spec_review;
 
 #[must_use]
 pub fn run_lock(root: &Path) -> Report {
@@ -23,11 +25,18 @@ pub fn run_lock(root: &Path) -> Report {
     let scrubbed = env_scrub::scrub_current_env(expected_toolchain.as_deref());
     let mut findings = scrubbed.findings.clone();
 
-    let (protected_files, test_files, scenario_ids) =
+    let (config, _initial_protected, test_files, scenario_ids) =
         match collect_lock_inputs(root, &mut findings) {
             Some(inputs) => inputs,
             None => return finish_lock_report(findings, start),
         };
+
+    findings.extend(spec_review::check_spec_review(
+        root,
+        config.require_spec_review(),
+        &scenario_ids,
+        false,
+    ));
 
     let Some(review_rel) = validate_lock_review(root, &test_files, &scenario_ids, &mut findings)
     else {
@@ -59,16 +68,21 @@ pub fn run_lock(root: &Path) -> Report {
         .iter()
         .any(|finding| matches!(finding.severity, Severity::Error));
     if !has_errors {
-        let lock = LockFile {
-            schema: 1,
-            strict_check_version: String::from(env!("CARGO_PKG_VERSION")),
-            locked_at: utc_iso8601_now(),
-            review: review_rel,
-            files: protected_files,
-            tests: LockedTests { names: test_names },
-            scenarios: LockedScenarios { ids: scenario_ids },
-        };
-        write_lock_file(root, &lock, &mut findings);
+        match collect_protected_files(root, &config.paths.protected) {
+            Ok(files) => {
+                let lock = LockFile {
+                    schema: 1,
+                    strict_check_version: String::from(env!("CARGO_PKG_VERSION")),
+                    locked_at: utc_iso8601_now(),
+                    review: review_rel,
+                    files,
+                    tests: LockedTests { names: test_names },
+                    scenarios: LockedScenarios { ids: scenario_ids },
+                };
+                write_lock_file(root, &lock, &mut findings);
+            }
+            Err(err) => findings.push(Finding::error("SR-T-HASH", format!("failed to hash protected files: {err}"), "check [paths].protected globs, symlinks, and file permissions").with_file("strict-rust.toml")),
+        }
     }
 
     finish_lock_report(findings, start)
@@ -80,6 +94,7 @@ fn finish_lock_report(findings: Vec<Finding>, start: Instant) -> Report {
 }
 
 type LockInputs = (
+    crate::config::StrictRustConfig,
     BTreeMap<String, String>,
     BTreeMap<String, String>,
     Vec<String>,
@@ -100,6 +115,9 @@ fn collect_lock_inputs(root: &Path, findings: &mut Vec<Finding>) -> Option<LockI
             return None;
         }
     };
+
+    let spec_res = spec_lint::lint_spec_file(root);
+    findings.extend(spec_res.findings);
 
     let scenario_ids = match review::parse_spec_scenarios(root) {
         Ok(ids) => ids,
@@ -143,7 +161,7 @@ fn collect_lock_inputs(root: &Path, findings: &mut Vec<Finding>) -> Option<LockI
         }
     };
 
-    Some((protected_files, test_files, scenario_ids))
+    Some((config, protected_files, test_files, scenario_ids))
 }
 
 fn validate_lock_review(
@@ -237,9 +255,13 @@ pub fn collect_protected_files(
         });
 
     for entry_result in walker {
-        let Ok(entry) = entry_result else {
+        let entry = entry_result.map_err(|err| {
+            StrictCheckError::Config(format!("failed to walk protected paths: {err}"))
+        })?;
+        if entry.file_type().is_symlink() {
+            check_protected_symlink(root, entry.path(), &globset)?;
             continue;
-        };
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -256,12 +278,29 @@ pub fn collect_protected_files(
     Ok(files)
 }
 
+fn check_protected_symlink(
+    root: &Path,
+    path: &Path,
+    globset: &GlobSet,
+) -> Result<(), StrictCheckError> {
+    let Some(rel) = normalize_rel_path(root, path) else {
+        return Ok(());
+    };
+    if rel != "strict-rust.lock" && globset.is_match(&rel) {
+        return Err(StrictCheckError::Config(format!(
+            "symlink `{rel}` is not allowed in protected paths"
+        )));
+    }
+    Ok(())
+}
+
 pub fn filter_test_files(
     protected_files: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, StrictCheckError> {
     let patterns = [
         String::from("crates/*/tests/**"),
         String::from("crates/*/src/**/tests.rs"),
+        String::from("crates/*/src/**/tests/**"),
     ];
     let test_globs = build_globset(&patterns)?;
     let mut out = BTreeMap::new();
@@ -301,16 +340,12 @@ pub fn check_scenario_coverage(scenario_ids: &[String], test_names: &[String]) -
         return findings;
     }
 
-    let needles: Vec<(&str, String)> = scenario_ids
-        .iter()
-        .map(|id| (id.as_str(), scenario_needle(id)))
-        .collect();
-
-    for (id, needle) in &needles {
+    for id in scenario_ids {
         let covered = test_names
             .iter()
-            .any(|name| name.to_ascii_lowercase().contains(needle));
+            .any(|name| scenario_matches_test(id, name));
         if !covered {
+            let needle = scenario_needle(id);
             findings.push(
                 Finding::error(
                     "SR-T-SCENARIOS",
@@ -323,8 +358,9 @@ pub fn check_scenario_coverage(scenario_ids: &[String], test_names: &[String]) -
     }
 
     for test_name in test_names {
-        let lower = test_name.to_ascii_lowercase();
-        let names_scenario = needles.iter().any(|(_, needle)| lower.contains(needle));
+        let names_scenario = scenario_ids
+            .iter()
+            .any(|id| scenario_matches_test(id, test_name));
         if !names_scenario {
             findings.push(Finding::error(
                 "SR-T-SCENARIOS",
@@ -338,6 +374,65 @@ pub fn check_scenario_coverage(scenario_ids: &[String], test_names: &[String]) -
 }
 
 #[must_use]
+pub fn scenario_matches_test(scenario_id: &str, test_name: &str) -> bool {
+    let needle = scenario_needle(scenario_id);
+    if needle.is_empty() {
+        return false;
+    }
+    let lower = test_name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle_len = needle.len();
+    lower.match_indices(&needle).any(|(idx, _)| {
+        let prefix_ok = match idx.checked_sub(1).and_then(|prev| bytes.get(prev)) {
+            None => true,
+            Some(byte) => !byte.is_ascii_alphanumeric(),
+        };
+        let suffix_ok = match idx.checked_add(needle_len).and_then(|next| bytes.get(next)) {
+            None => true,
+            Some(byte) => !byte.is_ascii_digit(),
+        };
+        prefix_ok && suffix_ok
+    })
+}
+
+#[must_use]
 pub fn scenario_needle(scenario_id: &str) -> String {
     scenario_id.to_ascii_lowercase().replace('-', "_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scenario_boundary_matching_avoids_prefix_collisions() {
+        assert!(scenario_matches_test("SR-001", "behaviour::sr_001_add"));
+        assert!(scenario_matches_test("SR-001", "app_core::tests::sr_001"));
+        assert!(scenario_matches_test("SR-001", "sr_0010_and_sr_001_ok"));
+        assert!(!scenario_matches_test("SR-001", "behaviour::sr_0010_add"));
+        assert!(!scenario_matches_test("SR-001", "behaviour::mysr_001_add"));
+    }
+
+    #[test]
+    fn filter_test_files_includes_tests_subdir() {
+        let mut protected = BTreeMap::new();
+        protected.insert(
+            String::from("crates/app-core/src/tests/mod.rs"),
+            String::from("sha256:aaa"),
+        );
+        protected.insert(
+            String::from("crates/app-core/src/sub/tests/helper.rs"),
+            String::from("sha256:bbb"),
+        );
+        protected.insert(
+            String::from("crates/app-core/Cargo.toml"),
+            String::from("sha256:ccc"),
+        );
+        let Ok(filtered) = filter_test_files(&protected) else {
+            return;
+        };
+        assert!(filtered.contains_key("crates/app-core/src/tests/mod.rs"));
+        assert!(filtered.contains_key("crates/app-core/src/sub/tests/helper.rs"));
+        assert!(!filtered.contains_key("crates/app-core/Cargo.toml"));
+    }
 }

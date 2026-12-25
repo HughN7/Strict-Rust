@@ -1,0 +1,292 @@
+use std::path::PathBuf;
+
+use proc_macro2::{Span, TokenStream, TokenTree};
+use syn::punctuated::Punctuated;
+use syn::{Lit, Meta, Token};
+
+use crate::waiver::{ExpectContext, check_expect_attr};
+
+use super::{FileScanner, IncludedRef, last_segment_name, path_to_string};
+
+pub(super) fn check_meta_tree(scanner: &mut FileScanner<'_>, initial: Meta) {
+    let mut pending = vec![initial];
+    while let Some(current) = pending.pop() {
+        match current {
+            Meta::Path(path) => check_path_meta(scanner, &path),
+            Meta::NameValue(name_value) => check_name_value_meta(scanner, &name_value),
+            Meta::List(list) => check_list_meta(scanner, &list, &mut pending),
+        }
+    }
+}
+
+fn check_path_meta(scanner: &mut FileScanner<'_>, path: &syn::Path) {
+    let full = path_to_string(path);
+    let span = path
+        .segments
+        .first()
+        .map_or_else(Span::call_site, |segment| segment.ident.span());
+    if full == "naked" {
+        scanner.emit(
+            "SR-S-NAKED",
+            span,
+            "naked function attribute is forbidden",
+            "remove #[naked]; naked functions bypass safety checks",
+        );
+        return;
+    }
+    if scanner.is_in_src && is_mutants_skip_path(&full) {
+        scanner.emit(
+            "SR-S-MUTANTS-SKIP",
+            span,
+            "#[mutants::skip] is forbidden in src/",
+            "remove #[mutants::skip]; record reviewer-approved equivalents in .cargo/mutants.toml",
+        );
+    }
+}
+
+fn check_name_value_meta(scanner: &mut FileScanner<'_>, name_value: &syn::MetaNameValue) {
+    let full = path_to_string(&name_value.path);
+    let span = name_value
+        .path
+        .segments
+        .first()
+        .map_or_else(Span::call_site, |segment| segment.ident.span());
+    if full == "path" {
+        if let syn::Expr::Lit(expr_lit) = &name_value.value
+            && let Lit::Str(lit_str) = &expr_lit.lit
+        {
+            scanner.included_paths.push(IncludedRef {
+                rel_path: PathBuf::from(lit_str.value()),
+                span: lit_str.span(),
+                is_mod_path: true,
+            });
+        } else {
+            scanner.emit(
+                "SR-S-PARSE",
+                span,
+                "dynamic `#[path = ...]` attribute is forbidden",
+                "use a static string literal path inside the workspace",
+            );
+        }
+        return;
+    }
+    if full == "doc" {
+        check_doc_expr(scanner, &name_value.value, span);
+    }
+}
+
+fn check_doc_expr(scanner: &mut FileScanner<'_>, expr: &syn::Expr, span: Span) {
+    let (doc_text, doc_span) = if let syn::Expr::Lit(expr_lit) = expr {
+        let Lit::Str(lit_str) = &expr_lit.lit else {
+            scanner.emit("SR-S-DOCTEST", span, "non-string #[doc = ...] attribute is forbidden", "use static /// or //! doc comments without code blocks");
+            return;
+        };
+        (lit_str.value(), lit_str.span())
+    } else if let syn::Expr::Macro(expr_macro) = expr {
+        let mac_name = last_segment_name(&expr_macro.mac.path);
+        if mac_name.as_deref() == Some("include_str") {
+            scanner.emit("SR-S-DOCTEST", span, "#[doc = include_str!(...)] is forbidden because external doc files bypass doctest scanning", "remove #[doc = include_str!(...)] and keep documentation inline without code blocks");
+            return;
+        }
+        if mac_name.as_deref() != Some("concat") {
+            scanner.emit("SR-S-DOCTEST", span, "dynamic #[doc = macro!(...)] attribute is forbidden", "use static /// or //! doc comments without code blocks");
+            return;
+        }
+        match extract_concat_literals(&expr_macro.mac.tokens) {
+            Ok(joined) => (joined, span),
+            Err(reason) => {
+                scanner.emit("SR-S-DOCTEST", span, reason, "use static /// or //! doc comments without dynamic concat! or code blocks");
+                return;
+            }
+        }
+    } else {
+        scanner.emit("SR-S-DOCTEST", span, "dynamic #[doc = ...] expression is forbidden", "use static /// or //! doc comments without code blocks");
+        return;
+    };
+
+    if has_fenced_code_block(&doc_text) {
+        scanner.emit("SR-S-DOCTEST", doc_span, "fenced code block found in doc comment (doctests escape Clippy and unsafe checks)", "remove fenced code blocks from /// and //! comments and put examples in tests/");
+        return;
+    }
+    if doc_text.lines().any(line_has_indented_code) {
+        scanner.emit("SR-S-DOCTEST", doc_span, "indented code block found in doc comment (doctests escape Clippy and unsafe checks)", "remove 4-space or tab-indented code blocks from /// and //! comments and put examples in tests/");
+    }
+}
+
+fn check_list_meta(
+    scanner: &mut FileScanner<'_>,
+    list: &syn::MetaList,
+    pending: &mut Vec<Meta>,
+) {
+    let full = path_to_string(&list.path);
+    let last = last_segment_name(&list.path);
+    let span = list
+        .path
+        .segments
+        .first()
+        .map_or_else(Span::call_site, |segment| segment.ident.span());
+
+    match last.as_deref() {
+        Some("allow") => {
+            scanner.emit("SR-S-ALLOW", span, format!("lint suppression attribute `{full}(...)` is forbidden"), "fix the underlying lint violation instead of suppressing it");
+        }
+        Some("warn") => {
+            scanner.emit("SR-S-WARN", span, format!("lint downgrade attribute `{full}(...)` is forbidden"), "remove the `warn(...)` attribute and fix the underlying lint violation");
+        }
+        Some("expect") => {
+            let mut expect_ctx = ExpectContext {
+                rel_path: &scanner.rel_path,
+                waivers: scanner.waivers,
+                today_ymd: scanner.today_ymd,
+                findings: scanner.findings,
+            };
+            check_expect_attr(&mut expect_ctx, span, &list.tokens);
+        }
+        Some(_) | None if full == "unsafe" => {
+            scanner.emit("SR-S-UNSAFE", span, "#[unsafe(...)] attribute is forbidden", "remove the #[unsafe(...)] attribute; safe Rust only");
+            if token_stream_contains_ident(&list.tokens, "naked") {
+                scanner.emit("SR-S-NAKED", span, "#[unsafe(naked)] attribute is forbidden", "remove #[unsafe(naked)]; naked assembly is out of scope");
+            }
+        }
+        Some(_) | None if full == "cfg_attr" => {
+            queue_or_scan_cfg_attr(scanner, span, &list.tokens, pending);
+        }
+        Some(_) | None if scanner.is_in_src && is_mutants_skip_path(&full) => {
+            scanner.emit("SR-S-MUTANTS-SKIP", span, "#[mutants::skip] is forbidden in src/", "remove #[mutants::skip]; record reviewer-approved equivalents in .cargo/mutants.toml");
+        }
+        Some(_) | None => {}
+    }
+}
+
+fn queue_or_scan_cfg_attr(
+    scanner: &mut FileScanner<'_>,
+    span: Span,
+    tokens: &TokenStream,
+    pending: &mut Vec<Meta>,
+) {
+    let parsed = syn::parse::Parser::parse2(
+        Punctuated::<Meta, Token![,]>::parse_terminated,
+        tokens.clone(),
+    );
+    if let Ok(items) = parsed {
+        for nested in items.into_iter().skip(1) {
+            pending.push(nested);
+        }
+        return;
+    }
+
+    let fallback_checks = [
+        ("allow", "SR-S-ALLOW", "cfg_attr contains `allow` suppression", "remove `allow` from cfg_attr and fix the underlying lint violation", false),
+        ("warn", "SR-S-WARN", "cfg_attr contains `warn` downgrade attribute", "remove `warn` from cfg_attr and fix the underlying lint violation", false),
+        ("expect", "SR-S-EXPECT", "cfg_attr contains `expect` suppression", "remove `expect` from cfg_attr and fix the underlying lint violation", false),
+        ("unsafe", "SR-S-UNSAFE", "cfg_attr contains `unsafe` attribute", "remove `unsafe` from cfg_attr", false),
+        ("naked", "SR-S-NAKED", "cfg_attr contains `naked` attribute", "remove `naked` from cfg_attr", false),
+        ("skip", "SR-S-MUTANTS-SKIP", "cfg_attr contains `skip` attribute in src/", "remove mutants::skip from cfg_attr", true),
+    ];
+
+    let is_in_src = scanner.is_in_src;
+    for chunk in split_top_level_comma(tokens).into_iter().skip(1) {
+        if let Ok(meta) = syn::parse2::<Meta>(chunk.clone()) {
+            pending.push(meta);
+            continue;
+        }
+        let matched = fallback_checks.iter().filter(|(ident, _, _, _, src_only)| {
+            (!src_only || is_in_src) && token_stream_contains_ident(&chunk, ident)
+        });
+        for (_, rule, message, hint, _) in matched {
+            scanner.emit(rule, span, *message, hint);
+        }
+    }
+}
+
+fn extract_concat_literals(tokens: &TokenStream) -> Result<String, &'static str> {
+    let parsed = syn::parse::Parser::parse2(
+        Punctuated::<syn::Expr, Token![,]>::parse_terminated,
+        tokens.clone(),
+    )
+    .map_err(|_err| "dynamic #[doc = concat!(...)] attribute is forbidden")?;
+
+    let mut out = String::new();
+    for expr in parsed {
+        let syn::Expr::Lit(expr_lit) = expr else {
+            return Err("dynamic #[doc = concat!(...)] argument is forbidden");
+        };
+        append_lit_to_string(&expr_lit.lit, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn append_lit_to_string(lit: &Lit, out: &mut String) -> Result<(), &'static str> {
+    match lit {
+        Lit::Str(lit_str) => out.push_str(&lit_str.value()),
+        Lit::Char(lit_char) => out.push(lit_char.value()),
+        Lit::Int(lit_int) => out.push_str(lit_int.base10_digits()),
+        Lit::Float(lit_float) => out.push_str(lit_float.base10_digits()),
+        Lit::Bool(lit_bool) => out.push_str(if lit_bool.value { "true" } else { "false" }),
+        Lit::Byte(_) | Lit::ByteStr(_) | Lit::CStr(_) | Lit::Verbatim(_) | _ => {
+            return Err("unsupported literal in #[doc = concat!(...)]");
+        }
+    }
+    Ok(())
+}
+
+fn split_top_level_comma(tokens: &TokenStream) -> Vec<TokenStream> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for tree in tokens.clone() {
+        if let TokenTree::Punct(ref punct) = tree
+            && punct.as_char() == ','
+        {
+            chunks.push(current.into_iter().collect());
+            current = Vec::new();
+            continue;
+        }
+        current.push(tree);
+    }
+    if !current.is_empty() {
+        chunks.push(current.into_iter().collect());
+    }
+    chunks
+}
+
+fn is_mutants_skip_path(path: &str) -> bool {
+    path == "mutants::skip"
+        || path.ends_with("::mutants::skip")
+        || path == "cargo_mutants::skip"
+        || path.ends_with("::cargo_mutants::skip")
+}
+
+fn has_fenced_code_block(doc: &str) -> bool {
+    doc.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("```") || trimmed.starts_with("~~~")
+    })
+}
+
+fn line_has_indented_code(line: &str) -> bool {
+    let mut indent: usize = 0;
+    for ch in line.chars() {
+        match ch {
+            ' ' => indent = indent.saturating_add(1),
+            '\t' => {
+                let rem = indent % 4;
+                let step = 4_usize.saturating_sub(rem);
+                indent = indent.saturating_add(step);
+            }
+            _ => return indent >= 4,
+        }
+    }
+    false
+}
+
+fn token_stream_contains_ident(tokens: &TokenStream, needle: &str) -> bool {
+    let mut stack: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    while let Some(tree) = stack.pop() {
+        match tree {
+            TokenTree::Ident(ident) if ident == needle => return true,
+            TokenTree::Group(group) => stack.extend(group.stream()),
+            TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    false
+}

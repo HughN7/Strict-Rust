@@ -83,166 +83,6 @@ proc_macro = []
 enabled = ["claude"]
 "#;
 
-fn git(dir: &Path, args: &[&str]) -> TestResult {
-    let output = StdCommand::new("git").current_dir(dir).args(args).output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {:?} failed: {}\n{}",
-            args,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    Ok(())
-}
-
-fn write_file(dir: &Path, rel: &str, content: &str) -> TestResult {
-    let path = dir.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
-
-fn run_strict(dir: &Path, args: &[&str]) -> Result<(Option<i32>, Value), Box<dyn std::error::Error>> {
-    let output = Command::cargo_bin("strict-check")?
-        .current_dir(dir)
-        .args(args)
-        .args(["--format", "json"])
-        .output()?;
-    let value: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
-        format!(
-            "invalid JSON for {:?} (code {:?}): {err}\nstdout: {}\nstderr: {}",
-            args,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })?;
-    Ok((output.status.code(), value))
-}
-
-fn has_error_rule(report: &Value, rule: &str) -> bool {
-    report
-        .get("findings")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter().any(|item| {
-                item.get("rule").and_then(Value::as_str) == Some(rule)
-                    && item.get("severity").and_then(Value::as_str) == Some("error")
-            })
-        })
-}
-
-fn assert_error_rule(report: &Value, rule: &str, context: &str) -> TestResult {
-    if !has_error_rule(report, rule) {
-        return Err(format!(
-            "{context}: expected error rule `{rule}`, got:\n{}",
-            serde_json::to_string_pretty(report)?
-        )
-        .into());
-    }
-    Ok(())
-}
-
-fn write_passing_review(dir: &Path) -> TestResult {
-    let unit_hash = sha256_file_normalized(&dir.join("crates/app-core/src/tests.rs"))?;
-    let beh_hash = sha256_file_normalized(&dir.join("crates/app-core/tests/behaviour.rs"))?;
-    let review = json!({
-        "schema": 1,
-        "verdict": "pass",
-        "reviewer": {
-            "tool": "claude",
-            "model": "same-as-verifier",
-            "fresh_session": true
-        },
-        "files": {
-            "crates/app-core/src/tests.rs": unit_hash,
-            "crates/app-core/tests/behaviour.rs": beh_hash
-        },
-        "scenarios": [
-            {
-                "id": "SR-001",
-                "tests": ["app_core::tests::sr_001_add_overflow", "behaviour::sr_001_behaviour_overflow"],
-                "ok": true
-            }
-        ],
-        "problems": [],
-        "equivalent_mutants": []
-    });
-    write_file(
-        dir,
-        "review/2026-12-25-001.json",
-        &serde_json::to_string_pretty(&review)?,
-    )
-}
-
-fn setup_git_repo(with_lock_commit: bool) -> Result<TempDir, Box<dyn std::error::Error>> {
-    let tmp = TempDir::new()?;
-    let dir = tmp.path();
-
-    write_file(dir, "Cargo.toml", ROOT_CARGO_TOML)?;
-    write_file(
-        dir,
-        "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"1.99.1\"\ncomponents = [\"clippy\", \"rustfmt\"]\n",
-    )?;
-    write_file(
-        dir,
-        "clippy.toml",
-        "future-size-threshold = 2048\nallow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\nallow-indexing-slicing-in-tests = true\ndisallowed-methods = []\ndisallowed-types = []\n",
-    )?;
-    write_file(dir, "strict-rust.toml", STRICT_RUST_TOML)?;
-    write_file(
-        dir,
-        "spec/behaviour.md",
-        "## SR-001: Overflow returns None\nGiven u32::MAX and 1\nWhen added\nThen None is returned\n",
-    )?;
-    write_file(
-        dir,
-        "crates/app-core/Cargo.toml",
-        "[package]\nname = \"app-core\"\nversion = \"0.1.0\"\nedition.workspace = true\nrust-version.workspace = true\n\n[lints]\nworkspace = true\n",
-    )?;
-    write_file(
-        dir,
-        "crates/app-core/src/lib.rs",
-        "pub fn add_opt(a: u32, b: u32) -> Option<u32> {\n    a.checked_add(b)\n}\n\n#[cfg(test)]\nmod tests;\n",
-    )?;
-    write_file(
-        dir,
-        "crates/app-core/src/tests.rs",
-        "use super::add_opt;\n\n#[test]\nfn sr_001_add_overflow() {\n    assert_eq!(add_opt(u32::MAX, 1), None);\n}\n",
-    )?;
-    write_file(
-        dir,
-        "crates/app-core/tests/behaviour.rs",
-        "use app_core::add_opt;\n\n#[test]\nfn sr_001_behaviour_overflow() {\n    assert_eq!(add_opt(u32::MAX, 1), None);\n}\n",
-    )?;
-
-    git(dir, &["init"])?;
-    git(dir, &["config", "user.name", "Strict Rust Test"])?;
-    git(dir, &["config", "user.email", "test@example.invalid"])?;
-    git(dir, &["config", "core.autocrlf", "false"])?;
-
-    if with_lock_commit {
-        write_passing_review(dir)?;
-        let (lock_code, lock_report) = run_strict(dir, &["lock"])?;
-        if lock_code != Some(0) {
-            return Err(format!(
-                "setup lock failed ({lock_code:?}):\n{}",
-                serde_json::to_string_pretty(&lock_report)?
-            )
-            .into());
-        }
-        git(dir, &["add", "."])?;
-        git(dir, &["commit", "-m", "initial locked repo"])?;
-    }
-
-    Ok(tmp)
-}
-
 #[test]
 fn locked_repo_verify_passes() -> TestResult {
     let tmp = setup_git_repo(true)?;
@@ -385,4 +225,164 @@ fn uncovered_scenario_fails_scenarios() -> TestResult {
         return Err(format!("uncovered scenario expected exit 1, got {code:?}").into());
     }
     assert_error_rule(&report, "SR-T-SCENARIOS", "uncovered scenario")
+}
+
+fn setup_git_repo(with_lock_commit: bool) -> Result<TempDir, Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let dir = tmp.path();
+
+    write_file(dir, "Cargo.toml", ROOT_CARGO_TOML)?;
+    write_file(
+        dir,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"1.99.1\"\ncomponents = [\"clippy\", \"rustfmt\"]\n",
+    )?;
+    write_file(
+        dir,
+        "clippy.toml",
+        "future-size-threshold = 2048\nallow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\nallow-indexing-slicing-in-tests = true\ndisallowed-methods = []\ndisallowed-types = []\n",
+    )?;
+    write_file(dir, "strict-rust.toml", STRICT_RUST_TOML)?;
+    write_file(
+        dir,
+        "spec/behaviour.md",
+        "## SR-001: Overflow returns None\nGiven u32::MAX and 1\nWhen added\nThen None is returned\n",
+    )?;
+    write_file(
+        dir,
+        "crates/app-core/Cargo.toml",
+        "[package]\nname = \"app-core\"\nversion = \"0.1.0\"\nedition.workspace = true\nrust-version.workspace = true\n\n[lints]\nworkspace = true\n",
+    )?;
+    write_file(
+        dir,
+        "crates/app-core/src/lib.rs",
+        "pub fn add_opt(a: u32, b: u32) -> Option<u32> {\n    a.checked_add(b)\n}\n\n#[cfg(test)]\nmod tests;\n",
+    )?;
+    write_file(
+        dir,
+        "crates/app-core/src/tests.rs",
+        "use super::add_opt;\n\n#[test]\nfn sr_001_add_overflow() {\n    assert_eq!(add_opt(u32::MAX, 1), None);\n}\n",
+    )?;
+    write_file(
+        dir,
+        "crates/app-core/tests/behaviour.rs",
+        "use app_core::add_opt;\n\n#[test]\nfn sr_001_behaviour_overflow() {\n    assert_eq!(add_opt(u32::MAX, 1), None);\n}\n",
+    )?;
+
+    git(dir, &["init"])?;
+    git(dir, &["config", "user.name", "Strict Rust Test"])?;
+    git(dir, &["config", "user.email", "test@example.invalid"])?;
+    git(dir, &["config", "core.autocrlf", "false"])?;
+
+    if with_lock_commit {
+        write_passing_review(dir)?;
+        let (lock_code, lock_report) = run_strict(dir, &["lock"])?;
+        if lock_code != Some(0) {
+            return Err(format!(
+                "setup lock failed ({lock_code:?}):\n{}",
+                serde_json::to_string_pretty(&lock_report)?
+            )
+            .into());
+        }
+        git(dir, &["add", "."])?;
+        git(dir, &["commit", "-m", "initial locked repo"])?;
+    }
+
+    Ok(tmp)
+}
+
+fn write_passing_review(dir: &Path) -> TestResult {
+    let unit_hash = sha256_file_normalized(&dir.join("crates/app-core/src/tests.rs"))?;
+    let beh_hash = sha256_file_normalized(&dir.join("crates/app-core/tests/behaviour.rs"))?;
+    let review = json!({
+        "schema": 1,
+        "verdict": "pass",
+        "reviewer": {
+            "tool": "claude",
+            "model": "same-as-verifier",
+            "fresh_session": true
+        },
+        "files": {
+            "crates/app-core/src/tests.rs": unit_hash,
+            "crates/app-core/tests/behaviour.rs": beh_hash
+        },
+        "scenarios": [
+            {
+                "id": "SR-001",
+                "tests": ["app_core::tests::sr_001_add_overflow", "behaviour::sr_001_behaviour_overflow"],
+                "ok": true
+            }
+        ],
+        "problems": [],
+        "equivalent_mutants": []
+    });
+    write_file(
+        dir,
+        "review/2026-12-25-001.json",
+        &serde_json::to_string_pretty(&review)?,
+    )
+}
+
+fn assert_error_rule(report: &Value, rule: &str, context: &str) -> TestResult {
+    if !has_error_rule(report, rule) {
+        return Err(format!(
+            "{context}: expected error rule `{rule}`, got:\n{}",
+            serde_json::to_string_pretty(report)?
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn has_error_rule(report: &Value, rule: &str) -> bool {
+    report
+        .get("findings")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("rule").and_then(Value::as_str) == Some(rule)
+                    && item.get("severity").and_then(Value::as_str) == Some("error")
+            })
+        })
+}
+
+fn run_strict(dir: &Path, args: &[&str]) -> Result<(Option<i32>, Value), Box<dyn std::error::Error>> {
+    let output = Command::cargo_bin("strict-check")?
+        .current_dir(dir)
+        .args(args)
+        .args(["--format", "json"])
+        .output()?;
+    let value: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "invalid JSON for {:?} (code {:?}): {err}\nstdout: {}\nstderr: {}",
+            args,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output.status.code(), value))
+}
+
+fn write_file(dir: &Path, rel: &str, content: &str) -> TestResult {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+fn git(dir: &Path, args: &[&str]) -> TestResult {
+    let output = StdCommand::new("git").current_dir(dir).args(args).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}\n{}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
 }

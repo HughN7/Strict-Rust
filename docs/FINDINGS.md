@@ -97,3 +97,114 @@ Sources: `C:\Users\arker\.gemini\antigravity\builtin\skills\agy-customizations\d
 - **`Stop` payload:** Includes `"continuationActive"` (boolean) and `"terminationReason"` (`"NO_TOOL_CALL"`, `"USER_CANCELED"`, `"ERROR"`, `"MAX_INVOCATIONS"`, etc.). Updated `fast::run_antigravity_stop_hook` to return `{"decision":"allow"}` when `continuationActive == true` or `terminationReason != "NO_TOOL_CALL"`, and `{"decision":"continue","reason":"..."}` when `fast` fails on normal stop (`NO_TOOL_CALL`).
 - **CLI settings path:** `~/.gemini/antigravity-cli/settings.json`.
 - **Claude & Codex:** Skipped for live checks per user request ("skip claude, codex. agy is well, you").
+
+## Stage 0 — M1–M7 Adversarial Audit & Remediation
+Before Milestone A, an independent two-pronged adversarial audit (live empirical probing + static/pipeline code audit) reviewed the M1–M7 implementation and identified **24 confirmed bypasses/bugs**, all of which were remediated across `crates/strict-check/` and `template/` and locked down with regression tests.
+
+### 1. Confirmed Bypasses & Bugs Remediated (24)
+- **Scanner & AST (`crates/strict-check/src/scanner/`):**
+  - `A-S1` (`#[warn(...)]` / `#![warn(...)]` downgrade): Rejected `#[warn(...)]` / `#![warn(...)]` attributes (`SR-S-WARN`) so lint levels from `[workspace.lints]` cannot be downgraded to warnings.
+  - `A-S2` (`macro_rules!` token stream blind spot): Added recursive `TokenStream` scanning inside `ItemMacro` and `Macro` invocations so macro-generated `#[allow]`/`#[expect]`/`mutants::skip`/`unsafe` cannot bypass `scanner` or Clippy.
+  - `A-S3` (`include!()` and `#[path = "..."]` escapes): Enforced workspace-member confinement and explicit error findings on `include!()` (including non-literal/non-`.rs`/escaped targets) and `#[path = "..."]` modules pointing outside allowed member sources.
+  - `A-S4` (Doctest escapes): Extended `SR-S-DOCTEST` detection to cover 4-space/tab-indented CommonMark doctest blocks and `#[doc = concat!(...)]` / `#[doc = include_str!(...)]` attributes.
+  - `A-S5` (Symlinks): Rejected symlinks inside workspace members (`SR-S-PARSE` / `SR-T-HASH`) instead of silently skipping them.
+- **Policy, Env Scrub & Dependencies (`crates/strict-check/src/policy/`, `env_scrub.rs`, `deps/`):**
+  - `A-P1` (Ancestor / `CARGO_HOME` `.cargo/config.toml` `[env]`): Inspected ancestor and `CARGO_HOME` Cargo configs for `[env]` overrides (e.g., `CLIPPY_CONF_DIR`, `RUSTFLAGS`) so they cannot re-inject banned env vars after `env_scrub`.
+  - `A-P2` (`[workspace.lints]` tampering): Verified root `Cargo.toml` `[workspace.lints.rust]` and `[workspace.lints.clippy]` retain required `forbid`/`deny` levels rather than checking only member `[lints] workspace = true`.
+  - `A-D1` (Non-member `path` deps & excluded crates): Rejected `path` dependencies pointing outside workspace members (e.g., excluded sibling crates) so `[catalog]`, `SR-D-AGE`, `[lints]`, and `scanner` cannot be bypassed.
+  - `A-D2` (`[workspace.dependencies]` dev-catalog leak): Enforced runtime vs `dev` catalog separation across `{ workspace = true }` dependency inheritance.
+  - `A-D3` (Fail-open manifest/lock reads & `[patch]`/`[replace]`): Made unreadable/unparseable `Cargo.toml` or missing `Cargo.lock` fail closed, and checked/blocked `[patch]` and `[replace]` overrides.
+  - `A-E1` (`RUSTDOCFLAGS`): Tracked and emitted `SR-P-ENV` warnings when `RUSTDOCFLAGS` is scrubbed from the environment.
+- **Lock, Verify, Review, Git, Mutation & Receipt (`lock.rs`, `verify_lock.rs`, `verify_git.rs`, `verify.rs`, `review.rs`, `mutants.rs`):**
+  - `A-V1` (Non-test lock tampering / review reuse): Bound non-test protected files and lock state into verification against `<base>` so updating `Cargo.toml` + `strict-rust.lock` with an old `review/<id>.json` cannot slip through.
+  - `A-V2` (R12 inline-stub bypass): Verified `#[cfg(test)] mod tests;` remains an external module reference rather than an inline `mod tests { ... }` stub masking `src/tests.rs`.
+  - `A-V3` (`strict-rust.lock` completeness): Enforced that all protected files present on disk are recorded in `lock_doc.files`.
+  - `A-V4` (`crates/*/src/**/tests/mod.rs` unprotected): Expanded protected, builder-never, and lock coverage from `tests.rs` alone to `crates/*/src/**/tests/**` across `strict-check` and `template/strict-rust.toml`.
+  - `A-V5` (`SR-T-SCENARIOS` substring collision & duplicate IDs): Replaced `.contains(...)` matching with exact token/boundary matching (`sr_001` no longer matches `sr_0010`), rejected duplicate scenario IDs in `spec/behaviour.md` and `review/*.json`, and validated `scenario.tests`.
+  - `A-V6` (`verify_git.rs` fail-open & merge-base mismatch): Failed closed on invalid `--base` / git errors, resolved `merge-base` when reading `<base>:strict-rust.lock`, and handled git C-escaped quoted paths.
+  - `A-V7` (`mutants.rs`): Rejected/ignored `.cargo/mutants.toml` pre-filtering, fixed `is_approved_equivalent` matching direction and rejected empty patterns, enforced `unresolved_survivors_max`, failed on `Baseline` mutant-run failure, and included uncommitted/untracked `src/**/*.rs` edits in `collect_src_diff`.
+  - `A-V8` (Receipt truthfulness): Zeroed `locked_tests_passed` when `!compiled_ok`, avoided subtracting Builder inline test failures from `locked_tests_total`, and populated `declared_capabilities` from actual workspace inspection instead of a hardcoded list.
+- **Hooks, Adapters, Init, Container & Tests (`hook.rs`, `hook_policy.rs`, `adapters.rs`, `init.rs`, `container.rs`, `template/`, `tests/`):**
+  - `A-H1` (Windows path edge cases): Blocked trailing `.` / space on non-existent targets, NTFS alternate data streams (`:stream`), and drive-relative paths (`C:foo`) in `hook_policy.rs`.
+  - `A-H2` (Nested `.clippy.toml` / `clippy.toml` / `.cargo`): Protected nested `**/clippy.toml`, `**/.clippy.toml`, and `**/.cargo/**` in `strict-rust.toml`, `hook_policy.rs`, and Claude Builder settings (`Edit(/.clippy.toml)` etc. in `adapters.rs` & `template/.claude/builder.settings.json`).
+  - `A-H3` (Antigravity & Codex adapters/hooks & `init`): Updated `template/.agents/hooks.json` & `cli-settings.example.json` matchers/paths (`replace_file_content|multi_replace_file_content|run_command`); made Codex `Bash` / Antigravity `run_command` checks role-aware and hardened beyond naive substring matching (covering `.cargo`, `build.rs`, `benches`, `examples`, `proptest-regressions`, `.config`, whitespace/quoting/globs/script writes); expanded `.codex/config.toml` protected dirs without hardcoding `app-core`/`app-cli`; fixed `init --agents` to write only selected agents into `strict-rust.toml`.
+  - `A-H4` (`container.rs` mounts): Tightened container mounts so `crates/` itself is not writable (blocking new `crates/x/Cargo.toml`), protected `.clippy.toml`/`.config`/`proptest-regressions`/`tests/**`, and added `--tmpfs /tmp` for `bwrap`.
+  - `A-T1` (R18 `proptest!` & Topdown in `tests/*.rs`): Replaced the `0..20` loop in `redteam_m5` R18 with a real `proptest!` property test inside `template/crates/app-core/tests/behaviour.rs` and cleaned up `tests/*.rs` Topdown `CANON-01/order`, variable-naming, and function-length issues.
+
+### 2. Confirmed Sound Controls / Probed Non-Issues
+Empirical and static auditing confirmed the following controls already held without bypass:
+- Path traversal (`..` with `/` and `\`), UNC/network paths (`\\`, `//`, `\??\`), verbatim prefixes (`\\?\`), ASCII case-insensitive root comparisons, and existing Win32 trailing dot/space handling; Claude `MultiEdit` mixed targets; Codex `apply_patch` directives; Antigravity `Stop` `continuationActive` / `terminationReason`.
+- `#[unsafe(no_mangle)]` allowance, `mutants :: skip` spacing, tilde doctest fences (`~~~`), Windows case-insensitive env var scrubbing (`rustflags`), waiver expiry `<` boundary, and detection of `#[ignore]` and deleted `mod tests;` via `cargo nextest list`.
+- `[target.'cfg(...)'.dependencies]`, `[build-dependencies]`, and renamed `package = "..."` dependency checks; sparse index `.cache/` `pubtime` parsing and fail-closed missing cache; `--ci` vs local `cargo-deny` handling; deterministic `verify` text/JSON receipts; and `crates/strict-check/Cargo.toml` §11 dependency compliance (all 11 `[dependencies]` and 3 `[dev-dependencies]` match `docs/SPEC.md` §11).
+
+### 3. Regression Coverage & Stage 0 Verification Pass
+All Stage 0 verification gates passed on Windows MSVC (`--offline`, VS2022 `vcvars64.bat`, `.tools/bin` on `PATH`):
+- **`cargo clippy --offline --all-targets --all-features`**: exit `0`, `0` errors, `0` code/clippy warnings.
+- **`cargo test --offline`**: exit `0`, **99/99 passed, 0 failed, 0 ignored** (`42` unit, `16` `audit_regressions`, `3` `cli_skeleton`, `7` `hooks_claude`, `7` `m7_adapters_and_e2e`, `11` `redteam_m2`, `7` `redteam_m3`, `6` `redteam_m5`, including `proptest!` R18).
+- **`template/` `strict-check fast --format json`**: exit `0`, `status: "pass"`, `0` errors, `0` warnings (`1352 ms`).
+- **Topdown (`topdown 0.15.0`)**: `topdown check --changed .` and `topdown check crates/` both exited `0` (`0` blocking, `0` advisory); `topdown audit --since HEAD .` reported `0` blocks and `1` expected harness-config move on `template/.agents/hooks.json`.
+
+### 4. Remaining Environment Boundaries
+- Live `claude` (WSL2), `codex`, and `agy` interactive CLI hook sessions (L1–L6, live `--record` captures, and `CONFIRM` #1, #2, #6, #8).
+- Linux container execution (`strict-check run` / R19 under `docker`, `podman`, or `bwrap`).
+- Remote GitHub Actions push & execution of `.github/workflows/strict-rust.yml`.
+- `cargo-deny` advisory database cache (`CARGO_HOME/advisory-dbs`) under `--ci` / online fetch.
+
+## Milestone A findings (Trusted Spec Authoring)
+- **Roles & Policy Isolation:** Added `Role::SpecAuthor` (`spec-author`) and `Role::SpecReviewer` (`spec-reviewer`) across `cli.rs`, `hook_policy/`, `hook.rs`, `container.rs`, and `adapters/`. `Role::SpecReviewer` enforces single-segment `review/spec-*.json` using `LiteralSeparator(true)` plus an explicit single-segment check; `Role::Reviewer` denies `review/spec-*` in both file-edit hooks and shell write targets (`check_role_write_targets`). Both spec roles block shell redirects, `cp`/`mv`, and chaining (`&&`, `||`, `;`, `|` excluding `2>&1`/`1>&2`).
+- **Codex CLI note:** Codex supports one workspace-wide `[[hooks.PreToolUse]]` (`--role builder`) and directory-level `[permissions.spec_reviewer]` (`"review" = "write"`), so unattended Codex runs for `spec-author` / `spec-reviewer` must wrap execution with `strict-check run --role <role> -- ...` (documented in `template/.codex/config.toml` and `template/AGENTS.md`).
+- **Spec Linter & Review (`spec_lint.rs`, `spec_review.rs`, `review.rs`):**
+  - Implemented `SR-SPEC-FORMAT`, `SR-SPEC-GWT` (`Init -> Given -> When -> Then` state machine with keyword boundary checks avoiding `"Givenchy"` false matches), and `SR-SPEC-VAGUE` (whole-word/phrase boundary matching avoiding `"steadfast"` false positives).
+  - Updated `review::find_latest_review` and `review::load_review` to skip/reject `review/spec-*` and symlinks; `spec_review` rejects symlinked `review/spec-*.json` via `file_type().is_symlink()` and `fs::symlink_metadata`.
+  - `[spec] require_review` defaults to `false` on `standard` tier (emitting `SR-SPEC-REVIEW` `Warn` when `spec/behaviour.md` exists in `fast` or in `verify`, never blocking `lock`) and `true` on `hardened`/`critical`. When `spec/behaviour.md` is absent and `require_review == false`, `fast` skips spec checks cleanly.
+  - `lock.rs` accumulates `spec_lint` and `spec_review` findings non-short-circuitingly alongside `SR-T-SCENARIOS`.
+- **Topdown & Windows verification notes:**
+  - Split `adapters.rs` into `adapters/{mod.rs,templates.rs,claude_settings.rs}` and `hook_policy.rs` into `hook_policy/{mod.rs,shell.rs}` to stay under Topdown's 500-line file target (`0 blocking, 0 advisory`).
+  - Windows `cmd /c` expands `%PATH%` at parse time; `PATH` prepending (`.tools\bin`, `.cargo\bin`, `.local\bin`) must happen before `call "...\vcvars64.bat"` so VS2022 `link.exe`/`LIB`/`LIBPATH`/`INCLUDE` are preserved.
+  - Windows unprivileged symlink creation (`symlink_file`, `ERROR_PRIVILEGE_NOT_HELD` / 1314) requires Developer Mode or elevation; `milestone_a_spec` guards symlink fixture creation cleanly when unprivileged.
+
+## Milestone B findings (Hardened Tier — `assurance = "hardened"`)
+- **Assurance & Config (`config.rs`, `policy/mod.rs`, `explain.rs`):**
+  - Added `AssuranceTier` (`Standard`, `Hardened`, `Critical`) and `HardenedConfig` (`bolero_harnesses`, `require_bolero`, `no_panic_crates`, `require_no_panic`) with `#[serde(default)]` on `StrictRustConfig::hardened`.
+  - Validated `assurance` in `policy/mod.rs` whenever `strict-rust.toml` exists, emitting `SR-P-ASSURANCE` (`Severity::Error`) in both `fast` and `verify` while skipping `SR-P-ASSURANCE` when `strict-rust.toml` is absent (`redteam/R1`–`R9`, `R14`).
+  - Registered `SR-P-ASSURANCE`, `SR-H-BOLERO`, and `SR-H-NO-PANIC` in `explain.rs`, and exported `pub mod hardened;` and `pub mod hook_policy;` in `lib.rs`.
+- **Bolero Gate (`hardened/bolero.rs`):**
+  - Scans `crates/*/tests/**`, `crates/*/src/**/tests.rs`, and `crates/*/src/**/tests/**` (plus `include!()` / `#[path]` targets) via `syn` for `bolero::check!` / `bolero::test!` and bare `check!` / `test!` imported via `use bolero::...`.
+  - Rejects Bolero macros outside `#[test]` functions (when `[hardened].bolero_harnesses` is empty) and zero-harness workspaces with `SR-H-BOLERO` errors.
+  - Probes `cargo bolero --version` in `ScrubbedEnv`; runs `cargo bolero test` when installed (verified with compiled native `cargo-bolero.exe` mocks on `PATH`), or emits `SR-H-BOLERO` warning (`require_bolero = false`) / error (`require_bolero = true`) when absent.
+- **`no-panic` Linker Gate (`hardened/no_panic.rs`):**
+  - Resolves `[hardened].no_panic_crates` or member `[dependencies]` (including `{ workspace = true }` and `package = "no-panic"` renames). Emits `SR-H-NO-PANIC` warning (`require_no_panic = false`) or error (`require_no_panic = true`) when unconfigured.
+  - Scans non-test `src/**/*.rs` (skipping `#[cfg(test)]`) via `syn` for `#[no_panic]` / `#[no_panic::no_panic]` and runs `cargo build --release -p <crate> [--lib|--bins]` (using `cargo metadata --no-deps --format-version 1` target kinds so lib-only uses `--lib`, bin-only uses `--bins`, and mixed omits the target flag; without hardcoding `--offline`) in `ScrubbedEnv` preserving MSVC `LIB`/`LIBPATH`/`INCLUDE`.
+- **Hook-Parser `proptest` Fuzzing (`crates/strict-hook-fuzz/`):**
+  - Added workspace member `crates/strict-hook-fuzz` with cached `proptest 1.12.0` and `tempfile 3.27.0` (`crates/strict-check/Cargo.toml` unchanged with zero new dependencies) and added `"crates/strict-hook-fuzz"` to `topdown.toml`.
+  - Fuzzes raw bytes, adversarial paths, role path boundaries, and shell commands across all 5 `Role`s (`Builder`, `Verifier`, `Reviewer`, `SpecAuthor`, `SpecReviewer`).
+- **External-Tool Absence Boundaries:**
+  - `cargo-bolero` and crates.io `no-panic` are not installed or cached locally; local verification uses compiled native `cargo-bolero.exe` mocks on `PATH` and an offline zero-`unsafe` workspace-member `crates/no-panic` proc-macro stub crate (`#[cfg(not(debug_assertions))] compile_error!(...)` for release failure simulation). Live `cargo-bolero` fuzz-engine execution and crates.io `no-panic` linker verification require an environment with `cargo-bolero` installed and `no-panic` available.
+
+## Milestone C findings (Proof-Ready Critical Architecture — `assurance = "critical"`)
+- **`[proof]` Config, Policy & Explain (`config.rs`, `policy/assurance.rs`, `explain.rs`, `lib.rs`):**
+  - Added `ProofBackend` (`None`, `Kani`, `Verus`) and `ProofConfig` (`backend` defaulting via `default_proof_backend()` to `"none"`, `core_crates`, `allow_missing_tool`) with `#[serde(default)]` on `StrictRustConfig::proof`.
+  - Validated `[proof].backend` (`SR-P-ASSURANCE` error on unknown values) and `[proof].core_crates` on `AssuranceTier::Critical` (non-empty and matching workspace member `[package].name` via `discover_workspace_members`, emitting `SR-C-PURE-CORE` errors).
+  - Registered `SR-C-PURE-CORE`, `SR-C-PROOF-CHEAT`, `SR-C-TOOL-MISSING`, and `SR-C-PROOF-FAIL` in `explain.rs` and exported `pub mod proof;` in `lib.rs`.
+- **Pure-Core Boundary Enforcement (`proof/pure_core.rs`, `proof/pure_core_manifest.rs`):**
+  - Active in both `fast` and `verify` when `tier == AssuranceTier::Critical` or `!config.proof.core_crates.is_empty()`.
+  - Resolves `core_crates` via `discover_workspace_members(root)` + `[package].name` (supporting crate dirs that differ from package names).
+  - Checks `[dependencies]`, `[build-dependencies]`, `[target.*.dependencies]`, and `[target.*.build-dependencies]` (preserving `[dev-dependencies]` for `proptest`/tests), resolving `package = "..."` renames and `{ workspace = true }` inheritance; rejects `cap-std`, `cap-fs-ext`, `cap-net-ext`, `tokio`, `async-std`, `reqwest`, `ureq`, `std-shims`, and path dependencies to non-core workspace crates.
+  - Scans `<member_dir>/src/**/*.rs` and `include!()`/`#[path]` targets (excluding `tests.rs`, `tests/**`, and exact `#[cfg(test)]` items, while keeping `#[cfg(kani)]` and `#[cfg(any(test, kani))]` in scope) across `ItemUse`, `ExprPath`, `TypePath`, and `Macro` token streams (stripping leading `::` and normalizing `std :: fs :: read` spacing).
+- **Anti-Cheat AST Scanner (`proof/anti_cheat.rs`, `anti_cheat_assume.rs`, `anti_cheat_eval.rs`, `anti_cheat_macros.rs`, `anti_cheat_scope.rs`):**
+  - Active in both `fast` and `verify` when `tier == AssuranceTier::Critical` or `proof.backend != "none"`.
+  - Scans all workspace `.rs` files (including `include!()`/`#[path]` targets and `macro_rules!`/`Macro` token streams) for `admit()`, bare/aliased/non-Kani `assume()`, `#[verifier::external_body]` / `#[vstd::external_body]` / `*::external_body` / `verifier::external` (including inside `#[cfg_attr(...)]` and macros), and unconstrained/vacuous/SUT-calling/shadowed/reassigned/out-of-context `kani::assume(...)`.
+- **Pluggable Kani/Verus Runners & Receipt (`proof/{mod,kani,verus}.rs`, `receipt.rs`, `verify.rs`):**
+  - Probes `cargo kani --version` and `verus --version` in `ScrubbedEnv` (preserving `PATH`), failing closed (`SR-C-TOOL-MISSING` error) unless `allow_missing_tool = true` or `backend = "none"` (warn).
+  - Runs `cargo kani -p <core_crate>` and `verus <entry_rs>` across resolved lib/bin entry targets, parsing `VERIFICATION:- SUCCESSFUL` / `VERIFICATION:- FAILED` and `verification results:: <N> verified, <M> errors` (with AST `#[kani::proof]` / `proof fn` fallbacks on clean exit 0), and forces `proof_status = "fail"` whenever `proof_cheats_found > 0`.
+  - Extended `Receipt` and `Receipt::render_text()` with `assurance`, `proof_backend`, `proof_status`, `proofs_checked`, and `proof_cheats_found`, verified byte-identical across repeated runs.
+- **Kani & Verus Verification Boundaries:**
+  - `cargo-kani` and `verus` are not installed in this local offline Windows environment; runner execution was verified end-to-end using compiled native `cargo-kani.exe` and `verus.exe` mock executables on `PATH` under `ScrubbedEnv` (plus absent-tool fail-closed and `allow_missing_tool = true` paths). Live `cargo kani` CBMC verification and `verus` SMT verification require an environment with `cargo-kani` and/or `verus` installed.
+- **Gate 2 Challenger & Reviewer Remediations (`C-01`–`C-11`, Reviewer Low #1):**
+  - **Pure-core (`pure_core.rs`, `pure_core_manifest.rs`, `shared.rs`):** Enqueued member `build.rs` and custom `[package].build = "<path>"` build scripts (unless `build = false`, even when `src/` is absent); blocked parent I/O namespace aliasing (`std`, `std::os`, `std::os::unix`, `std::os::windows`, `cap_std`, `cap_fs_ext`, `cap_net_ext`, `std_shims`) via `UseTree::Rename`, `extern crate`, and macro token streams; scanned explicit non-`#[cfg(test)]` `mod tests;` / `#[path]` / `include!()` targets; recursively followed `#[cfg_attr(..., path = "...")]` modules; added `display_rel_path` for clean canonicalized relative paths.
+  - **Anti-cheat (`anti_cheat*.rs`):** Added `Expr::RawAddr` and `Expr::Yield` traversal; detected `Expr::MethodCall` inside `kani::assume(...)`; rejected control-flow/block/macro sub-expressions and self-canceling `^`/`-`/`/`/`%` operations inside `kani::assume(...)`; preserved `kani_depth` into nested helper functions inside `#[kani::proof]` and into `#[cfg(kani)]` trait default methods; tracked scoped `use kani::any` / `use kani::any as ...` aliases (while keeping bare `assume(...)` forbidden) and per-field `Struct { x: kani::any() }` / tuple symbolic tracking.
+  - **Verus runner (`verus.rs`):** Prevented fallback `proof fn` counting from masking explicit `verification results:: 0 verified, 0 errors` summaries.
+
+
+
+

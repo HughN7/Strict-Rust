@@ -8,12 +8,13 @@ score_soft_floor = 0.80        # warns only
 
 [paths]
 builder_writable = ["crates/*/src/**"]
-builder_never = ["crates/*/src/**/tests.rs", "crates/shim-*/**"]
+builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/shim-*/**"]
 protected = [
-  "crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/benches/**", "crates/*/examples/**",
+  "crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/benches/**", "crates/*/examples/**",
   "crates/*/build.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml",
-  "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**", "proptest-regressions/**",
-  ".cargo/**", ".config/**", ".github/**", ".claude/**", ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md",
+  "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**",
+  "proptest-regressions/**", ".cargo/**", "**/.cargo/**", ".config/**", ".github/**", ".claude/**", ".codex/**",
+  ".agents/**", "AGENTS.md", "CLAUDE.md",
 ]
 
 [catalog]

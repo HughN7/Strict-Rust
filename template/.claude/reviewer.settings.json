@@ -21,7 +21,8 @@
       "Edit(/.codex/**)",
       "Edit(/.agents/**)",
       "Edit(/AGENTS.md)",
-      "Edit(/CLAUDE.md)"
+      "Edit(/CLAUDE.md)",
+      "Edit(/review/spec-*)"
     ]
   },
   "sandbox": {

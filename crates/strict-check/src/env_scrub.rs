@@ -23,12 +23,14 @@ const DANGEROUS_EXACT: &[&str] = &[
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_RUSTDOCFLAGS",
     "CARGO_BUILD_RUSTC",
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTDOCFLAGS",
     "CLIPPY_CONF_DIR",
 ];
 
@@ -155,6 +157,7 @@ mod tests {
         let vars = vec![
             pair("PATH", "/usr/bin"),
             pair("RUSTFLAGS", "--cap-lints=allow"),
+            pair("RUSTDOCFLAGS", "--cap-lints=allow"),
             pair("CLIPPY_CONF_DIR", "/tmp/x"),
             pair("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-A warnings"),
             pair("RUSTC_WRAPPER", "/bin/false"),
@@ -162,7 +165,7 @@ mod tests {
         ];
         let scrubbed = scrub_env_pairs(&vars, Some("1.99.1"));
         assert_eq!(scrubbed.kept().len(), 1);
-        assert_eq!(scrubbed.findings.len(), 4);
+        assert_eq!(scrubbed.findings.len(), 5);
         assert!(scrubbed.findings.iter().all(|finding| finding.rule == "SR-P-ENV"));
     }
 
