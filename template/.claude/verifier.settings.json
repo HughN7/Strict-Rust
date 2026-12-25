@@ -1,0 +1,56 @@
+{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "Edit(/crates/*/tests/**)",
+      "Edit(/crates/*/src/**/tests.rs)",
+      "Edit(/spec/**)",
+      "Edit(/proptest-regressions/**)",
+      "Bash(cargo check:*)",
+      "Bash(cargo clippy:*)",
+      "Bash(cargo nextest:*)",
+      "Bash(strict-check fast:*)"
+    ],
+    "deny": [
+      "Edit(/strict-rust.*)",
+      "Edit(/review/**)",
+      "Edit(/Cargo.toml)",
+      "Edit(/Cargo.lock)",
+      "Edit(/crates/*/Cargo.toml)",
+      "Edit(/crates/*/build.rs)",
+      "Edit(/clippy.toml)",
+      "Edit(/.clippy.toml)",
+      "Edit(/deny.toml)",
+      "Edit(/rust-toolchain.toml)",
+      "Edit(/.cargo/**)",
+      "Edit(/.config/**)",
+      "Edit(/.claude/**)",
+      "Edit(/.github/**)",
+      "Edit(/.codex/**)",
+      "Edit(/.agents/**)",
+      "Edit(/AGENTS.md)",
+      "Edit(/CLAUDE.md)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "network": {
+      "allowedDomains": []
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "strict-check hook --role verifier --tool claude"
+          }
+        ]
+      }
+    ]
+  }
+}

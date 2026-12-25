@@ -1,0 +1,7 @@
+{
+  "executionNum": 0,
+  "terminationReason": "NO_TOOL_CALL",
+  "fullyIdle": true,
+  "continuationActive": false,
+  "hookEventName": "Stop"
+}

@@ -1,0 +1,8 @@
+future-size-threshold = 2048
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-unwrap-types = ["Option"]
+disallowed-methods = []
+disallowed-types = []

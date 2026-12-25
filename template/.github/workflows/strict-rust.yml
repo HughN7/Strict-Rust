@@ -1,0 +1,58 @@
+name: Strict Rust
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    name: verify (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Install verification tools
+        run: cargo install --locked cargo-nextest cargo-mutants cargo-deny
+
+      - name: Run strict-check verify
+        env:
+          BASE_REF: origin/${{ github.base_ref || 'main' }}
+        run: |
+          strict-check verify --base "$BASE_REF" --ci --format text | tee receipt.txt
+          cat receipt.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload receipt artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strict-rust-receipt
+          path: target/strict-rust/receipt.json
+
+  fast:
+    name: fast (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Install cargo-nextest
+        run: cargo install --locked cargo-nextest
+
+      - name: Run strict-check fast
+        run: strict-check fast --format text

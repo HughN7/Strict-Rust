@@ -1,0 +1,34 @@
+{
+  "toolPermission": "proceed-in-sandbox",
+  "sandbox": {
+    "network": {
+      "allowedDomains": []
+    }
+  },
+  "permissions": {
+    "deny": [
+      "write_file(crates/*/tests/)",
+      "write_file(crates/*/src/**/tests.rs)",
+      "write_file(crates/shim-*/)",
+      "write_file(crates/*/Cargo.toml)",
+      "write_file(crates/*/build.rs)",
+      "write_file(Cargo.toml)",
+      "write_file(Cargo.lock)",
+      "write_file(clippy.toml)",
+      "write_file(deny.toml)",
+      "write_file(rust-toolchain.toml)",
+      "write_file(strict-rust.toml)",
+      "write_file(strict-rust.lock)",
+      "write_file(strict-rust.waivers.toml)",
+      "write_file(spec/)",
+      "write_file(review/)",
+      "write_file(.cargo/)",
+      "write_file(.github/)",
+      "write_file(.claude/)",
+      "write_file(.codex/)",
+      "write_file(.agents/)",
+      "write_file(AGENTS.md)",
+      "write_file(CLAUDE.md)"
+    ]
+  }
+}

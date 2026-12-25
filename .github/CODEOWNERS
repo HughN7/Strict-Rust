@@ -1,0 +1,8 @@
+/.github/ @OWNER
+/docs/SPEC.md @OWNER
+/AGENTS.md @OWNER
+/CLAUDE.md @OWNER
+/Cargo.toml @OWNER
+/Cargo.lock @OWNER
+/clippy.toml @OWNER
+/rust-toolchain.toml @OWNER

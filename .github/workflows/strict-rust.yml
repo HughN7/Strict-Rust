@@ -1,0 +1,53 @@
+name: Strict Rust Harness CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Install cargo-nextest
+        run: cargo install --locked cargo-nextest
+
+      - name: Install cargo-deny and cargo-mutants (Linux)
+        if: runner.os == 'Linux'
+        run: cargo install --locked cargo-deny cargo-mutants
+
+      - name: Clippy harness workspace
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run harness and red-team test suite
+        if: runner.os == 'Linux'
+        run: cargo test --all-features
+
+      - name: Run fast/lock/hook tests (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: |
+          cargo test --lib
+          cargo test --test cli_skeleton
+          cargo test --test hooks_claude
+          cargo test --test redteam_m2
+          cargo test --test redteam_m3
+
+      - name: Check template workspace
+        working-directory: template
+        run: |
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo nextest run --all-features

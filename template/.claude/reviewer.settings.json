@@ -1,0 +1,48 @@
+{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "Edit(/review/**)",
+      "Edit(/.cargo/mutants.toml)",
+      "Bash(cargo nextest list:*)"
+    ],
+    "deny": [
+      "Edit(/strict-rust.*)",
+      "Edit(/crates/**)",
+      "Edit(/spec/**)",
+      "Edit(/Cargo.toml)",
+      "Edit(/Cargo.lock)",
+      "Edit(/clippy.toml)",
+      "Edit(/.clippy.toml)",
+      "Edit(/deny.toml)",
+      "Edit(/rust-toolchain.toml)",
+      "Edit(/.github/**)",
+      "Edit(/.claude/**)",
+      "Edit(/.codex/**)",
+      "Edit(/.agents/**)",
+      "Edit(/AGENTS.md)",
+      "Edit(/CLAUDE.md)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "network": {
+      "allowedDomains": []
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "strict-check hook --role reviewer --tool claude"
+          }
+        ]
+      }
+    ]
+  }
+}
