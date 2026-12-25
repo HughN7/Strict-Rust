@@ -118,7 +118,8 @@ You are the Strict Rust **Test-reviewer** role. You must run in a fresh session 
 pub(super) const CODEX_CONFIG_TOML: &str = r#"# Strict Rust Codex CLI configuration (SPEC section 9.1).
 # Run each role as a separate process:
 #   codex exec --sandbox workspace-write -c default_permissions=builder ...
-# Note: Codex supports one workspace-wide `[[hooks.PreToolUse]]` (`--role builder`)
+# Note: Customize crate paths below when adding/renaming workspace members.
+# Codex supports one workspace-wide `[[hooks.PreToolUse]]` (`--role builder`)
 # and directory-level `[permissions.spec_reviewer]` (`"review" = "write"`), so
 # unattended Codex runs for `spec-author` / `spec-reviewer` should use
 # `strict-check run --role <role> -- ...` as the hard guard.
@@ -126,6 +127,7 @@ pub(super) const CODEX_CONFIG_TOML: &str = r#"# Strict Rust Codex CLI configurat
 [permissions.builder]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"
@@ -156,6 +158,7 @@ network = "off"
 [permissions.verifier]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"
@@ -172,6 +175,7 @@ network = "off"
 "rust-toolchain.toml" = "read"
 "strict-rust.toml" = "read"
 "strict-rust.lock" = "read"
+"strict-rust.waivers.toml" = "read"
 "review" = "read"
 "crates/app-core/tests" = "write"
 "crates/app-core/src/tests.rs" = "write"
@@ -183,6 +187,7 @@ network = "off"
 [permissions.reviewer]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".config" = "read"
 ".github" = "read"
 ".claude" = "read"
@@ -198,6 +203,8 @@ network = "off"
 "rust-toolchain.toml" = "read"
 "strict-rust.toml" = "read"
 "strict-rust.lock" = "read"
+"strict-rust.waivers.toml" = "read"
+"proptest-regressions" = "read"
 "crates" = "read"
 "spec" = "read"
 "review" = "write"
@@ -207,6 +214,7 @@ network = "off"
 [permissions.spec_author]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"
@@ -233,6 +241,7 @@ network = "off"
 [permissions.spec_reviewer]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"
@@ -294,10 +303,11 @@ pub(super) const ANTIGRAVITY_HOOKS_JSON: &str = r#"{
 const ANTIGRAVITY_DENY_PATHS: &[&str] = &[
     "crates/*/tests/", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/", "crates/shim-*/",
     "crates/*/benches/", "crates/*/examples/", "crates/*/Cargo.toml", "crates/*/build.rs",
-    "Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml",
-    "strict-rust.toml", "strict-rust.lock", "strict-rust.waivers.toml", "spec/", "review/",
-    "proptest-regressions/", ".cargo/", ".config/", ".github/", ".claude/", ".codex/", ".agents/",
-    "AGENTS.md", "CLAUDE.md",
+    "Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml", "**/clippy.toml", "**/.clippy.toml",
+    "deny.toml", "rust-toolchain.toml", "strict-rust.toml", "strict-rust.lock",
+    "strict-rust.waivers.toml", "spec/", "review/", "proptest-regressions/", ".cargo/",
+    "**/.cargo/", ".config/", ".git/", ".gitignore", "**/.gitignore", ".github/", ".claude/",
+    ".codex/", ".agents/", "AGENTS.md", "CLAUDE.md",
 ];
 
 pub(super) fn antigravity_cli_settings_json() -> String {
@@ -322,7 +332,7 @@ pub(super) fn antigravity_cli_settings_json() -> String {
 pub(super) const ANTIGRAVITY_RULE_MD: &str = "# Strict Rust rules (Antigravity)
 
 - Follow `AGENTS.md` and `spec/behaviour.md`.
-- Run each role (Builder, Verifier, Test-reviewer) in its own separate `agy` process.
-- Never edit locked tests, policy files, or agent config directories in the Builder role.
+- Run each role (Spec-author, Spec-reviewer, Verifier, Test-reviewer, Builder) in its own separate `agy` process.
+- Never edit locked tests, policy files, `.gitignore`, or agent config directories in the Builder role.
 - Run `strict-check fast` until green before finishing.
 ";

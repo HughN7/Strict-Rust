@@ -1,7 +1,8 @@
 # Strict Rust Codex CLI configuration (SPEC section 9.1).
 # Run each role as a separate process:
 #   codex exec --sandbox workspace-write -c default_permissions=builder ...
-# Note: Codex supports one workspace-wide `[[hooks.PreToolUse]]` (`--role builder`)
+# Note: Customize crate paths below when adding/renaming workspace members.
+# Codex supports one workspace-wide `[[hooks.PreToolUse]]` (`--role builder`)
 # and directory-level `[permissions.spec_reviewer]` (`"review" = "write"`), so
 # unattended Codex runs for `spec-author` / `spec-reviewer` should use
 # `strict-check run --role <role> -- ...` as the hard guard.
@@ -9,6 +10,7 @@
 [permissions.builder]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"
@@ -39,6 +41,7 @@ network = "off"
 [permissions.verifier]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"
@@ -55,6 +58,7 @@ network = "off"
 "rust-toolchain.toml" = "read"
 "strict-rust.toml" = "read"
 "strict-rust.lock" = "read"
+"strict-rust.waivers.toml" = "read"
 "review" = "read"
 "crates/app-core/tests" = "write"
 "crates/app-core/src/tests.rs" = "write"
@@ -66,6 +70,7 @@ network = "off"
 [permissions.reviewer]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".config" = "read"
 ".github" = "read"
 ".claude" = "read"
@@ -81,6 +86,8 @@ network = "off"
 "rust-toolchain.toml" = "read"
 "strict-rust.toml" = "read"
 "strict-rust.lock" = "read"
+"strict-rust.waivers.toml" = "read"
+"proptest-regressions" = "read"
 "crates" = "read"
 "spec" = "read"
 "review" = "write"
@@ -90,6 +97,7 @@ network = "off"
 [permissions.spec_author]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"
@@ -116,6 +124,7 @@ network = "off"
 [permissions.spec_reviewer]
 ":workspace_roots" = "read"
 ".git" = "read"
+".gitignore" = "read"
 ".cargo" = "read"
 ".config" = "read"
 ".github" = "read"

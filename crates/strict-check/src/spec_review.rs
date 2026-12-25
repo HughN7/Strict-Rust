@@ -6,9 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::StrictCheckError;
 use crate::config::sha256_file_normalized;
+use crate::lock::ensure_no_symlink_components;
 use crate::output::Finding;
+use crate::review::{parse_review_sort_key, select_unique_latest_review};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecReviewFile {
     pub schema: u32,
     pub kind: String,
@@ -23,6 +26,7 @@ pub struct SpecReviewFile {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecReviewerMeta {
     pub tool: String,
     pub model: String,
@@ -30,6 +34,7 @@ pub struct SpecReviewerMeta {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpecReviewScenario {
     pub id: String,
     pub ok: bool,
@@ -96,12 +101,13 @@ pub fn check_spec_review(
 pub fn find_latest_spec_review(
     root: &Path,
 ) -> Result<Option<(String, SpecReviewFile)>, StrictCheckError> {
+    ensure_no_symlink_components(root, "review")?;
     let review_dir = root.join("review");
     if !review_dir.is_dir() {
         return Ok(None);
     }
 
-    let mut names = Vec::new();
+    let mut keyed = Vec::new();
     for entry in fs::read_dir(&review_dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -109,7 +115,8 @@ pub fn find_latest_spec_review(
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !file_name.starts_with("spec-") || !file_name.ends_with(".json") {
+        let lower = file_name.to_ascii_lowercase();
+        if !lower.starts_with("spec-") || !lower.ends_with(".json") {
             continue;
         }
         if file_type.is_symlink() {
@@ -121,11 +128,11 @@ pub fn find_latest_spec_review(
         if !file_type.is_file() {
             continue;
         }
-        names.push(file_name.to_owned());
+        let sort_key = parse_review_sort_key(file_name, true)?;
+        keyed.push((sort_key, file_name.to_owned()));
     }
 
-    names.sort();
-    let Some(latest) = names.pop() else {
+    let Some(latest) = select_unique_latest_review(keyed, "review/spec-*.json")? else {
         return Ok(None);
     };
     let rel_path = format!("review/{latest}");
@@ -134,7 +141,8 @@ pub fn find_latest_spec_review(
 }
 
 pub fn load_spec_review(root: &Path, rel_path: &str) -> Result<SpecReviewFile, StrictCheckError> {
-    let is_valid_rel = rel_path
+    let lower = rel_path.to_ascii_lowercase();
+    let is_valid_rel = lower
         .strip_prefix("review/")
         .is_some_and(|rest| !rest.contains('/') && rest.starts_with("spec-") && rest.ends_with(".json"));
     if rel_path.contains('\\') || rel_path.contains("..") || !is_valid_rel {
@@ -142,17 +150,8 @@ pub fn load_spec_review(root: &Path, rel_path: &str) -> Result<SpecReviewFile, S
             "invalid spec review path `{rel_path}` (must be single-segment review/spec-<id>.json)"
         )));
     }
-
+    ensure_no_symlink_components(root, rel_path)?;
     let path = root.join(rel_path);
-    let meta = fs::symlink_metadata(&path).map_err(|err| {
-        StrictCheckError::Config(format!("failed to read spec review `{rel_path}`: {err}"))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(StrictCheckError::Config(format!(
-            "spec review `{rel_path}` cannot be a symlink"
-        )));
-    }
-
     let content = fs::read_to_string(&path).map_err(|err| {
         StrictCheckError::Config(format!("failed to read spec review `{rel_path}`: {err}"))
     })?;
@@ -193,6 +192,12 @@ fn validate_spec_review_metadata(review: &SpecReviewFile, errors: &mut Vec<Strin
             review.verdict
         ));
     }
+    if review.reviewer.tool.trim().is_empty() {
+        errors.push(String::from("spec review reviewer.tool must be non-empty"));
+    }
+    if review.reviewer.model.trim().is_empty() {
+        errors.push(String::from("spec review reviewer.model must be non-empty"));
+    }
     if !review.reviewer.fresh_session {
         errors.push(String::from(
             "spec review must be produced in a fresh session (reviewer.fresh_session = true)",
@@ -212,6 +217,10 @@ fn validate_spec_review_hash(root: &Path, review: &SpecReviewFile, errors: &mut 
             "spec_file must be \"spec/behaviour.md\", got \"{}\"",
             review.spec_file
         ));
+        return;
+    }
+    if let Err(err) = ensure_no_symlink_components(root, "spec/behaviour.md") {
+        errors.push(format!("spec/behaviour.md rejected: {err}"));
         return;
     }
     let spec_path = root.join("spec").join("behaviour.md");

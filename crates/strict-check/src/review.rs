@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::StrictCheckError;
 use crate::config::sha256_file_normalized;
-use crate::lock;
-use crate::spec_lint::FenceState;
+use crate::lock::{self, ensure_no_symlink_components};
+use crate::spec_lint;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewFile {
     pub schema: u32,
     pub verdict: String,
@@ -25,6 +26,7 @@ pub struct ReviewFile {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewerMeta {
     pub tool: String,
     pub model: String,
@@ -32,6 +34,7 @@ pub struct ReviewerMeta {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewScenario {
     pub id: String,
     #[serde(default)]
@@ -40,38 +43,14 @@ pub struct ReviewScenario {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EquivalentMutant {
     pub mutant: String,
     pub reason: String,
 }
 
 pub fn parse_spec_scenarios(root: &Path) -> Result<Vec<String>, StrictCheckError> {
-    let path = root.join("spec").join("behaviour.md");
-    let content = fs::read_to_string(&path).map_err(|err| {
-        StrictCheckError::Config(format!("failed to read spec/behaviour.md: {err}"))
-    })?;
-
-    let mut ids = BTreeSet::new();
-    let mut fence = FenceState::default();
-    for line in content.lines() {
-        if fence.advance(line) {
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("## ") else {
-            continue;
-        };
-        let token = rest
-            .split(|ch: char| ch == ':' || ch.is_whitespace())
-            .next()
-            .unwrap_or("");
-        if is_scenario_id(token) && !ids.insert(token.to_owned()) {
-            return Err(StrictCheckError::Config(format!(
-                "duplicate scenario heading `{token}` in spec/behaviour.md"
-            )));
-        }
-    }
-
-    Ok(ids.into_iter().collect())
+    spec_lint::parse_canonical_scenarios(root)
 }
 
 #[must_use]
@@ -83,12 +62,13 @@ pub fn is_scenario_id(token: &str) -> bool {
 }
 
 pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, StrictCheckError> {
+    ensure_no_symlink_components(root, "review")?;
     let review_dir = root.join("review");
     if !review_dir.is_dir() {
         return Ok(None);
     }
 
-    let mut names = Vec::new();
+    let mut keyed = Vec::new();
     for entry in fs::read_dir(&review_dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -96,7 +76,8 @@ pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, S
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if file_name.starts_with("spec-") || !file_name.ends_with(".json") {
+        let lower = file_name.to_ascii_lowercase();
+        if lower.starts_with("spec-") || !lower.ends_with(".json") {
             continue;
         }
         if file_type.is_symlink() {
@@ -108,11 +89,11 @@ pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, S
         if !file_type.is_file() {
             continue;
         }
-        names.push(file_name.to_owned());
+        let sort_key = parse_review_sort_key(file_name, false)?;
+        keyed.push((sort_key, file_name.to_owned()));
     }
 
-    names.sort();
-    let Some(latest) = names.pop() else {
+    let Some(latest) = select_unique_latest_review(keyed, "review/")? else {
         return Ok(None);
     };
     let rel_path = format!("review/{latest}");
@@ -120,8 +101,83 @@ pub fn find_latest_review(root: &Path) -> Result<Option<(String, ReviewFile)>, S
     Ok(Some((rel_path, review)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ReviewSortKey {
+    year: u32,
+    month: u32,
+    day: u32,
+    seq: u64,
+}
+
+pub(crate) fn parse_review_sort_key(
+    file_name: &str,
+    is_spec: bool,
+) -> Result<ReviewSortKey, StrictCheckError> {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".json").ok_or_else(|| {
+        StrictCheckError::Config(format!("invalid review filename `{file_name}`"))
+    })?;
+    let body = if is_spec {
+        stem.strip_prefix("spec-").ok_or_else(|| {
+            StrictCheckError::Config(format!("invalid spec review filename `{file_name}`"))
+        })?
+    } else {
+        stem
+    };
+    if let Ok(seq) = body.parse::<u64>()
+        && body.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Ok(ReviewSortKey {
+            year: 0,
+            month: 0,
+            day: 0,
+            seq,
+        });
+    }
+    let parts: Vec<&str> = body.split('-').collect();
+    if parts.len() == 4
+        && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && let (Some(year), Some(month), Some(day), Some(seq)) = (
+            parts.first().and_then(|val| val.parse::<u32>().ok()),
+            parts.get(1).and_then(|val| val.parse::<u32>().ok()),
+            parts.get(2).and_then(|val| val.parse::<u32>().ok()),
+            parts.get(3).and_then(|val| val.parse::<u64>().ok()),
+        )
+    {
+        return Ok(ReviewSortKey {
+            year,
+            month,
+            day,
+            seq,
+        });
+    }
+    Err(StrictCheckError::Config(format!(
+        "ambiguous or invalid review filename `{file_name}` (expected YYYY-MM-DD-NNN.json or NNN.json)"
+    )))
+}
+
+pub(crate) fn select_unique_latest_review(
+    mut keyed: Vec<(ReviewSortKey, String)>,
+    label: &str,
+) -> Result<Option<String>, StrictCheckError> {
+    if keyed.is_empty() {
+        return Ok(None);
+    }
+    keyed.sort_by_key(|(key, _)| *key);
+    let Some((best_key, best_name)) = keyed.pop() else {
+        return Ok(None);
+    };
+    if keyed.iter().any(|(key, _)| *key == best_key) {
+        return Err(StrictCheckError::Config(format!(
+            "ambiguous duplicate review ordering key in `{label}` for `{best_name}`"
+        )));
+    }
+    Ok(Some(best_name))
+}
+
 pub fn load_review(root: &Path, rel_path: &str) -> Result<ReviewFile, StrictCheckError> {
-    let is_valid_rel = rel_path
+    let lower = rel_path.to_ascii_lowercase();
+    let is_valid_rel = lower
         .strip_prefix("review/")
         .is_some_and(|rest| {
             !rest.is_empty()
@@ -134,15 +190,8 @@ pub fn load_review(root: &Path, rel_path: &str) -> Result<ReviewFile, StrictChec
             "invalid test review path `{rel_path}` (must be single-segment review/<non-spec-id>.json)"
         )));
     }
+    ensure_no_symlink_components(root, rel_path)?;
     let path = root.join(rel_path);
-    let meta = fs::symlink_metadata(&path).map_err(|err| {
-        StrictCheckError::Config(format!("failed to read review `{rel_path}`: {err}"))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(StrictCheckError::Config(format!(
-            "review `{rel_path}` cannot be a symlink"
-        )));
-    }
     let content = fs::read_to_string(&path).map_err(|err| {
         StrictCheckError::Config(format!("failed to read review `{rel_path}`: {err}"))
     })?;
@@ -175,6 +224,12 @@ fn validate_review_metadata(review: &ReviewFile, errors: &mut Vec<String>) {
             review.verdict
         ));
     }
+    if review.reviewer.tool.trim().is_empty() {
+        errors.push(String::from("review reviewer.tool must be non-empty"));
+    }
+    if review.reviewer.model.trim().is_empty() {
+        errors.push(String::from("review reviewer.model must be non-empty"));
+    }
     if !review.reviewer.fresh_session {
         errors.push(String::from(
             "review must be produced in a fresh session (reviewer.fresh_session = true)",
@@ -197,6 +252,10 @@ fn validate_review_files(
     for (rel_path, review_hash) in &review.files {
         if rel_path.contains('\\') || rel_path.contains("..") || rel_path.starts_with('/') {
             errors.push(format!("review contains invalid file path `{rel_path}`"));
+            continue;
+        }
+        if let Err(err) = ensure_no_symlink_components(root, rel_path) {
+            errors.push(format!("review file `{rel_path}` rejected: {err}"));
             continue;
         }
         let target = root.join(rel_path);
@@ -310,7 +369,7 @@ mod tests {
         }
         if fs::write(
             tmp.path().join("spec/behaviour.md"),
-            "## SR-001: First\n## SR-001: Duplicate\n",
+            "## SR-001: First\nGiven a\nWhen b\nThen c\n## SR-1: Duplicate\nGiven x\nWhen y\nThen z\n",
         )
         .is_err()
         {

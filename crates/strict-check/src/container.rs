@@ -180,7 +180,7 @@ pub fn build_container_invocation(
 fn collect_root_mounts(root: &Path) -> Vec<MountSpec> {
     let mut mounts = vec![MountSpec {
         host_rel: String::from("."),
-        read_only: false,
+        read_only: true,
     }];
     for dir in ROOT_RO_DIRS {
         if root.join(dir).is_dir() {
@@ -276,29 +276,24 @@ fn find_src_test_paths(src_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn collect_role_extra_mounts(root: &Path, role: Role, mounts: &mut Vec<MountSpec>) {
+    let push_if_dir = |rel: &str, out: &mut Vec<MountSpec>| {
+        if root.join(rel).is_dir() {
+            out.push(MountSpec {
+                host_rel: String::from(rel),
+                read_only: false,
+            });
+        }
+    };
     match role {
-        Role::Builder => {}
+        Role::Builder => push_if_dir("target", mounts),
         Role::Verifier => {
-            if root.join("spec").is_dir() {
-                mounts.push(MountSpec {
-                    host_rel: String::from("spec"),
-                    read_only: false,
-                });
-            }
-            if root.join("proptest-regressions").is_dir() {
-                mounts.push(MountSpec {
-                    host_rel: String::from("proptest-regressions"),
-                    read_only: false,
-                });
+            for rel in ["target", "spec", "proptest-regressions"] {
+                push_if_dir(rel, mounts);
             }
         }
         Role::Reviewer => {
-            if root.join("review").is_dir() {
-                mounts.push(MountSpec {
-                    host_rel: String::from("review"),
-                    read_only: false,
-                });
-            }
+            push_if_dir("review", mounts);
+            push_review_ro_overlays(root, true, mounts);
             if root.join(".cargo/mutants.toml").is_file() {
                 mounts.push(MountSpec {
                     host_rel: String::from(".cargo/mutants.toml"),
@@ -306,22 +301,34 @@ fn collect_role_extra_mounts(root: &Path, role: Role, mounts: &mut Vec<MountSpec
                 });
             }
         }
-        Role::SpecAuthor => {
-            if root.join("spec").is_dir() {
-                mounts.push(MountSpec {
-                    host_rel: String::from("spec"),
-                    read_only: false,
-                });
-            }
-        }
+        Role::SpecAuthor => push_if_dir("spec", mounts),
         Role::SpecReviewer => {
-            if root.join("review").is_dir() {
-                mounts.push(MountSpec {
-                    host_rel: String::from("review"),
-                    read_only: false,
-                });
-            }
+            push_if_dir("review", mounts);
+            push_review_ro_overlays(root, false, mounts);
         }
+    }
+}
+
+fn push_review_ro_overlays(root: &Path, protect_spec_files: bool, mounts: &mut Vec<MountSpec>) {
+    let Ok(entries) = fs::read_dir(root.join("review")) else {
+        return;
+    };
+    let mut overlay_names = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let is_spec = name.to_ascii_lowercase().starts_with("spec-");
+        if is_spec == protect_spec_files {
+            overlay_names.push(name);
+        }
+    }
+    overlay_names.sort();
+    for name in overlay_names {
+        mounts.push(MountSpec {
+            host_rel: format!("review/{name}"),
+            read_only: true,
+        });
     }
 }
 

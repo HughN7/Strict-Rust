@@ -54,6 +54,24 @@ pub(super) fn check_assurance_config(root: &Path, findings: &mut Vec<Finding>) {
     if tier == Some(AssuranceTier::Critical) {
         check_critical_core_crates(root, &cfg.proof.core_crates, findings);
     }
+    check_spec_review_override(tier, cfg.spec.require_review, findings);
+}
+
+fn check_spec_review_override(
+    tier: Option<AssuranceTier>,
+    require_review: Option<bool>,
+    findings: &mut Vec<Finding>,
+) {
+    if tier.is_some_and(|val| val >= AssuranceTier::Hardened) && require_review == Some(false) {
+        findings.push(
+            Finding::error(
+                "SR-P-ASSURANCE",
+                "`[spec].require_review = false` is forbidden on hardened and critical assurance tiers",
+                "set `[spec].require_review = true` or remove the override in strict-rust.toml",
+            )
+            .with_file("strict-rust.toml"),
+        );
+    }
 }
 
 fn check_critical_core_crates(root: &Path, core_crates: &[String], findings: &mut Vec<Finding>) {

@@ -8,22 +8,16 @@ use serde_json::{Value, json};
 use crate::RunOutput;
 use crate::cli::{AgentTool, Role};
 use crate::config::load_config;
+use crate::hook_parse::{
+    parse_antigravity_action_from_obj, parse_claude_action, parse_codex_action_with_root,
+};
 use crate::hook_policy::role_label;
 
+pub use crate::hook_parse::{
+    CodexAction, parse_antigravity_paths, parse_apply_patch_paths, parse_claude_paths,
+    parse_codex_action,
+};
 pub use crate::hook_policy::{evaluate_path_for_role, evaluate_shell_command, resolve_project_root};
-
-const APPLY_PATCH_PREFIXES: &[&str] = &[
-    "*** Add File:",
-    "*** Update File:",
-    "*** Delete File:",
-    "*** Move to:",
-];
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum CodexAction {
-    Paths(Vec<String>),
-    Bash(String),
-}
 
 #[must_use]
 pub fn run_hook(root: &Path, role: Role, tool: AgentTool, record_dir: Option<&Path>) -> RunOutput {
@@ -71,25 +65,30 @@ fn record_payload(dir: &Path, tool: AgentTool, payload: &[u8]) -> String {
     }
 }
 
+struct HookCtx<'a> {
+    root: &'a Path,
+    config: &'a crate::config::StrictRustConfig,
+    role: Role,
+    tool: AgentTool,
+}
+
 #[must_use]
 pub fn evaluate_claude_hook(root: &Path, role: Role, payload: &[u8]) -> RunOutput {
     let config = match load_config(root) {
         Ok(loaded) => loaded,
         Err(err) => return deny_output(AgentTool::Claude, role, &format!("{err}")),
     };
-
-    let paths = match parse_claude_paths(payload) {
-        Ok(parsed_paths) => parsed_paths,
+    let action = match parse_claude_action(root, payload) {
+        Ok(parsed) => parsed,
         Err(reason) => return deny_output(AgentTool::Claude, role, &reason),
     };
-
-    for raw_path in &paths {
-        if let Err(reason) = evaluate_path_for_role(root, &config, role, raw_path) {
-            return deny_output(AgentTool::Claude, role, &reason);
-        }
-    }
-
-    allow_output(AgentTool::Claude)
+    let ctx = HookCtx {
+        root,
+        config: &config,
+        role,
+        tool: AgentTool::Claude,
+    };
+    dispatch_parsed_action(&ctx, &action)
 }
 
 #[must_use]
@@ -98,21 +97,17 @@ pub fn evaluate_codex_hook(root: &Path, role: Role, payload: &[u8]) -> RunOutput
         Ok(loaded) => loaded,
         Err(err) => return deny_output(AgentTool::Codex, role, &format!("{err}")),
     };
-
-    let action = match parse_codex_action(payload) {
+    let action = match parse_codex_action_with_root(Some(root), payload) {
         Ok(parsed) => parsed,
         Err(reason) => return deny_output(AgentTool::Codex, role, &reason),
     };
-    match action {
-        CodexAction::Paths(paths) => match evaluate_paths_for_role(root, &config, role, &paths) {
-            Ok(()) => allow_output(AgentTool::Codex),
-            Err(reason) => deny_output(AgentTool::Codex, role, &reason),
-        },
-        CodexAction::Bash(command) => match evaluate_shell_command(role, &command) {
-            Ok(()) => allow_output(AgentTool::Codex),
-            Err(reason) => deny_output(AgentTool::Codex, role, &reason),
-        },
-    }
+    let ctx = HookCtx {
+        root,
+        config: &config,
+        role,
+        tool: AgentTool::Codex,
+    };
+    dispatch_parsed_action(&ctx, &action)
 }
 
 #[must_use]
@@ -143,20 +138,30 @@ pub fn evaluate_antigravity_hook(root: &Path, role: Role, payload: &[u8]) -> Run
         Ok(loaded) => loaded,
         Err(err) => return deny_output(AgentTool::Antigravity, role, &format!("{err}")),
     };
-    let action = match parse_antigravity_action_from_obj(obj) {
+    let action = match parse_antigravity_action_from_obj(Some(&project_root), obj) {
         Ok(parsed) => parsed,
         Err(reason) => return deny_output(AgentTool::Antigravity, role, &reason),
     };
+    let ctx = HookCtx {
+        root: &project_root,
+        config: &config,
+        role,
+        tool: AgentTool::Antigravity,
+    };
+    dispatch_parsed_action(&ctx, &action)
+}
+
+fn dispatch_parsed_action(ctx: &HookCtx<'_>, action: &CodexAction) -> RunOutput {
     match action {
         CodexAction::Paths(paths) => {
-            match evaluate_paths_for_role(&project_root, &config, role, &paths) {
-                Ok(()) => allow_output(AgentTool::Antigravity),
-                Err(reason) => deny_output(AgentTool::Antigravity, role, &reason),
+            match evaluate_paths_for_role(ctx.root, ctx.config, ctx.role, paths) {
+                Ok(()) => allow_output(ctx.tool),
+                Err(reason) => deny_output(ctx.tool, ctx.role, &reason),
             }
         }
-        CodexAction::Bash(command) => match evaluate_shell_command(role, &command) {
-            Ok(()) => allow_output(AgentTool::Antigravity),
-            Err(reason) => deny_output(AgentTool::Antigravity, role, &reason),
+        CodexAction::Bash(command) => match evaluate_shell_command(ctx.role, command) {
+            Ok(()) => allow_output(ctx.tool),
+            Err(reason) => deny_output(ctx.tool, ctx.role, &reason),
         },
     }
 }
@@ -169,235 +174,6 @@ fn evaluate_paths_for_role(
 ) -> Result<(), String> {
     for raw_path in paths {
         evaluate_path_for_role(root, config, role, raw_path)?;
-    }
-    Ok(())
-}
-
-pub fn parse_codex_action(payload: &[u8]) -> Result<CodexAction, String> {
-    if payload.is_empty() {
-        return Err(String::from("empty hook payload"));
-    }
-    let value: Value =
-        serde_json::from_slice(payload).map_err(|err| format!("malformed hook JSON: {err}"))?;
-    let Some(obj) = value.as_object() else {
-        return Err(String::from("hook payload must be a JSON object"));
-    };
-    let Some(tool_name) = obj.get("tool_name").and_then(Value::as_str) else {
-        return Err(String::from("missing string field `tool_name`"));
-    };
-
-    match tool_name {
-        "apply_patch" => {
-            let patch_text = obj
-                .get("tool_input")
-                .and_then(Value::as_object)
-                .and_then(|input| {
-                    input
-                        .get("patch")
-                        .or_else(|| input.get("input"))
-                        .and_then(Value::as_str)
-                })
-                .or_else(|| obj.get("tool_input").and_then(Value::as_str))
-                .or_else(|| obj.get("input").and_then(Value::as_str))
-                .ok_or_else(|| String::from("missing patch text for apply_patch"))?;
-            let paths = parse_apply_patch_paths(patch_text)?;
-            Ok(CodexAction::Paths(paths))
-        }
-        "Edit" | "Write" => {
-            let Some(tool_input) = obj.get("tool_input").and_then(Value::as_object) else {
-                return Err(String::from("missing object field `tool_input`"));
-            };
-            let path = tool_input
-                .get("file_path")
-                .or_else(|| tool_input.get("path"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| String::from("missing file_path/path in tool_input"))?;
-            Ok(CodexAction::Paths(vec![path.to_owned()]))
-        }
-        "Bash" => {
-            let command = obj
-                .get("tool_input")
-                .and_then(Value::as_object)
-                .and_then(|input| input.get("command").and_then(Value::as_str))
-                .ok_or_else(|| String::from("missing string field `tool_input.command`"))?;
-            Ok(CodexAction::Bash(command.to_owned()))
-        }
-        other => Err(format!("unsupported Codex tool_name `{other}`")),
-    }
-}
-
-pub fn parse_apply_patch_paths(patch: &str) -> Result<Vec<String>, String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        let Some((prefix, rest)) = APPLY_PATCH_PREFIXES
-            .iter()
-            .find_map(|prefix| trimmed.strip_prefix(prefix).map(|tail| (*prefix, tail)))
-        else {
-            continue;
-        };
-        let target = rest.trim();
-        if target.is_empty() {
-            return Err(format!("empty path after `{prefix}`"));
-        }
-        paths.push(target.to_owned());
-    }
-    if paths.is_empty() {
-        return Err(String::from(
-            "apply_patch payload contained no target file paths",
-        ));
-    }
-    Ok(paths)
-}
-
-pub fn parse_antigravity_paths(payload: &[u8]) -> Result<Vec<String>, String> {
-    if payload.is_empty() {
-        return Err(String::from("empty hook payload"));
-    }
-    let value: Value =
-        serde_json::from_slice(payload).map_err(|err| format!("malformed hook JSON: {err}"))?;
-    let Some(obj) = value.as_object() else {
-        return Err(String::from("hook payload must be a JSON object"));
-    };
-    match parse_antigravity_action_from_obj(obj)? {
-        CodexAction::Paths(paths) => Ok(paths),
-        CodexAction::Bash(_) => Err(String::from("expected file edit tool, got run_command")),
-    }
-}
-
-fn parse_antigravity_action_from_obj(
-    obj: &serde_json::Map<String, Value>,
-) -> Result<CodexAction, String> {
-    // Prefer real Antigravity protojson schema: { toolCall: { name, args } }.
-    let (tool_name, args_obj) =
-        if let Some(tool_call) = obj.get("toolCall").and_then(Value::as_object) {
-            let name = tool_call
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| String::from("missing string field `toolCall.name`"))?;
-            let args = tool_call
-                .get("args")
-                .and_then(Value::as_object)
-                .ok_or_else(|| String::from("missing object field `toolCall.args`"))?;
-            (name, args)
-        } else {
-            let name = obj
-                .get("tool_name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| String::from("missing `toolCall.name` or `tool_name`"))?;
-            let args = obj
-                .get("tool_input")
-                .and_then(Value::as_object)
-                .ok_or_else(|| String::from("missing `toolCall.args` or `tool_input`"))?;
-            (name, args)
-        };
-
-    match tool_name {
-        "write_file" | "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
-            extract_string_paths(args_obj, &["Path", "path", "TargetFile", "file_path"])
-                .map(CodexAction::Paths)
-        }
-        "run_command" => {
-            let cmd = args_obj
-                .get("CommandLine")
-                .or_else(|| args_obj.get("command"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    String::from("missing string field `CommandLine` in run_command")
-                })?;
-            Ok(CodexAction::Bash(cmd.to_owned()))
-        }
-        other => Err(format!("unsupported Antigravity tool `{other}`")),
-    }
-}
-
-fn extract_string_paths(
-    args_obj: &serde_json::Map<String, Value>,
-    keys: &[&str],
-) -> Result<Vec<String>, String> {
-    let mut paths = Vec::new();
-    for key in keys {
-        let Some(val) = args_obj.get(*key) else {
-            continue;
-        };
-        let Some(path_str) = val.as_str() else {
-            return Err(format!("argument `{key}` must be a string"));
-        };
-        paths.push(path_str.to_owned());
-    }
-    if paths.is_empty() {
-        return Err(String::from("missing target Path in tool arguments"));
-    }
-    Ok(paths)
-}
-
-pub fn parse_claude_paths(payload: &[u8]) -> Result<Vec<String>, String> {
-    if payload.is_empty() {
-        return Err(String::from("empty hook payload"));
-    }
-    let value: Value =
-        serde_json::from_slice(payload).map_err(|err| format!("malformed hook JSON: {err}"))?;
-    let Some(obj) = value.as_object() else {
-        return Err(String::from("hook payload must be a JSON object"));
-    };
-    let Some(tool_name) = obj.get("tool_name").and_then(Value::as_str) else {
-        return Err(String::from("missing string field `tool_name`"));
-    };
-    let Some(tool_input) = obj.get("tool_input").and_then(Value::as_object) else {
-        return Err(String::from("missing object field `tool_input`"));
-    };
-
-    match tool_name {
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {}
-        other => return Err(format!("unsupported or unexpected tool_name `{other}`")),
-    }
-
-    let mut paths = extract_claude_direct_paths(tool_input)?;
-    if tool_name == "MultiEdit" {
-        append_multiedit_paths(tool_input, &mut paths)?;
-    }
-    if paths.is_empty() {
-        return Err(String::from("missing target file_path in tool_input"));
-    }
-    Ok(paths)
-}
-
-fn extract_claude_direct_paths(
-    tool_input: &serde_json::Map<String, Value>,
-) -> Result<Vec<String>, String> {
-    let mut paths = Vec::new();
-    for key in ["file_path", "notebook_path", "path"] {
-        let Some(val) = tool_input.get(key) else {
-            continue;
-        };
-        let Some(path_str) = val.as_str() else {
-            return Err(format!("`tool_input.{key}` must be a string"));
-        };
-        paths.push(path_str.to_owned());
-    }
-    Ok(paths)
-}
-
-fn append_multiedit_paths(
-    tool_input: &serde_json::Map<String, Value>,
-    paths: &mut Vec<String>,
-) -> Result<(), String> {
-    let Some(edits) = tool_input.get("edits") else {
-        return Ok(());
-    };
-    let Some(edit_list) = edits.as_array() else {
-        return Err(String::from("`tool_input.edits` must be an array"));
-    };
-    for edit in edit_list {
-        let Some(file_path) = edit.as_object().and_then(|obj| obj.get("file_path")) else {
-            continue;
-        };
-        let Some(path_str) = file_path.as_str() else {
-            return Err(String::from(
-                "`tool_input.edits[].file_path` must be a string",
-            ));
-        };
-        paths.push(path_str.to_owned());
     }
     Ok(())
 }
@@ -443,7 +219,6 @@ fn deny_output(tool: AgentTool, role: Role, reason: &str) -> RunOutput {
             }
         }
         AgentTool::Antigravity => {
-            // Antigravity treats crashes/non-zero exits as allow, so always exit 0 with explicit deny JSON.
             let body = serde_json::to_string(&json!({
                 "decision": "deny",
                 "reason": reason,

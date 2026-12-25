@@ -26,6 +26,9 @@
       "Edit(/.claude/**)",
       "Edit(/.codex/**)",
       "Edit(/.agents/**)",
+      "Edit(/.git/**)",
+      "Edit(/.gitignore)",
+      "Edit(/**/.gitignore)",
       "Edit(/AGENTS.md)",
       "Edit(/CLAUDE.md)",
       "Edit(/proptest-regressions/**)"
@@ -42,7 +45,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",

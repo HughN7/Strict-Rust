@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobSet, GlobSetBuilder};
 use walkdir::WalkDir;
 
 use crate::StrictCheckError;
@@ -286,10 +286,44 @@ fn check_protected_symlink(
     let Some(rel) = normalize_rel_path(root, path) else {
         return Ok(());
     };
-    if rel != "strict-rust.lock" && globset.is_match(&rel) {
+    let probe = format!("{rel}/__symlink_probe__");
+    if rel != "strict-rust.lock" && (globset.is_match(&rel) || globset.is_match(&probe)) {
         return Err(StrictCheckError::Config(format!(
             "symlink `{rel}` is not allowed in protected paths"
         )));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_no_symlink_components(
+    root: &Path,
+    rel_path: &str,
+) -> Result<(), StrictCheckError> {
+    let mut current = root.to_path_buf();
+    for segment in rel_path.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(StrictCheckError::Config(format!(
+                "path `{rel_path}` contains forbidden `..` traversal"
+            )));
+        }
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StrictCheckError::Config(format!(
+                    "symlink component in `{rel_path}` is not allowed"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(StrictCheckError::Config(format!(
+                    "failed to inspect `{rel_path}`: {err}"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -315,9 +349,12 @@ pub fn filter_test_files(
 pub fn build_globset(patterns: &[String]) -> Result<GlobSet, StrictCheckError> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let glob = Glob::new(pat).map_err(|err| {
-            StrictCheckError::Config(format!("invalid glob pattern `{pat}`: {err}"))
-        })?;
+        let glob = globset::GlobBuilder::new(pat)
+            .case_insensitive(cfg!(any(windows, target_os = "macos")))
+            .build()
+            .map_err(|err| {
+                StrictCheckError::Config(format!("invalid glob pattern `{pat}`: {err}"))
+            })?;
         let _ = builder.add(glob);
     }
     builder

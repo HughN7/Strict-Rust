@@ -36,6 +36,9 @@ pub const CLAUDE_BUILDER_SETTINGS_JSON: &str = r#"{
       "Edit(/.github/**)",
       "Edit(/.codex/**)",
       "Edit(/.agents/**)",
+      "Edit(/.git/**)",
+      "Edit(/.gitignore)",
+      "Edit(/**/.gitignore)",
       "Edit(/AGENTS.md)",
       "Edit(/CLAUDE.md)"
     ]
@@ -108,6 +111,9 @@ pub const CLAUDE_VERIFIER_SETTINGS_JSON: &str = r#"{
       "Edit(/.github/**)",
       "Edit(/.codex/**)",
       "Edit(/.agents/**)",
+      "Edit(/.git/**)",
+      "Edit(/.gitignore)",
+      "Edit(/**/.gitignore)",
       "Edit(/AGENTS.md)",
       "Edit(/CLAUDE.md)"
     ]
@@ -152,8 +158,18 @@ pub const CLAUDE_REVIEWER_SETTINGS_JSON: &str = r#"{
       "Edit(/Cargo.lock)",
       "Edit(/clippy.toml)",
       "Edit(/.clippy.toml)",
+      "Edit(/**/clippy.toml)",
+      "Edit(/**/.clippy.toml)",
       "Edit(/deny.toml)",
       "Edit(/rust-toolchain.toml)",
+      "Edit(/.cargo/config)",
+      "Edit(/.cargo/config.toml)",
+      "Edit(/crates/**/.cargo/**)",
+      "Edit(/.config/**)",
+      "Edit(/.git/**)",
+      "Edit(/.gitignore)",
+      "Edit(/**/.gitignore)",
+      "Edit(/proptest-regressions/**)",
       "Edit(/.github/**)",
       "Edit(/.claude/**)",
       "Edit(/.codex/**)",
@@ -215,6 +231,9 @@ pub const CLAUDE_SPEC_AUTHOR_SETTINGS_JSON: &str = r#"{
       "Edit(/.claude/**)",
       "Edit(/.codex/**)",
       "Edit(/.agents/**)",
+      "Edit(/.git/**)",
+      "Edit(/.gitignore)",
+      "Edit(/**/.gitignore)",
       "Edit(/AGENTS.md)",
       "Edit(/CLAUDE.md)",
       "Edit(/proptest-regressions/**)"
@@ -231,7 +250,7 @@ pub const CLAUDE_SPEC_AUTHOR_SETTINGS_JSON: &str = r#"{
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",
@@ -264,11 +283,15 @@ pub const CLAUDE_SPEC_REVIEWER_SETTINGS_JSON: &str = r#"{
       "Edit(/deny.toml)",
       "Edit(/rust-toolchain.toml)",
       "Edit(/.cargo/**)",
+      "Edit(/**/.cargo/**)",
       "Edit(/.config/**)",
       "Edit(/.github/**)",
       "Edit(/.claude/**)",
       "Edit(/.codex/**)",
       "Edit(/.agents/**)",
+      "Edit(/.git/**)",
+      "Edit(/.gitignore)",
+      "Edit(/**/.gitignore)",
       "Edit(/AGENTS.md)",
       "Edit(/CLAUDE.md)",
       "Edit(/proptest-regressions/**)"
@@ -285,7 +308,7 @@ pub const CLAUDE_SPEC_REVIEWER_SETTINGS_JSON: &str = r#"{
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",

@@ -21,20 +21,23 @@ const VERIFIER_DENIED: &[&str] = &[
     "strict-rust.*", "review/**", "Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml",
     "crates/*/build.rs", "clippy.toml", ".clippy.toml", "**/clippy.toml", "**/.clippy.toml",
     "deny.toml", "rust-toolchain.toml", ".cargo/**", "**/.cargo/**", ".config/**",
-    ".github/**", ".claude/**", ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md",
+    ".gitignore", "**/.gitignore", ".github/**", ".claude/**", ".codex/**", ".agents/**",
+    "AGENTS.md", "CLAUDE.md",
 ];
 
 const BUILDER_EXTRA_DENIED: &[&str] = &[
     "crates/*/src/**/tests/**", "**/clippy.toml", "**/.clippy.toml", "**/.cargo/**",
+    ".gitignore", "**/.gitignore",
 ];
 
 const REVIEWER_WRITABLE: &[&str] = &["review/**", ".cargo/mutants.toml"];
 
 const REVIEWER_DENIED: &[&str] = &[
     "strict-rust.*", "crates/**", "spec/**", "Cargo.toml", "Cargo.lock", "clippy.toml",
-    ".clippy.toml", "deny.toml", "rust-toolchain.toml", ".github/**", ".claude/**",
-    ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md", "review/spec-*",
-    "review/spec-*.json", "review/spec-*/**",
+    ".clippy.toml", "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain.toml",
+    "**/.cargo/**", ".config/**", ".gitignore", "**/.gitignore", "proptest-regressions/**",
+    ".github/**", ".claude/**", ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md",
+    "review/spec-*", "review/spec-*.json", "review/spec-*/**",
 ];
 
 const SPEC_AUTHOR_WRITABLE: &[&str] = &["spec/**"];
@@ -42,8 +45,8 @@ const SPEC_AUTHOR_WRITABLE: &[&str] = &["spec/**"];
 const SPEC_AUTHOR_DENIED: &[&str] = &[
     "strict-rust.*", "review/**", "crates/**", "Cargo.toml", "Cargo.lock", "clippy.toml",
     ".clippy.toml", "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain.toml",
-    ".cargo/**", "**/.cargo/**", ".config/**", ".github/**", ".claude/**", ".codex/**",
-    ".agents/**", "AGENTS.md", "CLAUDE.md", "proptest-regressions/**",
+    ".cargo/**", "**/.cargo/**", ".config/**", ".gitignore", "**/.gitignore", ".github/**",
+    ".claude/**", ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md", "proptest-regressions/**",
 ];
 
 const SPEC_REVIEWER_WRITABLE: &[&str] = &["review/spec-*.json"];
@@ -51,8 +54,8 @@ const SPEC_REVIEWER_WRITABLE: &[&str] = &["review/spec-*.json"];
 const SPEC_REVIEWER_DENIED: &[&str] = &[
     "strict-rust.*", "crates/**", "spec/**", "Cargo.toml", "Cargo.lock", "clippy.toml",
     ".clippy.toml", "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain.toml",
-    ".cargo/**", ".config/**", ".github/**", ".claude/**", ".codex/**", ".agents/**",
-    "AGENTS.md", "CLAUDE.md", "proptest-regressions/**",
+    ".cargo/**", "**/.cargo/**", ".config/**", ".gitignore", "**/.gitignore", ".github/**",
+    ".claude/**", ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md", "proptest-regressions/**",
 ];
 
 const ALWAYS_DENIED: &[&str] = &[".git/**", "strict-rust.lock"];
@@ -115,7 +118,9 @@ pub fn evaluate_path_for_role(
     }
 
     let (writable, denied) = role_globsets(config, role)?;
-    if denied.is_match(&rel_path) {
+    let is_reviewer_mutants_toml =
+        matches!(role, Role::Reviewer) && rel_path.eq_ignore_ascii_case(".cargo/mutants.toml");
+    if denied.is_match(&rel_path) && !is_reviewer_mutants_toml {
         return Err(format!(
             "path `{rel_path}` is denied for role `{}`",
             role_label(role)
@@ -137,7 +142,8 @@ pub fn evaluate_path_for_role(
 }
 
 fn is_single_segment_spec_review(rel_path: &str) -> bool {
-    rel_path
+    let lower = rel_path.to_ascii_lowercase();
+    lower
         .strip_prefix("review/")
         .is_some_and(|rest| !rest.contains('/') && rest.starts_with("spec-") && rest.ends_with(".json"))
 }
@@ -197,7 +203,7 @@ fn build_role_globset(patterns: &[&str], literal_separator: bool) -> Result<Glob
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
         let glob = GlobBuilder::new(pat)
-            .case_insensitive(cfg!(windows))
+            .case_insensitive(true)
             .literal_separator(literal_separator)
             .build()
             .map_err(|err| format!("invalid glob `{pat}`: {err}"))?;

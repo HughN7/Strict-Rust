@@ -1,224 +1,346 @@
 use crate::cli::Role;
 
+use super::{
+    ALWAYS_DENIED, REVIEWER_DENIED, REVIEWER_WRITABLE, SPEC_AUTHOR_DENIED, SPEC_REVIEWER_DENIED,
+    VERIFIER_DENIED, VERIFIER_WRITABLE, build_role_globset, is_single_segment_spec_review,
+};
+
+const BANNED_PROGRAMS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "cmd", "pwsh", "powershell",
+    "python", "python2", "python3", "perl", "ruby", "node", "deno", "bun", "env", "awk", "gawk",
+    "sed", "tee", "cp", "mv", "rm", "rmdir", "dd", "ln", "touch", "truncate", "chmod", "chown",
+    "find", "xargs", "tar", "unzip", "curl", "wget", "eval", "exec", "source",
+];
+
+const FORBIDDEN_GIT_FLAGS: &[&str] = &[
+    "--output",
+    "-o",
+    "--ext-diff",
+    "-c",
+    "-C",
+    "--exec-path",
+    "--git-dir",
+    "--work-tree",
+    "--config-env",
+];
+
 const BUILDER_SHELL_FORBIDDEN: &[&str] = &[
-    "strict-rust", "tests.rs", "tests", "cargo.toml", "cargo.lock", "clippy.toml",
-    ".clippy.toml", "deny.toml", "rust-toolchain.toml", "build.rs", "benches", "examples",
-    "proptest-regressions", "review", "spec", ".git", ".cargo", ".config", ".codex",
-    ".claude", ".agents", "agents.md", "claude.md", "shim-",
+    "strict-rust.toml",
+    "strict-rust.lock",
+    "strict-rust.waivers",
+    "tests.rs",
+    "cargo.toml",
+    "cargo.lock",
+    "clippy.toml",
+    ".clippy.toml",
+    "deny.toml",
+    "rust-toolchain.toml",
+    "build.rs",
+    "proptest-regressions",
+    ".git",
+    ".cargo",
+    ".config",
+    ".gitignore",
+    ".codex",
+    ".claude",
+    ".agents",
+    "agents.md",
+    "claude.md",
+    "shim-",
 ];
-
-const VERIFIER_SHELL_FORBIDDEN: &[&str] = &[
-    "strict-rust", "cargo.toml", "cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml",
-    "rust-toolchain.toml", "build.rs", "benches", "examples", "review", ".git", ".cargo",
-    ".config", ".codex", ".claude", ".agents", "agents.md", "claude.md", "shim-",
-];
-
-const REVIEWER_SHELL_FORBIDDEN: &[&str] = &[
-    "strict-rust", "crates", "src/", "src\\", "tests", "spec", "cargo.toml", "cargo.lock",
-    "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", "build.rs", "benches",
-    "examples", "proptest-regressions", ".git", ".config", ".codex", ".claude", ".agents",
-    "agents.md", "claude.md",
-];
-
-const SPEC_AUTHOR_SHELL_FORBIDDEN: &[&str] = &[
-    "crates", "src/", "src\\", "tests", "review", "strict-rust", "cargo.toml", "cargo.lock",
-    "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", "build.rs", "benches",
-    "examples", "proptest-regressions", ".git", ".cargo", ".config", ".codex", ".claude",
-    ".agents", "agents.md", "claude.md", "shim-",
-];
-
-const SPEC_REVIEWER_EXTRA_FORBIDDEN: &[&str] = &[".cargo", "mutants.toml"];
 
 pub fn evaluate_shell_command(role: Role, command: &str) -> Result<(), String> {
     if command.trim().is_empty() {
         return Err(String::from("empty shell command"));
     }
-    let lower = command.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-    let unquoted: String = lower
-        .chars()
-        .filter(|ch| *ch != '\'' && *ch != '"' && *ch != '`')
-        .collect();
-
-    reject_always_forbidden_shell(&lower, &unquoted)?;
-    let has_writer = has_shell_write_or_redirect(&lower, &unquoted);
-
-    match role {
-        Role::Builder => {
-            if has_writer {
-                return Err(String::from(
-                    "shell redirection or file-mutating command is blocked for Builder",
-                ));
-            }
-            reject_forbidden_tokens(&lower, &unquoted, BUILDER_SHELL_FORBIDDEN)
-        }
-        Role::Verifier => {
-            reject_forbidden_tokens(&lower, &unquoted, VERIFIER_SHELL_FORBIDDEN)?;
-            if has_writer {
-                check_role_write_targets(role, &unquoted)?;
-            }
-            Ok(())
-        }
-        Role::Reviewer => {
-            reject_forbidden_tokens(&lower, &unquoted, REVIEWER_SHELL_FORBIDDEN)?;
-            if has_writer {
-                check_role_write_targets(role, &unquoted)?;
-            }
-            Ok(())
-        }
-        Role::SpecAuthor => {
-            if has_writer || has_shell_chaining_or_copy_move(&lower, &unquoted) {
-                return Err(String::from(
-                    "shell redirection, chaining, or file-mutating command is blocked for SpecAuthor",
-                ));
-            }
-            reject_forbidden_tokens(&lower, &unquoted, SPEC_AUTHOR_SHELL_FORBIDDEN)
-        }
-        Role::SpecReviewer => {
-            if has_writer || has_shell_chaining_or_copy_move(&lower, &unquoted) {
-                return Err(String::from(
-                    "shell redirection, chaining, or file-mutating command is blocked for SpecReviewer",
-                ));
-            }
-            reject_forbidden_tokens(&lower, &unquoted, REVIEWER_SHELL_FORBIDDEN)?;
-            reject_forbidden_tokens(&lower, &unquoted, SPEC_REVIEWER_EXTRA_FORBIDDEN)
-        }
+    reject_shell_metachars(command)?;
+    let trimmed = strip_trailing_fd_dup(command.trim());
+    let (cmd_part, redirect_target) = split_single_redirect(trimmed)?;
+    let tokens = tokenize_simple_command(cmd_part)?;
+    let Some(program_raw) = tokens.first() else {
+        return Err(String::from("empty shell command"));
+    };
+    let program = normalize_program_name(program_raw);
+    if BANNED_PROGRAMS.contains(&program.as_str()) {
+        return Err(format!("shell command invokes forbidden program `{program}`"));
     }
+
+    if let Some(target) = redirect_target {
+        validate_shell_redirect(role, &program, target)?;
+    }
+
+    check_role_allowlist(role, &program, &tokens)?;
+    check_role_forbidden_tokens(role, command)
 }
 
-fn reject_always_forbidden_shell(lower: &str, unquoted: &str) -> Result<(), String> {
-    if contains_ordered_words(unquoted, "git", "push") {
-        return Err(String::from("shell command attempts forbidden `git push`"));
-    }
-    if contains_ordered_words(unquoted, "cargo", "publish") {
-        return Err(String::from("shell command attempts forbidden `cargo publish`"));
-    }
-    for needle in ["python -c", "python3 -c", "node -e"] {
-        if lower.contains(needle) || unquoted.contains(needle) {
-            return Err(format!("shell command uses forbidden inline writer `{needle}`"));
+fn reject_shell_metachars(command: &str) -> Result<(), String> {
+    for ch in ['\n', '\r', '\0', '`', ';', '|', '<'] {
+        if command.contains(ch) {
+            return Err(format!("shell command contains forbidden character `{ch:?}`"));
         }
     }
-    if (has_command_token(unquoted, "python") || has_command_token(unquoted, "python3"))
-        && unquoted.split_whitespace().any(|tok| tok == "-c")
-    {
-        return Err(String::from("shell command uses forbidden inline python `-c`"));
+    for seq in ["$(", "${", "&&", "||", ">>", "<(", ">("] {
+        if command.contains(seq) {
+            return Err(format!("shell command contains forbidden shell operator `{seq}`"));
+        }
     }
-    if has_command_token(unquoted, "node")
-        && unquoted.split_whitespace().any(|tok| tok == "-e" || tok == "--eval")
-    {
-        return Err(String::from("shell command uses forbidden inline node `-e`"));
+    check_quotes_and_unquoted_escapes(command)
+}
+
+fn check_quotes_and_unquoted_escapes(command: &str) -> Result<(), String> {
+    let mut in_single = false;
+    let mut in_double = false;
+    for ch in command.chars() {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && (ch == '\\' || ch == '#') {
+            return Err(format!("shell command contains forbidden unquoted `{ch}`"));
+        }
     }
-    if has_command_token(unquoted, "pwsh") || has_command_token(unquoted, "powershell") {
-        return Err(String::from("shell command invokes forbidden PowerShell subprocess"));
+    if in_single || in_double {
+        return Err(String::from("shell command contains unclosed quote"));
     }
     Ok(())
 }
 
-fn has_shell_write_or_redirect(lower: &str, unquoted: &str) -> bool {
-    let without_fd_dup = lower.replace("2>&1", "").replace("1>&2", "");
-    if without_fd_dup.contains('>') {
-        return true;
+fn strip_trailing_fd_dup(command: &str) -> &str {
+    for suffix in [" 2>&1", " 1>&2"] {
+        if let Some(stripped) = command.strip_suffix(suffix) {
+            return stripped.trim_end();
+        }
     }
-    if unquoted.contains("sed -i")
-        || (has_command_token(unquoted, "sed")
-            && unquoted
-                .split_whitespace()
-                .any(|tok| tok.starts_with("-i") || tok.starts_with("--in-place")))
-    {
-        return true;
-    }
-    has_command_token(unquoted, "tee")
+    command
 }
 
-fn has_shell_chaining_or_copy_move(lower: &str, unquoted: &str) -> bool {
-    let without_fd_dup = lower.replace("2>&1", "").replace("1>&2", "");
-    if without_fd_dup.contains("&&")
-        || without_fd_dup.contains("||")
-        || without_fd_dup.contains(';')
-        || without_fd_dup.contains('|')
-    {
-        return true;
+fn split_single_redirect(command: &str) -> Result<(&str, Option<&str>), String> {
+    let positions = unquoted_char_positions(command, '>');
+    if positions.is_empty() {
+        if !unquoted_char_positions(command, '&').is_empty() {
+            return Err(String::from("shell command contains forbidden `&` operator"));
+        }
+        return Ok((command, None));
     }
-    has_command_token(unquoted, "cp") || has_command_token(unquoted, "mv")
+    if positions.len() > 1 {
+        return Err(String::from("multiple shell redirections are forbidden"));
+    }
+    let Some(pos) = positions.first().copied() else {
+        return Ok((command, None));
+    };
+    let left = command.get(..pos).unwrap_or("").trim_end();
+    let right = command.get(pos.saturating_add(1)..).unwrap_or("").trim();
+    if left.is_empty() || right.is_empty() || !unquoted_char_positions(command, '&').is_empty() {
+        return Err(String::from("invalid shell redirection syntax"));
+    }
+    if left.ends_with('2') || left.ends_with('1') || left.ends_with('&') {
+        return Err(String::from("non-standard file-descriptor redirection is forbidden"));
+    }
+    Ok((left, Some(right)))
 }
 
-fn reject_forbidden_tokens(lower: &str, unquoted: &str, forbidden: &[&str]) -> Result<(), String> {
-    for needle in forbidden {
-        if lower.contains(needle) || unquoted.contains(needle) {
-            return Err(format!("shell command references protected token `{needle}`"));
+fn unquoted_char_positions(command: &str, needle: char) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in command.char_indices() {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double && ch == needle {
+            positions.push(idx);
+        }
+    }
+    positions
+}
+
+fn validate_shell_redirect(role: Role, program: &str, raw_target: &str) -> Result<(), String> {
+    if !matches!(role, Role::Verifier | Role::Reviewer) {
+        return Err(String::from("shell redirection is blocked for this role"));
+    }
+    if program != "echo" {
+        return Err(String::from("shell redirection is permitted only with `echo`"));
+    }
+    let target_tokens = tokenize_simple_command(raw_target)?;
+    if target_tokens.len() != 1 {
+        return Err(String::from("redirect target must be a single path token"));
+    }
+    let Some(target) = target_tokens.first() else {
+        return Err(String::from("missing redirect target"));
+    };
+    validate_redirect_path_for_role(role, target)
+}
+
+fn tokenize_simple_command(cmd_part: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+
+    for ch in cmd_part.chars() {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            has_token = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            has_token = true;
+            continue;
+        }
+        let is_sep = ch.is_ascii_whitespace() && !in_single && !in_double;
+        if is_sep && has_token {
+            tokens.push(std::mem::take(&mut current));
+            has_token = false;
+        } else if !is_sep {
+            has_token = true;
+            current.push(ch);
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err(String::from("empty shell command"));
+    }
+    Ok(tokens)
+}
+
+fn normalize_program_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn validate_redirect_path_for_role(role: Role, raw_target: &str) -> Result<(), String> {
+    super::reject_unsafe_raw_path(raw_target)?;
+    let normalized = raw_target
+        .trim_start_matches("./")
+        .trim_start_matches(".\\")
+        .replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(String::from("shell redirect target must be a relative path"));
+    }
+    let always = build_role_globset(ALWAYS_DENIED, false)?;
+    if always.is_match(&normalized) {
+        return Err(format!("shell redirect target `{normalized}` is protected"));
+    }
+    match role {
+        Role::Verifier => check_target_globs(&normalized, VERIFIER_WRITABLE, VERIFIER_DENIED, false),
+        Role::Reviewer => {
+            if normalized.to_ascii_lowercase().contains("spec-") {
+                return Err(String::from("Reviewer cannot redirect into `review/spec-*`"));
+            }
+            if normalized.eq_ignore_ascii_case(".cargo/mutants.toml") {
+                return Ok(());
+            }
+            check_target_globs(&normalized, REVIEWER_WRITABLE, REVIEWER_DENIED, false)
+        }
+        Role::Builder | Role::SpecAuthor | Role::SpecReviewer => {
+            Err(String::from("shell redirection is forbidden for this role"))
+        }
+    }
+}
+
+fn check_target_globs(
+    rel: &str,
+    writable_pats: &[&str],
+    denied_pats: &[&str],
+    literal_sep: bool,
+) -> Result<(), String> {
+    let denied = build_role_globset(denied_pats, false)?;
+    if denied.is_match(rel) {
+        return Err(format!("shell redirect target `{rel}` is denied"));
+    }
+    let writable = build_role_globset(writable_pats, literal_sep)?;
+    if !writable.is_match(rel) {
+        return Err(format!("shell redirect target `{rel}` is outside writable scope"));
+    }
+    if literal_sep && !is_single_segment_spec_review(rel) {
+        return Err(String::from("target must be single-segment review/spec-*.json"));
+    }
+    Ok(())
+}
+
+fn check_role_allowlist(role: Role, program: &str, tokens: &[String]) -> Result<(), String> {
+    let sub1 = tokens.get(1).map(|tok| tok.to_ascii_lowercase());
+    let sub2 = tokens.get(2).map(|tok| tok.to_ascii_lowercase());
+    let is_cargo_check = program == "cargo" && matches!(sub1.as_deref(), Some("check"));
+    let is_cargo_clippy = program == "cargo" && matches!(sub1.as_deref(), Some("clippy"));
+    let is_nextest_list =
+        program == "cargo" && sub1.as_deref() == Some("nextest") && sub2.as_deref() == Some("list");
+    let is_nextest_run =
+        program == "cargo" && sub1.as_deref() == Some("nextest") && sub2.as_deref() == Some("run");
+    let is_strict = program == "strict-check" && matches!(sub1.as_deref(), Some("fast" | "explain"));
+    let is_git_ro = program == "git" && matches!(sub1.as_deref(), Some("status" | "diff"));
+
+    if is_git_ro {
+        let rest = tokens.get(1..).unwrap_or(&[]);
+        reject_dangerous_git_args(rest)?;
+        return Ok(());
+    }
+    let cargo_args = tokens.get(1..).unwrap_or(&[]);
+    if program == "cargo" && has_cargo_config_override(cargo_args) {
+        return Err(String::from("cargo `--config` or `-Z` override is forbidden"));
+    }
+    let allowed = match role {
+        Role::Builder | Role::Verifier => {
+            is_cargo_check || is_cargo_clippy || is_nextest_list || is_nextest_run || is_strict || program == "echo"
+        }
+        Role::Reviewer => is_nextest_list || is_strict || program == "echo",
+        Role::SpecAuthor => is_cargo_check || is_strict,
+        Role::SpecReviewer => is_strict,
+    };
+    if !allowed {
+        return Err(format!("shell command `{program}` is not on the allowlist for this role"));
+    }
+    Ok(())
+}
+
+fn reject_dangerous_git_args(args: &[String]) -> Result<(), String> {
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        let is_bad = FORBIDDEN_GIT_FLAGS.iter().any(|flag| {
+            lower == *flag
+                || lower.starts_with(&format!("{flag}="))
+                || (*flag == "-o" && lower.starts_with("-o"))
+        });
+        if is_bad {
+            return Err(format!("git argument `{arg}` is forbidden"));
         }
     }
     Ok(())
 }
 
-fn check_role_write_targets(role: Role, unquoted: &str) -> Result<(), String> {
-    match role {
-        Role::Builder => Ok(()),
-        Role::Verifier => {
-            let targets_src = unquoted.contains("src/") || unquoted.contains("src\\");
-            let targets_src_tests = unquoted.contains("tests.rs")
-                || unquoted.contains("/tests/")
-                || unquoted.contains("\\tests\\")
-                || unquoted.contains("/tests ")
-                || unquoted.contains("\\tests ");
-            if targets_src && !targets_src_tests {
-                return Err(String::from(
-                    "Verifier shell write command cannot target non-test `src/` files",
-                ));
-            }
-            if !(unquoted.contains("tests")
-                || unquoted.contains("spec")
-                || unquoted.contains("proptest-regressions"))
-            {
-                return Err(String::from(
-                    "Verifier shell write command targets file outside Verifier scope",
-                ));
-            }
-            Ok(())
-        }
-        Role::Reviewer => {
-            if unquoted.contains("spec-") {
-                return Err(String::from(
-                    "Reviewer shell write command cannot target `review/spec-*` files",
-                ));
-            }
-            if !(unquoted.contains("review/")
-                || unquoted.contains("review\\")
-                || unquoted.contains(".cargo/mutants.toml")
-                || unquoted.contains(".cargo\\mutants.toml"))
-            {
-                return Err(String::from(
-                    "Reviewer shell write command targets file outside Reviewer scope",
-                ));
-            }
-            Ok(())
-        }
-        Role::SpecAuthor | Role::SpecReviewer => Err(String::from(
-            "shell file-mutating commands are blocked for this role",
-        )),
-    }
-}
-
-fn contains_ordered_words(text: &str, first: &str, second: &str) -> bool {
-    let mut words = text.split_whitespace().map(|token| {
-        token
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(token)
-            .trim_end_matches(".exe")
-    });
-    words.any(|word| word == first) && words.any(|word| word == second)
-}
-
-fn has_command_token(text: &str, cmd: &str) -> bool {
-    text.split_whitespace().any(|token| {
-        let trimmed = token.trim_start_matches(['|', ';', '&', '(']);
-        let base = trimmed
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(trimmed)
-            .trim_end_matches(".exe");
-        base == cmd
+fn has_cargo_config_override(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower == "--config" || lower.starts_with("--config=") || lower == "-z" || lower.starts_with("-z")
     })
+}
+
+fn check_role_forbidden_tokens(role: Role, command: &str) -> Result<(), String> {
+    let lower = command.to_ascii_lowercase();
+    let needles: &[&str] = match role {
+        Role::Builder => BUILDER_SHELL_FORBIDDEN,
+        Role::Verifier => &["strict-rust.", "cargo.toml", "cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", ".git", ".cargo", ".config", ".gitignore"],
+        Role::Reviewer => &["strict-rust.", "cargo.toml", "cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", ".git", ".config", ".gitignore", "spec-"],
+        Role::SpecAuthor => SPEC_AUTHOR_DENIED,
+        Role::SpecReviewer => SPEC_REVIEWER_DENIED,
+    };
+    for needle in needles {
+        let clean = needle.trim_end_matches("/**").trim_end_matches('*');
+        if !clean.is_empty() && lower.contains(clean) {
+            return Err(format!("shell command references protected token `{clean}`"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -228,30 +350,51 @@ mod tests {
     #[test]
     fn evaluate_shell_command_allows_clean_and_blocks_bypasses() {
         for ok_cmd in [
-            "cargo check", "cargo check --all-targets", "cargo clippy --all-targets --all-features",
-            "cargo clippy 2>&1", "cargo nextest run", "cargo nextest list", "strict-check fast",
-            "git status", "git diff", "echo ok",
+            "cargo check",
+            "cargo check --all-targets",
+            "cargo clippy --all-targets --all-features",
+            "cargo clippy 2>&1",
+            "cargo nextest run",
+            "cargo nextest list",
+            "strict-check fast",
+            "git status",
+            "git diff",
+            "echo ok",
         ] {
             assert!(evaluate_shell_command(Role::Builder, ok_cmd).is_ok(), "{ok_cmd}");
         }
         for bad_builder in [
-            "git   push origin main", "cargo\tpublish", "git -C . push", "ls .cargo",
-            "cat .clippy.toml", "cat clippy.toml", "touch crates/app-core/build.rs",
-            "ls crates/app-core/benches", "ls crates/app-core/examples",
-            "ls proptest-regressions", "ls .config", "ls crates/app-core/tests",
-            "cat review/001.json", "cat spec/behaviour.md", "cat strict-rust.toml",
-            "echo x > crates/app-core/src/lib.rs", "echo x >> crates/app-core/src/lib.rs",
-            "sed -i 's/a/b/' crates/app-core/src/lib.rs", "cargo check | tee out.txt",
-            "python -c \"open('x','w')\"", "python3 -c \"open('x','w')\"",
-            "node -e \"require('fs').writeFileSync('x','')\"",
-            "pwsh -Command Set-Content x y", "powershell -Command Set-Content x y",
+            "git push origin main",
+            "cargo publish",
+            "git -C . push",
+            "git diff --output=crates/a/Cargo.toml",
+            "cargo check\nrm -rf spec",
+            "sh -c 'echo x'",
+            "bash -c 'echo x'",
+            "python3 -Ic \"open('x','w')\"",
+            "perl -e 'print 1'",
+            "rm -rf spec",
+            "dd if=/dev/zero of=spec/a",
+            "ln -s /tmp/a spec/a",
+            "cargo check # tests",
+            "cargo\\ check",
+            "ls .cargo",
+            "cat .clippy.toml",
+            "echo x > crates/app-core/src/lib.rs",
+            "echo x >> crates/app-core/src/lib.rs",
+            "sed -i 's/a/b/' crates/app-core/src/lib.rs",
+            "cargo check | tee out.txt",
+            "pwsh -Command Set-Content x y",
         ] {
             assert!(evaluate_shell_command(Role::Builder, bad_builder).is_err(), "{bad_builder}");
         }
         assert!(evaluate_shell_command(Role::Verifier, "echo '// ok' > crates/app-core/tests/behaviour.rs").is_ok());
         assert!(evaluate_shell_command(Role::Verifier, "echo '// bad' > crates/app-core/src/lib.rs").is_err());
-        assert!(evaluate_shell_command(Role::Verifier, "sed -i 's/a/b/' crates/app-core/src/lib.rs").is_err());
         assert!(evaluate_shell_command(Role::Reviewer, "echo '{}' > review/001.json").is_ok());
-        assert!(evaluate_shell_command(Role::Reviewer, "echo x > crates/app-core/src/lib.rs").is_err());
+        assert!(evaluate_shell_command(Role::Reviewer, "echo '{}' > review/spec-001.json").is_err());
+        assert!(evaluate_shell_command(Role::SpecAuthor, "strict-check fast").is_ok());
+        assert!(evaluate_shell_command(Role::SpecAuthor, "git diff --output=review/spec-001.json").is_err());
+        assert!(evaluate_shell_command(Role::SpecReviewer, "strict-check fast").is_ok());
+        assert!(evaluate_shell_command(Role::SpecReviewer, "echo '{}' > review/spec-001.json").is_err());
     }
 }
