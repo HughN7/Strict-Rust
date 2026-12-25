@@ -312,11 +312,33 @@ pub(super) fn read_colon_path(
 }
 
 pub(super) fn is_forbidden_cheat_attr(normalized: &str) -> bool {
-    normalized == "verifier::external_body"
-        || normalized == "vstd::external_body"
-        || normalized.ends_with("::external_body")
-        || normalized == "verifier::external"
+    const EXACT_OR_SUFFIX: &[&str] = &[
+        "external_body",
+        "external_fn_specification",
+        "external_type_specification",
+        "external_trait_specification",
+        "external_trait_extension",
+        "axiom",
+        "exec_allows_no_decreases_clause",
+        "allow_in_spec",
+    ];
+    if EXACT_OR_SUFFIX.iter().any(|name| {
+        normalized == *name || normalized.ends_with(&format!("::{name}"))
+    }) {
+        return true;
+    }
+    normalized == "verifier::external"
         || normalized.ends_with("::verifier::external")
+        || normalized == "vstd::external"
+        || normalized.ends_with("::vstd::external")
+        || normalized == "kani::stub"
+        || normalized.ends_with("::kani::stub")
+        || normalized == "kani::stub_verified"
+        || normalized.ends_with("::kani::stub_verified")
+        || normalized == "kani::should_panic"
+        || normalized.ends_with("::kani::should_panic")
+        || normalized == "kani::unwind"
+        || normalized.ends_with("::kani::unwind")
 }
 
 pub(super) fn emit_cheat(

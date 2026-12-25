@@ -10,18 +10,8 @@ use crate::config::{discover_workspace_members, normalize_rel_path};
 use crate::output::Finding;
 use crate::scanner::span_pos;
 
+use super::pure_core_deps::FORBIDDEN_CRATES;
 use super::shared::{IncludeRef, extract_attr_mod_paths, normalize_cmp_path, syn_path_normalized};
-
-const FORBIDDEN_CRATES: &[&str] = &[
-    "cap-std",
-    "cap-fs-ext",
-    "cap-net-ext",
-    "tokio",
-    "async-std",
-    "reqwest",
-    "ureq",
-    "std-shims",
-];
 
 #[derive(Debug, Clone)]
 pub(super) struct PureCoreMember {
@@ -126,6 +116,7 @@ pub(super) fn check_member_manifest(ctx: &mut ManifestScanCtx<'_>) {
             check_single_manifest_dep(ctx, &section, dep_key, spec);
         }
     }
+    super::pure_core_deps::check_transitive_non_dev_deps(ctx);
 }
 
 fn parse_workspace_deps(root: &Path) -> BTreeMap<String, WsDepSpec> {
@@ -166,7 +157,7 @@ fn parse_workspace_deps(root: &Path) -> BTreeMap<String, WsDepSpec> {
     out
 }
 
-fn collect_non_dev_dep_tables(
+pub(super) fn collect_non_dev_dep_tables(
     manifest: &toml::Value,
 ) -> Vec<(String, &toml::map::Map<String, toml::Value>)> {
     let mut tables = Vec::new();
@@ -395,9 +386,23 @@ pub(super) fn item_attrs(item: &syn::Item) -> &[Attribute] {
 }
 
 pub(super) fn is_test_rs_path(member_dir: &Path, path: &Path) -> bool {
-    let Some(rel) = normalize_rel_path(member_dir, path) else {
+    let canon_dir = match fs::canonicalize(member_dir) {
+        Ok(resolved) => resolved,
+        Err(_) => member_dir.to_path_buf(),
+    };
+    let canon_path = match fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(_) => path.to_path_buf(),
+    };
+    let norm_dir = normalize_cmp_path(&canon_dir);
+    let norm_path = normalize_cmp_path(&canon_path);
+    let prefix = format!("{}/", norm_dir.trim_end_matches('/'));
+    let Some(rel) = norm_path.strip_prefix(&prefix) else {
         return false;
     };
+    if rel.starts_with("src/bin/") {
+        return false;
+    }
     rel == "tests.rs"
         || rel.starts_with("tests/")
         || rel.ends_with("/tests.rs")
@@ -410,6 +415,10 @@ const FORBIDDEN_PATHS: &[&str] = &[
     "std::process",
     "std::env",
     "std::io",
+    "std::os",
+    "std::time",
+    "std::thread",
+    "std::path",
     "cap_std",
     "cap_fs_ext",
     "cap_net_ext",
@@ -417,6 +426,16 @@ const FORBIDDEN_PATHS: &[&str] = &[
     "std::os::unix::io",
     "std::os::unix::net",
     "std::os::windows::io",
+];
+
+pub(super) const FORBIDDEN_IO_MACROS: &[&str] = &[
+    "println",
+    "eprintln",
+    "print",
+    "eprint",
+    "dbg",
+    "include_str",
+    "include_bytes",
 ];
 
 pub(super) const FORBIDDEN_RENAME_NAMESPACES: &[&str] = &[

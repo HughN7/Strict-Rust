@@ -89,12 +89,13 @@ pub fn run_verify(root: &Path, base: &str, ci: bool) -> Report {
     let mut_summary =
         run_verify_mutants(&mut ctx, compiled_ok, &inputs, lock_state.loaded_review.as_ref());
     let hardened_summary = run_verify_hardened(&mut ctx, inputs.config.as_ref());
-    let proof_summary = proof::verify_proof_gates(
-        ctx.root,
-        inputs.config.as_ref(),
-        &ctx.scrubbed,
-        &mut ctx.findings,
-    );
+    let proof_req = proof::ProofGateReq {
+        root: ctx.root,
+        config: inputs.config.as_ref(),
+        env: &ctx.scrubbed,
+        ci: ctx.ci,
+    };
+    let proof_summary = proof::verify_proof_gates(&proof_req, &mut ctx.findings);
 
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut report = Report::from_findings("verify", std::mem::take(&mut ctx.findings), duration_ms);

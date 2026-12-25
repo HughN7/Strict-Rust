@@ -46,10 +46,28 @@ fn step_macro_tree(
     if let Some(next_pos) = try_scan_macro_call(ctx, trees, pos, stack) {
         return next_pos;
     }
+    if let Some(TokenTree::Ident(ident)) = trees.get(pos) {
+        check_macro_cheat_ident(ctx, ident);
+    }
     if let Some(TokenTree::Group(group)) = trees.get(pos) {
         stack.push(group.stream());
     }
     pos.saturating_add(1)
+}
+
+fn check_macro_cheat_ident(ctx: &mut MacroScanCtx<'_>, ident: &proc_macro2::Ident) {
+    let name = ident.to_string();
+    if matches!(
+        name.as_str(),
+        "admit" | "assume" | "external_body" | "assume_specification"
+    ) {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            ident.span(),
+            format!("suspicious proof-cheat token `{name}` inside macro invocation/definition is forbidden"),
+        );
+    }
 }
 
 pub(super) fn has_kani_context_attr(attrs: &[Attribute]) -> bool {
@@ -61,7 +79,7 @@ pub(super) fn has_kani_context_attr(attrs: &[Attribute]) -> bool {
         if norm == "cfg"
             && let Meta::List(list) = &attr.meta
         {
-            return cfg_tokens_contain_kani(&list.tokens);
+            return syn::parse2::<syn::Ident>(list.tokens.clone()).is_ok_and(|id| id == "kani");
         }
         false
     })
@@ -139,17 +157,41 @@ pub(super) fn check_meta_for_cheat(
         let Meta::List(list) = meta else {
             continue;
         };
-        if path != "cfg_attr" {
+        if path != "cfg_attr" && path != "verifier" && path != "vstd::verifier" && path != "cfg" {
             continue;
         }
+        if path == "cfg" && is_forbidden_cfg_not(&list.tokens) {
+            emit_cheat(
+                findings,
+                rel_file,
+                span,
+                "proof-bypassing `#[cfg(not(kani))]` or `#[cfg(not(verus_keep_ghost))]` is forbidden",
+            );
+            continue;
+        }
+        if path == "cfg" {
+            continue;
+        }
+        let skip_count = usize::from(path == "cfg_attr");
         match syn::parse::Parser::parse2(
             Punctuated::<Meta, Token![,]>::parse_terminated,
             list.tokens.clone(),
         ) {
-            Ok(items) => pending.extend(items.into_iter().skip(1)),
+            Ok(items) => pending.extend(items.into_iter().skip(skip_count)),
             Err(_) => scan_attr_tokens_fallback(rel_file, &list.tokens, findings),
         }
     }
+}
+
+fn is_forbidden_cfg_not(tokens: &TokenStream) -> bool {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    matches!(
+        (trees.first(), trees.get(1)),
+        (Some(TokenTree::Ident(kw)), Some(TokenTree::Group(group)))
+            if kw == "not"
+                && syn::parse2::<syn::Ident>(group.stream())
+                    .is_ok_and(|id| id == "kani" || id == "verus_keep_ghost")
+    )
 }
 
 fn try_scan_macro_call(
@@ -205,41 +247,6 @@ fn check_macro_call_cheat(
             emit_cheat(ctx.findings, ctx.rel_file, span, reason);
         }
     }
-}
-
-fn cfg_tokens_contain_kani(root_tokens: &TokenStream) -> bool {
-    let mut stack = vec![root_tokens.clone()];
-    while let Some(tokens) = stack.pop() {
-        if cfg_chunk_contains_kani(&tokens, &mut stack) {
-            return true;
-        }
-    }
-    false
-}
-
-fn cfg_chunk_contains_kani(tokens: &TokenStream, stack: &mut Vec<TokenStream>) -> bool {
-    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    let mut pos: usize = 0;
-    while let Some(tree) = trees.get(pos) {
-        let TokenTree::Ident(ident) = tree else {
-            pos = pos.saturating_add(1);
-            continue;
-        };
-        if ident == "kani" {
-            return true;
-        }
-        if (ident == "any" || ident == "all")
-            && let Some(TokenTree::Group(group)) = trees.get(pos.saturating_add(1))
-        {
-            stack.push(group.stream());
-        }
-        if ident == "not" && matches!(trees.get(pos.saturating_add(1)), Some(TokenTree::Group(_))) {
-            pos = pos.saturating_add(2);
-            continue;
-        }
-        pos = pos.saturating_add(1);
-    }
-    false
 }
 
 fn preceded_by_dot(trees: &[TokenTree], pos: usize) -> bool {

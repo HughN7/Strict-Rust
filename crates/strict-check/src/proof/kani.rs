@@ -1,31 +1,31 @@
-use std::fs;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::process::Command;
-
-use syn::visit::{self, Visit};
 
 use crate::config::StrictRustConfig;
 use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 
 use super::{
-    ProofRunOutcome, collect_member_rs_files, combine_output, missing_tool_finding,
-    resolve_core_member_dirs, truncate_snippet, unique_core_crates,
+    ProofRunOutcome, combine_output, missing_tool_finding, resolve_core_member_dirs,
+    truncate_snippet, unique_core_crates,
 };
 
 pub(super) fn run_kani_backend(
     root: &Path,
     config: &StrictRustConfig,
     env: &ScrubbedEnv,
+    ci: bool,
 ) -> ProofRunOutcome {
     let mut findings = Vec::new();
     let installed = matches!(probe_cargo_kani(root, env), Ok(true));
     if !installed {
+        let allow_missing = config.proof.allow_missing_tool && !ci;
         findings.push(missing_tool_finding(
             "cargo-kani",
-            config.proof.allow_missing_tool,
-            "install Kani (`cargo install --locked kani-verifier && cargo kani setup`) or set `[proof].allow_missing_tool = true`",
+            allow_missing,
+            "install Kani (`cargo install --locked kani-verifier && cargo kani setup`) or set `[proof].allow_missing_tool = true` locally",
         ));
         return ProofRunOutcome {
             backend: "kani",
@@ -36,6 +36,8 @@ pub(super) fn run_kani_backend(
     }
 
     let core_crates = unique_core_crates(&config.proof.core_crates);
+    let core_set: BTreeSet<&str> = core_crates.iter().copied().collect();
+    let valid_members = resolve_core_member_dirs(root, &core_set);
     if core_crates.is_empty() {
         return ProofRunOutcome {
             backend: "kani",
@@ -45,28 +47,18 @@ pub(super) fn run_kani_backend(
         };
     }
 
+    let mut run_ctx = KaniRunCtx {
+        root,
+        valid_members: &valid_members,
+        env,
+        findings: &mut findings,
+    };
     let mut total_verified: usize = 0;
     let mut any_failed = false;
     for crate_name in &core_crates {
-        let (verified, failed) = run_kani_for_crate(root, crate_name, env, &mut findings);
+        let (verified, failed) = run_validated_kani_crate(&mut run_ctx, crate_name);
         total_verified = total_verified.saturating_add(verified);
-        if failed {
-            any_failed = true;
-        }
-    }
-
-    if !any_failed && total_verified == 0 {
-        let fallback = count_kani_proof_attrs(root, &core_crates);
-        if fallback > 0 {
-            total_verified = fallback;
-        } else {
-            findings.push(Finding::error(
-                "SR-C-PROOF-FAIL",
-                "`cargo kani` reported zero verified proof harnesses across `[proof].core_crates`",
-                "add one or more `#[kani::proof]` harnesses in your pure-core crates",
-            ));
-            any_failed = true;
-        }
+        any_failed |= failed;
     }
 
     let status = if any_failed || total_verified == 0 {
@@ -80,6 +72,34 @@ pub(super) fn run_kani_backend(
         proofs_checked: total_verified,
         findings,
     }
+}
+
+struct KaniRunCtx<'a> {
+    root: &'a Path,
+    valid_members: &'a std::collections::BTreeMap<String, std::path::PathBuf>,
+    env: &'a ScrubbedEnv,
+    findings: &'a mut Vec<Finding>,
+}
+
+fn run_validated_kani_crate(ctx: &mut KaniRunCtx<'_>, crate_name: &str) -> (usize, bool) {
+    if !ctx.valid_members.contains_key(crate_name) {
+        ctx.findings.push(Finding::error(
+            "SR-C-PROOF-FAIL",
+            format!("`[proof].core_crates` entry `{crate_name}` is not a valid workspace member"),
+            "list only workspace member package names in `[proof].core_crates`",
+        ));
+        return (0, true);
+    }
+    let (verified, failed) = run_kani_for_crate(ctx.root, crate_name, ctx.env, ctx.findings);
+    if !failed && verified == 0 {
+        ctx.findings.push(Finding::error(
+            "SR-C-PROOF-FAIL",
+            format!("`cargo kani -p {crate_name}` reported zero verified proof harnesses on stdout"),
+            "add at least one `#[kani::proof]` harness to this pure-core crate",
+        ));
+        return (0, true);
+    }
+    (verified, failed)
 }
 
 fn probe_cargo_kani(root: &Path, env: &ScrubbedEnv) -> Result<bool, io::Error> {
@@ -112,11 +132,18 @@ fn run_kani_for_crate(
         }
     };
 
-    let combined = combine_output(&output.stdout, &output.stderr);
-    let verified = combined.matches("VERIFICATION:- SUCCESSFUL").count();
-    let has_failed = combined.contains("VERIFICATION:- FAILED");
+    // Parse ONLY stdout (never stderr) using line-anchored markers.
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let verified = stdout_text
+        .lines()
+        .filter(|line| line.trim() == "VERIFICATION:- SUCCESSFUL")
+        .count();
+    let has_failed = stdout_text
+        .lines()
+        .any(|line| line.trim().starts_with("VERIFICATION:- FAILED"));
 
     if !output.status.success() || has_failed {
+        let combined = combine_output(&output.stdout, &output.stderr);
         let snippet = truncate_snippet(&combined);
         findings.push(Finding::error(
             "SR-C-PROOF-FAIL",
@@ -127,48 +154,4 @@ fn run_kani_for_crate(
     }
 
     (verified, false)
-}
-
-fn count_kani_proof_attrs(root: &Path, core_crates: &[&str]) -> usize {
-    let core_set = core_crates.iter().copied().collect();
-    let dirs = resolve_core_member_dirs(root, &core_set);
-    let mut count: usize = 0;
-    for dir in dirs.values() {
-        for path in collect_member_rs_files(dir) {
-            let Ok(src) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(syntax) = syn::parse_file(&src) else {
-                continue;
-            };
-            count = count.saturating_add(count_kani_proof_in_ast(&syntax));
-        }
-    }
-    count
-}
-
-fn count_kani_proof_in_ast(syntax: &syn::File) -> usize {
-    struct ProofCounter {
-        count: usize,
-    }
-
-    impl<'ast> Visit<'ast> for ProofCounter {
-        fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
-            let path = node
-                .path()
-                .segments
-                .iter()
-                .map(|seg| seg.ident.to_string())
-                .collect::<Vec<_>>()
-                .join("::");
-            if path == "kani::proof" {
-                self.count = self.count.saturating_add(1);
-            }
-            visit::visit_attribute(self, node);
-        }
-    }
-
-    let mut counter = ProofCounter { count: 0 };
-    counter.visit_file(syntax);
-    counter.count
 }

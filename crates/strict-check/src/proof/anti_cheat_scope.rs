@@ -8,12 +8,18 @@ use super::anti_cheat_assume::{
     CallCheckCtx, ScopeState, apply_assign_target, bind_local_pat, check_call_cheat,
     collect_kani_any_aliases_from_use,
 };
+use super::anti_cheat_eval::collect_expr_idents;
+use super::anti_cheat_helpers::{
+    HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
+};
 use super::anti_cheat_macros::{MacroScanCtx, check_meta_for_cheat, scan_macro_stream};
+use super::shared::emit_cheat;
 
 pub(super) struct FnBodyChecker<'a, 'ast> {
     pub rel_file: &'a str,
     pub in_kani: bool,
     pub kani_any_aliases: BTreeSet<String>,
+    pub helpers: &'a mut HelperTable,
     pub findings: &'a mut Vec<Finding>,
     pub nested_items: Vec<&'ast syn::Item>,
 }
@@ -28,23 +34,40 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         let saved_aliases = self.kani_any_aliases.clone();
         for stmt in &block.stmts {
             if let Stmt::Item(syn::Item::Use(use_item)) = stmt {
+                check_forbidden_use_admit_assume(self.rel_file, &use_item.tree, self.findings);
                 collect_kani_any_aliases_from_use(&use_item.tree, &mut self.kani_any_aliases);
+            } else if let Stmt::Item(syn::Item::Fn(inner_fn)) = stmt
+                && self.in_kani
+            {
+                let input = super::anti_cheat_helpers::HelperFnInput {
+                    name: inner_fn.sig.ident.to_string(),
+                    vis: &inner_fn.vis,
+                    inputs: &inner_fn.sig.inputs,
+                    block: &inner_fn.block,
+                    is_trait_method: false,
+                };
+                self.helpers.register_fn(input);
             }
         }
         for stmt in &block.stmts {
-            if let Stmt::Item(item) = stmt {
-                self.nested_items.push(item);
-            } else if let Stmt::Expr(expr, _) = stmt {
-                self.check_expr(expr, scope, depth);
-            } else if let Stmt::Local(local) = stmt {
+            self.check_stmt(stmt, scope, depth);
+        }
+        self.kani_any_aliases = saved_aliases;
+    }
+
+    fn check_stmt(&mut self, stmt: &'ast Stmt, scope: &mut ScopeState, depth: usize) {
+        match stmt {
+            Stmt::Item(item) => self.nested_items.push(item),
+            Stmt::Expr(expr, _) => self.check_expr(expr, scope, depth),
+            Stmt::Local(local) => {
                 self.check_stmt_attrs(&local.attrs);
                 self.check_local_init(local, scope, depth);
-            } else if let Stmt::Macro(stmt_mac) = stmt {
+            }
+            Stmt::Macro(stmt_mac) => {
                 self.check_stmt_attrs(&stmt_mac.attrs);
                 self.scan_macro_with_scope(&stmt_mac.mac.tokens, scope);
             }
         }
-        self.kani_any_aliases = saved_aliases;
     }
 
     fn check_stmt_attrs(&mut self, attrs: &[Attribute]) {
@@ -67,23 +90,110 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
 
     fn check_expr(&mut self, expr: &'ast Expr, scope: &mut ScopeState, depth: usize) {
         if depth >= 64 {
+            emit_cheat(
+                self.findings,
+                self.rel_file,
+                proc_macro2::Span::call_site(),
+                "expression nesting exceeds maximum anti-cheat analysis depth (64)",
+            );
             return;
         }
         let next_depth = depth.saturating_add(1);
         if let Expr::Call(call) = expr {
-            let mut call_ctx = CallCheckCtx {
-                rel_file: self.rel_file,
-                in_kani: self.in_kani,
-                scope,
-                findings: self.findings,
-            };
-            check_call_cheat(&mut call_ctx, call);
-            self.check_expr(&call.func, scope, next_depth);
-            for arg in &call.args {
-                self.check_expr(arg, scope, next_depth);
-            }
+            self.check_call_expr(call, scope, next_depth);
             return;
         }
+        if let Expr::Path(ep) = expr {
+            self.check_non_call_path(ep);
+            return;
+        }
+        if let Expr::Reference(ref_expr) = expr {
+            self.check_ref_expr(ref_expr, scope, next_depth);
+            return;
+        }
+        if let Expr::RawAddr(raw_expr) = expr {
+            self.check_raw_addr_expr(raw_expr, scope, next_depth);
+            return;
+        }
+        self.check_other_expr(expr, scope, next_depth);
+    }
+
+    fn check_raw_addr_expr(
+        &mut self,
+        raw_expr: &'ast syn::ExprRawAddr,
+        scope: &mut ScopeState,
+        depth: usize,
+    ) {
+        if matches!(raw_expr.mutability, syn::PointerMutability::Mut(_)) {
+            for ident in collect_expr_idents(&raw_expr.expr) {
+                scope.symbolic_vars.remove(&ident);
+            }
+        }
+        self.check_expr(&raw_expr.expr, scope, depth);
+    }
+
+    fn check_ref_expr(
+        &mut self,
+        ref_expr: &'ast syn::ExprReference,
+        scope: &mut ScopeState,
+        depth: usize,
+    ) {
+        if ref_expr.mutability.is_some() {
+            for ident in collect_expr_idents(&ref_expr.expr) {
+                scope.symbolic_vars.remove(&ident);
+            }
+        }
+        self.check_expr(&ref_expr.expr, scope, depth);
+    }
+
+    fn check_non_call_path(&mut self, ep: &syn::ExprPath) {
+        let Some(norm) = is_admit_or_assume_path(ep) else {
+            return;
+        };
+        let span = ep
+            .path
+            .segments
+            .first()
+            .map_or_else(proc_macro2::Span::call_site, |seg| seg.ident.span());
+        emit_cheat(
+            self.findings,
+            self.rel_file,
+            span,
+            format!("non-call reference to `{norm}` is forbidden"),
+        );
+    }
+
+    fn check_call_expr(&mut self, call: &'ast syn::ExprCall, scope: &mut ScopeState, depth: usize) {
+        let mut call_ctx = CallCheckCtx {
+            rel_file: self.rel_file,
+            in_kani: self.in_kani,
+            scope,
+            findings: self.findings,
+        };
+        check_call_cheat(&mut call_ctx, call);
+        if self.in_kani {
+            self.helpers
+                .record_call(self.rel_file, call, &scope.symbolic_vars, self.findings);
+        }
+        if !matches!(&*call.func, Expr::Path(_)) {
+            self.check_expr(&call.func, scope, depth);
+        } else if let Expr::Path(ep) = &*call.func
+            && ep.qself.is_some()
+            && let Some(norm) = is_admit_or_assume_path(ep)
+        {
+            emit_cheat(
+                self.findings,
+                self.rel_file,
+                proc_macro2::Span::call_site(),
+                format!("UFCS call to `{norm}` is forbidden"),
+            );
+        }
+        for arg in &call.args {
+            self.check_expr(arg, scope, depth);
+        }
+    }
+
+    fn check_other_expr(&mut self, expr: &'ast Expr, scope: &mut ScopeState, next_depth: usize) {
         if let Expr::Assign(assign) = expr {
             self.check_expr(&assign.right, scope, next_depth);
             self.check_expr(&assign.left, scope, next_depth);
@@ -252,24 +362,20 @@ pub(super) fn check_standalone_call_cheat(
 
 fn scoped_block_ref(expr: &Expr) -> Option<(&syn::Block, bool)> {
     if let Expr::Block(node) = expr {
-        return Some((&node.block, true));
+        Some((&node.block, true))
+    } else if let Expr::Unsafe(node) = expr {
+        Some((&node.block, true))
+    } else if let Expr::Loop(node) = expr {
+        Some((&node.body, true))
+    } else if let Expr::Async(node) = expr {
+        Some((&node.block, false))
+    } else if let Expr::TryBlock(node) = expr {
+        Some((&node.block, false))
+    } else if let Expr::Const(node) = expr {
+        Some((&node.block, false))
+    } else {
+        None
     }
-    if let Expr::Unsafe(node) = expr {
-        return Some((&node.block, true));
-    }
-    if let Expr::Loop(node) = expr {
-        return Some((&node.body, true));
-    }
-    if let Expr::Async(node) = expr {
-        return Some((&node.block, false));
-    }
-    if let Expr::TryBlock(node) = expr {
-        return Some((&node.block, false));
-    }
-    if let Expr::Const(node) = expr {
-        return Some((&node.block, false));
-    }
-    None
 }
 
 fn expr_direct_children(expr: &Expr) -> Vec<&Expr> {
@@ -287,10 +393,6 @@ fn collect_unary_or_wrapper_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>
     } else if let Expr::Group(node) = expr {
         out.push(&node.expr);
     } else if let Expr::Cast(node) = expr {
-        out.push(&node.expr);
-    } else if let Expr::Reference(node) = expr {
-        out.push(&node.expr);
-    } else if let Expr::RawAddr(node) = expr {
         out.push(&node.expr);
     } else if let Expr::Field(node) = expr {
         out.push(&node.base);

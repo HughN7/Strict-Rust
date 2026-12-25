@@ -9,7 +9,7 @@ use crate::output::Finding;
 use super::anti_cheat_eval::{
     collect_expr_field_chain, collect_expr_idents, expr_contains_call, expr_has_non_kani_call,
     has_trivial_self_comparison, is_constant_or_vacuous, is_kani_any_expr, member_to_string,
-    tokens_contain_dollar, unwrap_pat_wrappers,
+    unwrap_pat_wrappers,
 };
 use super::shared::{emit_cheat, syn_path_normalized, unwrap_expr_wrappers};
 
@@ -146,16 +146,13 @@ pub(super) fn validate_kani_assume_tokens(
     tokens: &TokenStream,
     in_kani_context: bool,
     scope: &ScopeState,
-    is_macro_def: bool,
+    _is_macro_def: bool,
 ) -> Option<&'static str> {
     if !in_kani_context {
         return Some("`kani::assume(...)` called outside `#[kani::proof]` or `#[cfg(kani)]` context");
     }
     if let Ok(expr) = syn::parse2::<Expr>(tokens.clone()) {
         return validate_kani_assume_expr(&expr, in_kani_context, scope);
-    }
-    if is_macro_def && tokens_contain_dollar(tokens) {
-        return None;
     }
     Some("`kani::assume(...)` inside macro does not constrain a valid symbolic expression")
 }
@@ -286,12 +283,13 @@ fn validate_kani_assume_expr(
     {
         return Some("`kani::assume(...)` references a variable bound from a non-`kani::any` call");
     }
-    if !referenced
-        .iter()
-        .any(|name| scope.symbolic_vars.contains(name))
+    if referenced.is_empty()
+        || !referenced
+            .iter()
+            .all(|name| scope.symbolic_vars.contains(name))
     {
         return Some(
-            "`kani::assume(...)` does not constrain any symbolic `kani::any()` variable or `#[cfg(kani)]` helper parameter",
+            "`kani::assume(...)` references an unconstrained or non-symbolic variable",
         );
     }
     None
@@ -454,13 +452,7 @@ fn clear_var_and_fields(prefix: &str, scope: &mut ScopeState) {
 }
 
 fn is_alias_of_call_bound(expr: &Expr, call_bound_vars: &BTreeSet<String>) -> bool {
-    if let Expr::Path(ep) = unwrap_expr_wrappers(expr)
-        && ep.qself.is_none()
-        && ep.path.leading_colon.is_none()
-        && ep.path.segments.len() == 1
-        && let Some(seg) = ep.path.segments.first()
-    {
-        return call_bound_vars.contains(&seg.ident.to_string());
-    }
-    false
+    collect_expr_idents(expr)
+        .iter()
+        .any(|ident| call_bound_vars.contains(ident))
 }

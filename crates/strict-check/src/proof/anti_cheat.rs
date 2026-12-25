@@ -11,12 +11,15 @@ use crate::config::discover_workspace_members;
 use crate::output::Finding;
 
 use super::anti_cheat_assume::{ScopeState, collect_kani_any_aliases_from_use, collect_pat_idents};
+use super::anti_cheat_helpers::{
+    HelperFnInput, HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
+};
 use super::anti_cheat_macros::{
     MacroScanCtx, check_meta_for_cheat, collect_all_includes, has_kani_context_attr,
     scan_macro_stream,
 };
 use super::anti_cheat_scope::{FnBodyChecker, check_standalone_call_cheat};
-use super::shared::{display_rel_path, insert_canon, resolve_included_file};
+use super::shared::{display_rel_path, emit_cheat, insert_canon, resolve_included_file};
 
 struct AntiCheatScanState<'a> {
     root: &'a Path,
@@ -30,6 +33,7 @@ struct AntiCheatCtx<'a> {
     findings: &'a mut Vec<Finding>,
     kani_depth: usize,
     kani_any_aliases: BTreeSet<String>,
+    helpers: HelperTable,
 }
 
 #[must_use]
@@ -120,13 +124,16 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
         findings: state.findings,
         kani_depth: 0,
         kani_any_aliases: BTreeSet::new(),
+        helpers: HelperTable::new(),
     };
     ctx.visit_file(&syntax);
+    ctx.helpers.finalize(&rel_file, ctx.findings);
 }
 
 impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
         collect_item_use_aliases(&node.items, &mut self.kani_any_aliases);
+        register_kani_helpers_in_items(&node.items, self.kani_depth > 0, &mut self.helpers);
         visit::visit_file(self, node);
     }
 
@@ -136,6 +143,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        check_forbidden_use_admit_assume(self.rel_file, &node.tree, self.findings);
         collect_kani_any_aliases_from_use(&node.tree, &mut self.kani_any_aliases);
         visit::visit_item_use(self, node);
     }
@@ -148,6 +156,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         let saved_aliases = self.kani_any_aliases.clone();
         if let Some((_, items)) = &node.content {
             collect_item_use_aliases(items, &mut self.kani_any_aliases);
+            register_kani_helpers_in_items(items, self.kani_depth > 0, &mut self.helpers);
         }
         visit::visit_item_mod(self, node);
         self.kani_any_aliases = saved_aliases;
@@ -217,12 +226,14 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
     }
 
-    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-        let in_kani = self.kani_depth > 0;
+    fn visit_impl_item_macro(&mut self, node: &'ast syn::ImplItemMacro) {
+        for attr in &node.attrs {
+            check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
+        }
         let scope = ScopeState::default();
         let mut mac_ctx = MacroScanCtx {
             rel_file: self.rel_file,
-            in_kani,
+            in_kani: self.kani_depth > 0,
             scope: &scope,
             is_macro_def: false,
             findings: self.findings,
@@ -230,9 +241,65 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
     }
 
+    fn visit_trait_item_macro(&mut self, node: &'ast syn::TraitItemMacro) {
+        for attr in &node.attrs {
+            check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
+        }
+        let scope = ScopeState::default();
+        let mut mac_ctx = MacroScanCtx {
+            rel_file: self.rel_file,
+            in_kani: self.kani_depth > 0,
+            scope: &scope,
+            is_macro_def: false,
+            findings: self.findings,
+        };
+        scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        let scope = ScopeState::default();
+        let mut mac_ctx = MacroScanCtx {
+            rel_file: self.rel_file,
+            in_kani: self.kani_depth > 0,
+            scope: &scope,
+            is_macro_def: false,
+            findings: self.findings,
+        };
+        scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let scope = ScopeState::default();
+        let mut mac_ctx = MacroScanCtx {
+            rel_file: self.rel_file,
+            in_kani: self.kani_depth > 0,
+            scope: &scope,
+            is_macro_def: false,
+            findings: self.findings,
+        };
+        scan_macro_stream(&mut mac_ctx, &node.tokens);
+    }
+
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         check_standalone_call_cheat(self.rel_file, self.kani_depth > 0, node, self.findings);
         visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if let Some(norm) = is_admit_or_assume_path(node) {
+            let span = node
+                .path
+                .segments
+                .first()
+                .map_or_else(proc_macro2::Span::call_site, |seg| seg.ident.span());
+            emit_cheat(
+                self.findings,
+                self.rel_file,
+                span,
+                format!("reference to `{norm}` is forbidden"),
+            );
+        }
+        visit::visit_expr_path(self, node);
     }
 }
 
@@ -241,6 +308,31 @@ fn collect_item_use_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>)
         if let syn::Item::Use(use_item) = item {
             collect_kani_any_aliases_from_use(&use_item.tree, aliases);
         }
+    }
+}
+
+fn register_kani_helpers_in_items(
+    items: &[syn::Item],
+    parent_in_kani: bool,
+    helpers: &mut HelperTable,
+) {
+    for item in items {
+        let syn::Item::Fn(item_fn) = item else {
+            continue;
+        };
+        let is_proof = item_fn.attrs.iter().any(|attr| {
+            super::shared::syn_path_normalized(attr.path()) == "kani::proof"
+        });
+        if is_proof || (!parent_in_kani && !has_kani_context_attr(&item_fn.attrs)) {
+            continue;
+        }
+        helpers.register_fn(HelperFnInput {
+            name: item_fn.sig.ident.to_string(),
+            vis: &item_fn.vis,
+            inputs: &item_fn.sig.inputs,
+            block: &item_fn.block,
+            is_trait_method: false,
+        });
     }
 }
 
@@ -259,6 +351,7 @@ fn check_fn_body_with_nested(
         rel_file: ctx.rel_file,
         in_kani,
         kani_any_aliases: ctx.kani_any_aliases.clone(),
+        helpers: &mut ctx.helpers,
         findings: ctx.findings,
         nested_items: Vec::new(),
     };

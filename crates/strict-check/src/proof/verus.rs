@@ -1,70 +1,76 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::Command;
-
-use proc_macro2::{TokenStream, TokenTree};
 
 use crate::config::{StrictRustConfig, normalize_rel_path};
 use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 
 use super::{
-    ProofRunOutcome, collect_member_rs_files, combine_output, missing_tool_finding,
-    resolve_core_member_dirs, truncate_snippet, unique_core_crates,
+    ProofRunOutcome, combine_output, missing_tool_finding, resolve_core_member_dirs,
+    truncate_snippet, unique_core_crates,
 };
+
+struct VerusEntry {
+    crate_name: String,
+    rel_path: String,
+}
 
 pub(super) fn run_verus_backend(
     root: &Path,
     config: &StrictRustConfig,
     env: &ScrubbedEnv,
+    ci: bool,
 ) -> ProofRunOutcome {
     let mut findings = Vec::new();
     if !matches!(probe_verus(root, env), Ok(true)) {
+        let allow_missing = config.proof.allow_missing_tool && !ci;
         findings.push(missing_tool_finding(
             "verus",
-            config.proof.allow_missing_tool,
-            "install `verus` on PATH or set `[proof].allow_missing_tool = true`",
+            allow_missing,
+            "install `verus` on PATH or set `[proof].allow_missing_tool = true` locally",
         ));
-        return ProofRunOutcome { backend: "verus", status: "tool-missing", proofs_checked: 0, findings };
+        return ProofRunOutcome {
+            backend: "verus",
+            status: "tool-missing",
+            proofs_checked: 0,
+            findings,
+        };
     }
 
     let core_crates = unique_core_crates(&config.proof.core_crates);
-    let entries = resolve_verus_entry_targets(root, &core_crates, env);
+    let mut entries = resolve_verus_entry_targets(root, &core_crates, env);
+    if entries.is_empty() {
+        entries = collect_fallback_entry_paths(root, &core_crates);
+    }
     if entries.is_empty() {
         findings.push(Finding::error(
             "SR-C-PROOF-FAIL",
-            "could not resolve any lib/bin entry targets for `[proof].core_crates`",
-            "ensure each pure-core crate has `src/lib.rs` or `src/main.rs`",
+            "could not resolve any safe lib/bin entry targets for `[proof].core_crates`",
+            "ensure each pure-core crate has `src/lib.rs` or `src/main.rs` inside the workspace",
         ));
-        return ProofRunOutcome { backend: "verus", status: "fail", proofs_checked: 0, findings };
+        return ProofRunOutcome {
+            backend: "verus",
+            status: "fail",
+            proofs_checked: 0,
+            findings,
+        };
     }
 
-    let mut total_verified: usize = 0;
+    let mut per_crate_verified: BTreeMap<String, usize> = BTreeMap::new();
     let mut any_failed = false;
-    let mut any_saw_summary = false;
     for entry in &entries {
-        let (verified, failed, saw_summary) = run_verus_on_entry(root, entry, env, &mut findings);
-        total_verified = total_verified.saturating_add(verified);
+        let (verified, failed) = run_verus_on_entry(root, entry, env, &mut findings);
+        let slot = per_crate_verified
+            .entry(entry.crate_name.clone())
+            .or_insert(0);
+        *slot = slot.saturating_add(verified);
         any_failed |= failed;
-        any_saw_summary |= saw_summary;
     }
 
-    if !any_failed && total_verified == 0 {
-        if !any_saw_summary {
-            total_verified = count_verus_proof_fns(root, &core_crates);
-        }
-        if total_verified == 0 {
-            findings.push(Finding::error(
-                "SR-C-PROOF-FAIL",
-                "`verus` reported zero verified proofs across `[proof].core_crates`",
-                "add one or more verified `proof fn` items in your pure-core crates",
-            ));
-            any_failed = true;
-        }
-    }
-
+    let total_verified = verify_per_crate_counts(&core_crates, &per_crate_verified, &mut findings, &mut any_failed);
     let status = if any_failed || total_verified == 0 {
         "fail"
     } else {
@@ -76,6 +82,28 @@ pub(super) fn run_verus_backend(
         proofs_checked: total_verified,
         findings,
     }
+}
+
+fn verify_per_crate_counts(
+    core_crates: &[&str],
+    per_crate_verified: &BTreeMap<String, usize>,
+    findings: &mut Vec<Finding>,
+    any_failed: &mut bool,
+) -> usize {
+    let mut total: usize = 0;
+    for crate_name in core_crates {
+        let count = per_crate_verified.get(*crate_name).copied().unwrap_or(0);
+        total = total.saturating_add(count);
+        if count == 0 {
+            findings.push(Finding::error(
+                "SR-C-PROOF-FAIL",
+                format!("`verus` reported zero verified proofs on stdout for pure-core crate `{crate_name}`"),
+                "add at least one verified `proof fn` item in this pure-core crate",
+            ));
+            *any_failed = true;
+        }
+    }
+    total
 }
 
 fn probe_verus(root: &Path, env: &ScrubbedEnv) -> Result<bool, io::Error> {
@@ -90,9 +118,9 @@ fn resolve_verus_entry_targets(
     root: &Path,
     core_crates: &[&str],
     env: &ScrubbedEnv,
-) -> Vec<String> {
+) -> Vec<VerusEntry> {
     let core_set: BTreeSet<&str> = core_crates.iter().copied().collect();
-    let mut entries = BTreeSet::new();
+    let mut map: BTreeMap<(String, String), VerusEntry> = BTreeMap::new();
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args(["metadata", "--no-deps", "--format-version", "1"]);
@@ -104,22 +132,17 @@ fn resolve_verus_entry_targets(
         && let Some(packages) = val.get("packages").and_then(serde_json::Value::as_array)
     {
         for pkg in packages {
-            collect_pkg_entry_paths(root, pkg, &core_set, &mut entries);
+            collect_pkg_entry_paths(root, pkg, &core_set, &mut map);
         }
     }
-
-    if entries.is_empty() {
-        collect_fallback_entry_paths(root, &core_set, &mut entries);
-    }
-
-    entries.into_iter().collect()
+    map.into_values().collect()
 }
 
 fn collect_pkg_entry_paths(
     root: &Path,
     pkg: &serde_json::Value,
     core_set: &BTreeSet<&str>,
-    entries: &mut BTreeSet<String>,
+    entries: &mut BTreeMap<(String, String), VerusEntry>,
 ) {
     let Some(name) = pkg.get("name").and_then(serde_json::Value::as_str) else {
         return;
@@ -131,21 +154,26 @@ fn collect_pkg_entry_paths(
         return;
     };
     for target in targets {
-        if let Some(rel) = entry_target_rel_path(root, target) {
-            entries.insert(rel);
+        if !target_is_entry_kind(target) {
+            continue;
+        }
+        let Some(raw_rel) = target
+            .get("src_path")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|src| normalize_rel_path(root, Path::new(src)))
+        else {
+            continue;
+        };
+        if let Some(rel) = sanitize_verus_entry_rel(root, &raw_rel) {
+            entries.insert(
+                (name.to_owned(), rel.clone()),
+                VerusEntry {
+                    crate_name: name.to_owned(),
+                    rel_path: rel,
+                },
+            );
         }
     }
-}
-
-fn entry_target_rel_path(root: &Path, target: &serde_json::Value) -> Option<String> {
-    if !target_is_entry_kind(target) {
-        return None;
-    }
-    let src_path = target.get("src_path").and_then(serde_json::Value::as_str)?;
-    Some(match normalize_rel_path(root, Path::new(src_path)) {
-        Some(rel_path) => rel_path,
-        None => src_path.replace('\\', "/"),
-    })
 }
 
 fn target_is_entry_kind(target: &serde_json::Value) -> bool {
@@ -165,39 +193,66 @@ fn target_is_entry_kind(target: &serde_json::Value) -> bool {
         })
 }
 
-fn collect_fallback_entry_paths(
-    root: &Path,
-    core_set: &BTreeSet<&str>,
-    entries: &mut BTreeSet<String>,
-) {
-    let members = resolve_core_member_dirs(root, core_set);
-    for dir in members.values() {
-        push_dir_entry_candidates(root, dir, entries);
+fn collect_fallback_entry_paths(root: &Path, core_crates: &[&str]) -> Vec<VerusEntry> {
+    let core_set: BTreeSet<&str> = core_crates.iter().copied().collect();
+    let mut entries = BTreeMap::new();
+    let members = resolve_core_member_dirs(root, &core_set);
+    for (crate_name, dir) in members {
+        for candidate in [dir.join("src/lib.rs"), dir.join("src/main.rs")] {
+            let Some(rel) = candidate
+                .is_file()
+                .then(|| normalize_rel_path(root, &candidate))
+                .flatten()
+                .and_then(|raw| sanitize_verus_entry_rel(root, &raw))
+            else {
+                continue;
+            };
+            entries.insert(
+                (crate_name.clone(), rel.clone()),
+                VerusEntry {
+                    crate_name: crate_name.clone(),
+                    rel_path: rel,
+                },
+            );
+        }
     }
+    entries.into_values().collect()
 }
 
-fn push_dir_entry_candidates(root: &Path, dir: &Path, entries: &mut BTreeSet<String>) {
-    for rel_name in ["src/lib.rs", "src/main.rs"] {
-        let candidate = dir.join(rel_name);
-        if !candidate.is_file() {
-            continue;
-        }
-        let rel = match normalize_rel_path(root, &candidate) {
-            Some(rel_path) => rel_path,
-            None => candidate.to_string_lossy().replace('\\', "/"),
-        };
-        entries.insert(rel);
+fn sanitize_verus_entry_rel(root: &Path, rel: &str) -> Option<String> {
+    if rel.is_empty() || rel.starts_with('-') || rel.starts_with('/') || rel.contains("..") {
+        return None;
+    }
+    let canon_root = fs::canonicalize(root).ok()?;
+    let canon_entry = fs::canonicalize(root.join(rel)).ok()?;
+    let root_norm = canon_root.to_string_lossy().replace('\\', "/");
+    let entry_norm = canon_entry.to_string_lossy().replace('\\', "/");
+    let root_cmp = if cfg!(windows) {
+        root_norm.to_ascii_lowercase()
+    } else {
+        root_norm
+    };
+    let entry_cmp = if cfg!(windows) {
+        entry_norm.to_ascii_lowercase()
+    } else {
+        entry_norm
+    };
+    if entry_cmp.starts_with(&format!("{}/", root_cmp.trim_end_matches('/'))) {
+        Some(rel.to_owned())
+    } else {
+        None
     }
 }
 
 fn run_verus_on_entry(
     root: &Path,
-    entry: &str,
+    entry: &VerusEntry,
     env: &ScrubbedEnv,
     findings: &mut Vec<Finding>,
-) -> (usize, bool, bool) {
+) -> (usize, bool) {
+    let cli_arg = format!("./{}", entry.rel_path);
     let mut cmd = Command::new("verus");
-    cmd.current_dir(root).arg(entry);
+    cmd.current_dir(root).arg("--").arg(&cli_arg);
     env.apply_to_command(&mut cmd);
 
     let output = match cmd.output() {
@@ -205,43 +260,53 @@ fn run_verus_on_entry(
         Err(err) => {
             findings.push(Finding::error(
                 "SR-C-PROOF-FAIL",
-                format!("failed to invoke `verus {entry}`: {err}"),
+                format!("failed to invoke `verus -- {cli_arg}`: {err}"),
                 "ensure `verus` is installed and executable on PATH",
             ));
-            return (0, true, false);
+            return (0, true);
         }
     };
 
-    let combined = combine_output(&output.stdout, &output.stderr);
-    let (verified, errors, saw_summary) = parse_verus_results(&combined);
+    // Parse ONLY stdout with line-anchored summary check; reject duplicate summaries.
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let (verified, errors, summary_count) = parse_verus_stdout_results(&stdout_text);
+    if summary_count > 1 {
+        findings.push(Finding::error(
+            "SR-C-PROOF-FAIL",
+            format!("`verus -- {cli_arg}` emitted {summary_count} conflicting `verification results::` lines on stdout"),
+            "ensure Verus stdout contains exactly one `verification results::` summary",
+        ));
+        return (0, true);
+    }
     if !output.status.success() || errors > 0 {
+        let combined = combine_output(&output.stdout, &output.stderr);
         let snippet = truncate_snippet(&combined);
         findings.push(Finding::error(
             "SR-C-PROOF-FAIL",
-            format!("`verus {entry}` failed: {snippet}"),
+            format!("`verus -- {cli_arg}` failed: {snippet}"),
             "fix the failing Verus specification or proof obligations",
         ));
-        return (verified, true, saw_summary);
+        return (verified, true);
     }
 
-    (verified, false, saw_summary)
+    (verified, false)
 }
 
-fn parse_verus_results(output: &str) -> (usize, usize, bool) {
-    let mut total_verified: usize = 0;
-    let mut total_errors: usize = 0;
+fn parse_verus_stdout_results(stdout: &str) -> (usize, usize, usize) {
     let marker = "verification results::";
-    let saw_summary = output.contains(marker);
-    let mut rest = output;
-    while let Some(pos) = rest.find(marker) {
-        let after = rest.get(pos.saturating_add(marker.len())..).unwrap_or("");
-        let line = after.lines().next().unwrap_or("");
-        let (verified, errors) = parse_verus_result_line(line);
-        total_verified = total_verified.saturating_add(verified);
-        total_errors = total_errors.saturating_add(errors);
-        rest = after;
+    let mut verified: usize = 0;
+    let mut errors: usize = 0;
+    let mut summary_count: usize = 0;
+    for line in stdout.lines() {
+        let Some(after) = line.trim().strip_prefix(marker) else {
+            continue;
+        };
+        summary_count = summary_count.saturating_add(1);
+        let (line_v, line_e) = parse_verus_result_line(after);
+        verified = verified.saturating_add(line_v);
+        errors = errors.saturating_add(line_e);
     }
-    (total_verified, total_errors, saw_summary)
+    (verified, errors, summary_count)
 }
 
 fn parse_verus_result_line(line: &str) -> (usize, usize) {
@@ -265,50 +330,4 @@ fn parse_verus_result_line(line: &str) -> (usize, usize) {
         }
     }
     (verified, errors)
-}
-
-fn count_verus_proof_fns(root: &Path, core_crates: &[&str]) -> usize {
-    let core_set = core_crates.iter().copied().collect();
-    let dirs = resolve_core_member_dirs(root, &core_set);
-    let mut count: usize = 0;
-    for path in dirs.values().flat_map(|dir| collect_member_rs_files(dir)) {
-        if let Some(file_count) = count_proof_fn_in_file(&path) {
-            count = count.saturating_add(file_count);
-        }
-    }
-    count
-}
-
-fn count_proof_fn_in_file(path: &Path) -> Option<usize> {
-    let src = fs::read_to_string(path).ok()?;
-    let stream = syn::parse_str::<TokenStream>(&src).ok()?;
-    Some(count_proof_fn_in_tokens(&stream))
-}
-
-fn count_proof_fn_in_tokens(stream: &TokenStream) -> usize {
-    let mut stack = vec![stream.clone()];
-    let mut count: usize = 0;
-    while let Some(current) = stack.pop() {
-        let trees: Vec<TokenTree> = current.into_iter().collect();
-        count = count.saturating_add(scan_proof_fn_chunk(&trees, &mut stack));
-    }
-    count
-}
-
-fn scan_proof_fn_chunk(trees: &[TokenTree], stack: &mut Vec<TokenStream>) -> usize {
-    let mut count: usize = 0;
-    for idx in 0..trees.len() {
-        let is_proof_fn = matches!(
-            (trees.get(idx), trees.get(idx.saturating_add(1))),
-            (Some(TokenTree::Ident(first)), Some(TokenTree::Ident(second)))
-                if first == "proof" && second == "fn"
-        );
-        if is_proof_fn {
-            count = count.saturating_add(1);
-        }
-        if let Some(TokenTree::Group(group)) = trees.get(idx) {
-            stack.push(group.stream());
-        }
-    }
-    count
 }

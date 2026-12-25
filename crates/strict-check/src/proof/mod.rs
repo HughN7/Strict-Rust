@@ -1,10 +1,12 @@
 pub mod anti_cheat;
 mod anti_cheat_assume;
 mod anti_cheat_eval;
+mod anti_cheat_helpers;
 mod anti_cheat_macros;
 mod anti_cheat_scope;
 mod kani;
 pub mod pure_core;
+mod pure_core_deps;
 mod pure_core_manifest;
 mod shared;
 mod verus;
@@ -12,8 +14,6 @@ mod verus;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-use walkdir::WalkDir;
 
 use crate::config::{AssuranceTier, ProofBackend, StrictRustConfig, discover_workspace_members};
 use crate::env_scrub::ScrubbedEnv;
@@ -36,14 +36,19 @@ pub struct ProofVerifySummary {
     pub cheats_found: usize,
 }
 
+pub struct ProofGateReq<'a> {
+    pub root: &'a Path,
+    pub config: Option<&'a StrictRustConfig>,
+    pub env: &'a ScrubbedEnv,
+    pub ci: bool,
+}
+
 #[must_use]
 pub fn verify_proof_gates(
-    root: &Path,
-    config: Option<&StrictRustConfig>,
-    env: &ScrubbedEnv,
+    req: &ProofGateReq<'_>,
     findings: &mut Vec<Finding>,
 ) -> ProofVerifySummary {
-    let Some(cfg) = config else {
+    let Some(cfg) = req.config else {
         return ProofVerifySummary {
             assurance: String::from("standard"),
             backend: String::from("none"),
@@ -56,13 +61,11 @@ pub fn verify_proof_gates(
     let is_critical = tier == Some(AssuranceTier::Critical);
     let backend_enum = cfg.proof_backend().unwrap_or(ProofBackend::None);
 
-    if is_critical || !cfg.proof.core_crates.is_empty() {
-        findings.extend(pure_core::check_pure_core(root, cfg));
-    }
+    let pure_core_errors = count_pure_core_errors(req.root, cfg, is_critical, findings);
 
     let ran_anti_cheat = is_critical || backend_enum != ProofBackend::None;
     let cheats_found = if ran_anti_cheat {
-        let cheat_findings = anti_cheat::scan_anti_cheat(root);
+        let cheat_findings = anti_cheat::scan_anti_cheat(req.root);
         let count = cheat_findings.len();
         findings.extend(cheat_findings);
         count
@@ -70,10 +73,52 @@ pub fn verify_proof_gates(
         0
     };
 
-    if is_critical {
-        let outcome = run_proof_runner(root, cfg, env);
+    let input = SummaryInput {
+        is_critical,
+        backend_enum,
+        ran_anti_cheat,
+        pure_core_errors,
+        cheats_found,
+    };
+    finalize_proof_summary(req, cfg, &input, findings)
+}
+
+fn count_pure_core_errors(
+    root: &Path,
+    cfg: &StrictRustConfig,
+    is_critical: bool,
+    findings: &mut Vec<Finding>,
+) -> usize {
+    if !is_critical && cfg.proof.core_crates.is_empty() {
+        return 0;
+    }
+    let pc_findings = pure_core::check_pure_core(root, cfg);
+    let errs = pc_findings
+        .iter()
+        .filter(|finding| matches!(finding.severity, Severity::Error))
+        .count();
+    findings.extend(pc_findings);
+    errs
+}
+
+struct SummaryInput {
+    is_critical: bool,
+    backend_enum: ProofBackend,
+    ran_anti_cheat: bool,
+    pure_core_errors: usize,
+    cheats_found: usize,
+}
+
+fn finalize_proof_summary(
+    req: &ProofGateReq<'_>,
+    cfg: &StrictRustConfig,
+    input: &SummaryInput,
+    findings: &mut Vec<Finding>,
+) -> ProofVerifySummary {
+    if input.is_critical {
+        let outcome = run_proof_runner_with_mode(req.root, cfg, req.env, req.ci);
         findings.extend(outcome.findings);
-        let status = if cheats_found > 0 {
+        let status = if input.cheats_found > 0 || input.pure_core_errors > 0 {
             "fail"
         } else {
             outcome.status
@@ -83,17 +128,17 @@ pub fn verify_proof_gates(
             backend: String::from(outcome.backend),
             status: String::from(status),
             proofs_checked: outcome.proofs_checked,
-            cheats_found,
+            cheats_found: input.cheats_found,
         };
     }
 
-    let status = if cheats_found > 0 {
+    let status = if input.cheats_found > 0 || input.pure_core_errors > 0 {
         "fail"
     } else {
         "not-applicable"
     };
-    let backend = if ran_anti_cheat {
-        backend_enum.as_str()
+    let backend = if input.ran_anti_cheat {
+        input.backend_enum.as_str()
     } else {
         "none"
     };
@@ -102,7 +147,7 @@ pub fn verify_proof_gates(
         backend: String::from(backend),
         status: String::from(status),
         proofs_checked: 0,
-        cheats_found,
+        cheats_found: input.cheats_found,
     }
 }
 
@@ -111,6 +156,15 @@ pub fn run_proof_runner(
     root: &Path,
     config: &StrictRustConfig,
     env: &ScrubbedEnv,
+) -> ProofRunOutcome {
+    run_proof_runner_with_mode(root, config, env, false)
+}
+
+fn run_proof_runner_with_mode(
+    root: &Path,
+    config: &StrictRustConfig,
+    env: &ScrubbedEnv,
+    ci: bool,
 ) -> ProofRunOutcome {
     if config.assurance_tier() != Some(AssuranceTier::Critical) {
         return ProofRunOutcome {
@@ -131,6 +185,19 @@ pub fn run_proof_runner(
     };
 
     match backend {
+        ProofBackend::None if ci => ProofRunOutcome {
+            backend: "none",
+            status: "fail",
+            proofs_checked: 0,
+            findings: vec![
+                Finding::error(
+                    "SR-C-TOOL-MISSING",
+                    "critical tier with `[proof].backend = \"none\"` is forbidden in `--ci` mode",
+                    "set `[proof].backend` to \"kani\" or \"verus\" and install the prover in CI",
+                )
+                .with_file("strict-rust.toml"),
+            ],
+        },
         ProofBackend::None => ProofRunOutcome {
             backend: "none",
             status: "none",
@@ -144,8 +211,8 @@ pub fn run_proof_runner(
                 .with_file("strict-rust.toml"),
             ],
         },
-        ProofBackend::Kani => kani::run_kani_backend(root, config, env),
-        ProofBackend::Verus => verus::run_verus_backend(root, config, env),
+        ProofBackend::Kani => kani::run_kani_backend(root, config, env, ci),
+        ProofBackend::Verus => verus::run_verus_backend(root, config, env, ci),
     }
 }
 
@@ -176,27 +243,6 @@ pub(super) fn resolve_core_member_dirs(
     out
 }
 
-pub(super) fn collect_member_rs_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let walker = WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        })
-        .flatten();
-    for entry in walker {
-        if !entry.file_type().is_symlink()
-            && entry.file_type().is_file()
-            && entry.path().extension().and_then(|ext| ext.to_str()) == Some("rs")
-        {
-            files.push(entry.path().to_path_buf());
-        }
-    }
-    files
-}
-
 pub(super) fn missing_tool_finding(
     tool_name: &str,
     allow_missing: bool,
@@ -213,7 +259,7 @@ pub(super) fn missing_tool_finding(
         )
     } else {
         format!(
-            "`{tool_name}` is not installed on PATH and critical tier requires it (`allow_missing_tool = false`)"
+            "`{tool_name}` is not installed on PATH and critical tier requires it (`allow_missing_tool = false` or `--ci`)"
         )
     };
     Finding {
