@@ -483,6 +483,52 @@ fn r7_s2_01_and_02_inline_mod_glob_and_alias_mod_shadow() -> TestResult {
     )
 }
 
+#[test]
+fn r8_s2_01_and_02_raw_ident_and_alias_use_name_shadow() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let cfg_text = HARDENED_TOML.replace("require_no_panic = false", "require_no_panic = true");
+    write_file(root, "strict-rust.toml", &cfg_text)?;
+    write_file(root, "Cargo.toml", HARDENED_ROOT_CARGO)?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"bolero\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnp = { package = \"no-panic\", version = \"0.1\" }\n\n[dev-dependencies]\nbolero = \"0.13\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        concat!(
+            "mod r#no_panic { pub fn decoy() {} }\n",
+            "extern crate noop_macro as r#np;\n",
+            "use some_dep::np;\n",
+            "use fake::no_panic as r#no_panic;\n",
+        ),
+    )?;
+    let cfg = load_config(root)?;
+    let env = scrub_env_pairs(&[], None);
+    let sum = run_hardened_gates(root, &cfg, &env, true);
+    let shadow_hits = sum
+        .findings
+        .iter()
+        .filter(|finding| finding.rule == "SR-H-NO-PANIC" && finding.message.contains("shadows"))
+        .count();
+    let use_shadow_hits = sum
+        .findings
+        .iter()
+        .filter(|finding| finding.rule == "SR-H-NO-PANIC" && finding.message.contains("shadowing"))
+        .count();
+    if shadow_hits < 1 || use_shadow_hits < 3 {
+        return Err(format!("expected mod/extern/use raw-ident & alias shadow errors, got {shadow_hits}/{use_shadow_hits}: {:?}", sum.findings).into());
+    }
+    Ok(())
+}
+
 fn assert_contains_all(
     findings: &[strict_check::output::Finding],
     needles: &[&str],

@@ -349,3 +349,13 @@ All 7 confirmed Round 7 findings (0 Critical, 6 High, 1 Medium) were remediated,
   - `R7-S3-04` (`proof/pure_core_macros.rs`): updated `is_isolated_macro_arg` so left `:` rejects only `::` preceded by an `Ident` or `Group`, catching `invoke!(::std::include)`, `invoke!(::std::println)`, and `invoke2!(a: include)`.
 - **Surface 4 (`R7-S4-01`, 1 High):**
   - `R7-S4-01` (`scanner/attrs.rs`, `scanner/mod.rs`): replaced `resolve_include_candidate` with `resolve_include_candidates` returning all existing candidates from both `parent` and `stem_dir` (for non-`lib`/`main`/`mod` files) so `stem_dir` decoys cannot shadow escaping `parent` targets on `tests/*.rs`, `src/bin/*.rs`, etc.
+
+## Round 8 Adversarial Audit & Remediation (3 confirmed findings at `20fbb55`, Surfaces 1 & 4 CLEAN)
+All 3 confirmed Round 8 findings (0 Critical, 2 High, 1 Medium) were remediated, covered by regression tests (`audit_round2_b.rs`, `audit_round3_c.rs`), and verified with **Topdown `86 checked, 0 blocking, 0 advisory`**, **Clippy `0/0`**, and **`192/192` tests passing**.
+- **Surface 1:** `0 confirmed issues` (verified clean at `b79027e`, untouched since).
+- **Surface 4:** `0 confirmed issues` (verified clean at `20fbb55`).
+- **Surface 2 (`R8-S2-01`..`02`, 1 High / 1 Med):**
+  - `R8-S2-01` (`hardened/no_panic_ast.rs`): added local `ident_unraw` helper stripping `r#` and normalized identifiers across `NoPanicUseScan::step`, `visit_item_extern_crate`, `visit_item_mod`, and `step_shadow_use_tree` so raw identifiers (`r#no_panic`, `r#np`) cannot bypass shadow checks.
+  - `R8-S2-02` (`hardened/no_panic_ast.rs`): updated `UseTree::Name` in `step_shadow_use_tree` to block non-alias imports of renamed `no-panic` aliases (`!prefix.is_empty() && aliases.contains(&name)`).
+- **Surface 3 (`R8-S3-01`, 1 High):**
+  - `R8-S3-01` (`proof/anti_cheat_helpers.rs`): checked `self.entries.contains_key(name)` before alias lookup on every step of `HelperTable::resolve_name` (dropping `stepped &&`) so namespace-split `use core::fmt as helper;` cannot shadow a registered `#[cfg(kani)]` helper function.

@@ -198,16 +198,14 @@ impl HelperTable {
 
     fn resolve_name<'a>(&'a self, mut name: &'a str) -> &'a str {
         let mut seen = BTreeSet::new();
-        let mut stepped = false;
         while seen.insert(name) {
-            if stepped && self.entries.contains_key(name) {
+            if self.entries.contains_key(name) {
                 break;
             }
             let Some(next) = self.aliases.get(name) else {
                 break;
             };
             name = next.as_str();
-            stepped = true;
         }
         name
     }

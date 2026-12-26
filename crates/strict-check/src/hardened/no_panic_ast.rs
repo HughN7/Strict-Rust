@@ -49,7 +49,7 @@ impl NoPanicUseScan<'_> {
             prefix.len() == 1 && prefix.first().is_some_and(|seg| self.aliases.contains(seg));
         match tree {
             UseTree::Path(path_node) => {
-                prefix.push(path_node.ident.to_string());
+                prefix.push(ident_unraw(&path_node.ident));
                 self.stack.push((*path_node.tree, prefix, unconditional));
             }
             UseTree::Group(group) => {
@@ -58,7 +58,8 @@ impl NoPanicUseScan<'_> {
                 }
             }
             UseTree::Name(name_node) => {
-                self.explicit_import |= unconditional && is_alias && name_node.ident == "no_panic";
+                self.explicit_import |=
+                    unconditional && is_alias && ident_unraw(&name_node.ident) == "no_panic";
             }
             UseTree::Glob(_) if is_alias => self.alias_glob |= unconditional,
             UseTree::Glob(_) => self.other_glob = true,
@@ -123,8 +124,8 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
 
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
         if let Some((_, alias)) = &node.rename {
-            let alias_str = alias.to_string();
-            let orig_str = node.ident.to_string();
+            let alias_str = ident_unraw(alias);
+            let orig_str = ident_unraw(&node.ident);
             if (alias_str == "no_panic" || self.aliases.contains(&alias_str))
                 && !self.aliases.contains(&orig_str)
             {
@@ -156,7 +157,7 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let mod_name = node.ident.to_string();
+        let mod_name = ident_unraw(&node.ident);
         if mod_name == "no_panic" || self.aliases.contains(&mod_name) {
             self.findings.push(
                 Finding::error(
@@ -395,7 +396,7 @@ fn step_shadow_use_tree<'a>(
         prefix.len() == 1 && prefix.first().is_some_and(|seg| aliases.contains(seg));
     match tree {
         UseTree::Path(node) => {
-            prefix.push(node.ident.to_string());
+            prefix.push(ident_unraw(&node.ident));
             stack.push((&node.tree, prefix));
             false
         }
@@ -404,13 +405,22 @@ fn step_shadow_use_tree<'a>(
             false
         }
         UseTree::Rename(node) => {
-            let rename = node.rename.to_string();
-            (rename == "no_panic" && !(is_real_alias && node.ident == "no_panic"))
+            let rename = ident_unraw(&node.rename);
+            let orig = ident_unraw(&node.ident);
+            (rename == "no_panic" && !(is_real_alias && orig == "no_panic"))
                 || (aliases.contains(&rename) && !is_real_alias)
         }
-        UseTree::Name(node) => node.ident == "no_panic" && !is_real_alias,
+        UseTree::Name(node) => {
+            let name = ident_unraw(&node.ident);
+            !is_real_alias && (name == "no_panic" || (!prefix.is_empty() && aliases.contains(&name)))
+        }
         UseTree::Glob(_) => false,
     }
+}
+
+fn ident_unraw(ident: &syn::Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
 }
 
 fn block_has_cfg_or_cfg_macro(block: &syn::Block) -> bool {

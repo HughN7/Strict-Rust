@@ -622,6 +622,37 @@ pub fn macro_leading_and_colon() {
     Ok(())
 }
 
+#[test]
+fn r8_s3_01_namespace_split_alias_cannot_shadow_helper() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    let src = r#"
+#[cfg(kani)]
+fn helper(b: bool) { kani::assume(b); }
+
+#[kani::proof]
+fn proof_ns_split() {
+    use core::fmt as helper;
+    let s: bool = kani::any();
+    if false { self::helper(s); }
+    helper(false);
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let ac = anti_cheat::scan_anti_cheat(root);
+    let hits = count_cheat_msg(&ac, "non-symbolic or composite argument");
+    if hits < 1 {
+        return Err(format!("R8-S3-01 expected namespace-split `helper(false)` to be caught: {ac:#?}").into());
+    }
+    Ok(())
+}
+
 fn count_cheat_msg(findings: &[strict_check::output::Finding], needle: &str) -> usize {
     findings
         .iter()
