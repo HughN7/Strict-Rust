@@ -6,17 +6,18 @@ use crate::output::Finding;
 
 use super::anti_cheat_assume::{
     CallCheckCtx, ScopeState, apply_assign_target, bind_local_pat, check_call_cheat,
-    collect_kani_any_aliases_from_use,
+    clear_var_and_fields, collect_kani_any_aliases_from_use,
 };
 use super::anti_cheat_eval::collect_expr_idents;
 use super::anti_cheat_helpers::{
-    HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
+    CallCheckInput, HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
 };
 use super::anti_cheat_macros::{MacroScanCtx, check_meta_for_cheat, scan_macro_stream};
-use super::shared::emit_cheat;
+use super::shared::{emit_cheat, ident_unraw};
 
 pub(super) struct FnBodyChecker<'a, 'ast> {
     pub rel_file: &'a str,
+    pub caller_name: String,
     pub in_kani: bool,
     pub kani_any_aliases: BTreeSet<String>,
     pub helpers: &'a mut HelperTable,
@@ -40,13 +41,15 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
                 && self.in_kani
             {
                 let input = super::anti_cheat_helpers::HelperFnInput {
-                    name: inner_fn.sig.ident.to_string(),
+                    name: ident_unraw(&inner_fn.sig.ident),
                     vis: &inner_fn.vis,
                     inputs: &inner_fn.sig.inputs,
                     block: &inner_fn.block,
                     is_trait_method: false,
+                    rel_file: self.rel_file,
+                    span: inner_fn.sig.ident.span(),
                 };
-                self.helpers.register_fn(input);
+                self.helpers.register_fn(input, self.findings);
             }
         }
         for stmt in &block.stmts {
@@ -78,14 +81,14 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
 
     fn check_local_init(&mut self, local: &'ast syn::Local, scope: &mut ScopeState, depth: usize) {
         let Some(init) = &local.init else {
-            bind_local_pat(&local.pat, None, scope, &self.kani_any_aliases);
+            bind_local_pat(&local.pat, None, scope, &mut self.kani_any_aliases);
             return;
         };
         self.check_expr(&init.expr, scope, depth);
         if let Some((_, diverge)) = &init.diverge {
             self.check_expr(diverge, scope, depth);
         }
-        bind_local_pat(&local.pat, Some(&init.expr), scope, &self.kani_any_aliases);
+        bind_local_pat(&local.pat, Some(&init.expr), scope, &mut self.kani_any_aliases);
     }
 
     fn check_expr(&mut self, expr: &'ast Expr, scope: &mut ScopeState, depth: usize) {
@@ -126,7 +129,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
     ) {
         if matches!(raw_expr.mutability, syn::PointerMutability::Mut(_)) {
             for ident in collect_expr_idents(&raw_expr.expr) {
-                scope.symbolic_vars.remove(&ident);
+                clear_var_and_fields(&ident, scope);
             }
         }
         self.check_expr(&raw_expr.expr, scope, depth);
@@ -140,27 +143,38 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
     ) {
         if ref_expr.mutability.is_some() {
             for ident in collect_expr_idents(&ref_expr.expr) {
-                scope.symbolic_vars.remove(&ident);
+                clear_var_and_fields(&ident, scope);
             }
         }
         self.check_expr(&ref_expr.expr, scope, depth);
     }
 
     fn check_non_call_path(&mut self, ep: &syn::ExprPath) {
-        let Some(norm) = is_admit_or_assume_path(ep) else {
+        if let Some(norm) = is_admit_or_assume_path(ep) {
+            let span = ep
+                .path
+                .segments
+                .first()
+                .map_or_else(proc_macro2::Span::call_site, |seg| seg.ident.span());
+            emit_cheat(
+                self.findings,
+                self.rel_file,
+                span,
+                format!("non-call reference to `{norm}` is forbidden"),
+            );
             return;
-        };
-        let span = ep
-            .path
-            .segments
-            .first()
-            .map_or_else(proc_macro2::Span::call_site, |seg| seg.ident.span());
-        emit_cheat(
-            self.findings,
-            self.rel_file,
-            span,
-            format!("non-call reference to `{norm}` is forbidden"),
-        );
+        }
+        if let Some(last) = ep.path.segments.last() {
+            let name = ident_unraw(&last.ident);
+            if self.helpers.is_registered(&name) {
+                emit_cheat(
+                    self.findings,
+                    self.rel_file,
+                    last.ident.span(),
+                    format!("non-call reference to `#[cfg(kani)]` helper `{name}` is forbidden"),
+                );
+            }
+        }
     }
 
     fn check_call_expr(&mut self, call: &'ast syn::ExprCall, scope: &mut ScopeState, depth: usize) {
@@ -172,8 +186,12 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         };
         check_call_cheat(&mut call_ctx, call);
         if self.in_kani {
-            self.helpers
-                .record_call(self.rel_file, call, &scope.symbolic_vars, self.findings);
+            let helper_ctx = CallCheckInput {
+                rel_file: self.rel_file,
+                caller_name: &self.caller_name,
+                symbolic_vars: &scope.symbolic_vars,
+            };
+            self.helpers.record_call(&helper_ctx, call, self.findings);
         }
         if !matches!(&*call.func, Expr::Path(_)) {
             self.check_expr(&call.func, scope, depth);
@@ -216,6 +234,17 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         if let Expr::Macro(mac_expr) = expr {
             self.scan_macro_with_scope(&mac_expr.mac.tokens, scope);
             return;
+        }
+        if let Expr::MethodCall(mcall) = expr
+            && self.in_kani
+        {
+            let helper_ctx = CallCheckInput {
+                rel_file: self.rel_file,
+                caller_name: &self.caller_name,
+                symbolic_vars: &scope.symbolic_vars,
+            };
+            self.helpers
+                .record_method_call(&helper_ctx, mcall, self.findings);
         }
         if self.try_check_scoped_expr(expr, scope, next_depth) {
             return;
@@ -279,7 +308,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
                 &let_expr.pat,
                 Some(&let_expr.expr),
                 scope,
-                &self.kani_any_aliases,
+                &mut self.kani_any_aliases,
             );
             return true;
         }
@@ -306,13 +335,15 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
     ) {
         self.check_expr(&match_expr.expr, scope, depth);
         for arm in &match_expr.arms {
+            let saved_aliases = self.kani_any_aliases.clone();
             let mut arm_child = scope.child_scope();
-            bind_local_pat(&arm.pat, None, &mut arm_child, &self.kani_any_aliases);
+            bind_local_pat(&arm.pat, None, &mut arm_child, &mut self.kani_any_aliases);
             if let Some((_, guard)) = &arm.guard {
                 self.check_expr(guard, &mut arm_child, depth);
             }
             self.check_expr(&arm.body, &mut arm_child, depth);
             scope.merge_child_reassignments(&arm_child);
+            self.kani_any_aliases = saved_aliases;
         }
     }
 
@@ -323,10 +354,12 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         depth: usize,
     ) {
         self.check_expr(&for_expr.expr, scope, depth);
+        let saved_aliases = self.kani_any_aliases.clone();
         let mut child = scope.child_scope();
-        bind_local_pat(&for_expr.pat, None, &mut child, &self.kani_any_aliases);
+        bind_local_pat(&for_expr.pat, None, &mut child, &mut self.kani_any_aliases);
         self.check_block_depth(&for_expr.body, &mut child, depth);
         scope.merge_child_reassignments(&child);
+        self.kani_any_aliases = saved_aliases;
     }
 
     fn check_closure_expr(
@@ -335,12 +368,14 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         scope: &mut ScopeState,
         depth: usize,
     ) {
+        let saved_aliases = self.kani_any_aliases.clone();
         let mut child = scope.child_scope();
         for input in &closure.inputs {
-            bind_local_pat(input, None, &mut child, &self.kani_any_aliases);
+            bind_local_pat(input, None, &mut child, &mut self.kani_any_aliases);
         }
         self.check_expr(&closure.body, &mut child, depth);
         scope.merge_child_reassignments(&child);
+        self.kani_any_aliases = saved_aliases;
     }
 }
 

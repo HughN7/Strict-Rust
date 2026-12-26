@@ -19,7 +19,10 @@ use super::anti_cheat_macros::{
     scan_macro_stream,
 };
 use super::anti_cheat_scope::{FnBodyChecker, check_standalone_call_cheat};
-use super::shared::{display_rel_path, emit_cheat, insert_canon, resolve_included_file};
+use super::shared::{
+    display_rel_path, emit_cheat, ident_unraw, insert_canon, resolve_included_file,
+    syn_path_normalized,
+};
 
 struct AntiCheatScanState<'a> {
     root: &'a Path,
@@ -107,8 +110,17 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
         );
         return;
     };
-    let Ok(syntax) = syn::parse_file(&source) else {
-        return;
+    let syntax = match syn::parse_file(&source) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            emit_cheat(
+                state.findings,
+                &rel_file,
+                err.span(),
+                format!("failed to parse Rust source file `{rel_file}` for anti-cheat scan: {err}"),
+            );
+            return;
+        }
     };
 
     for inc in collect_all_includes(&syntax) {
@@ -133,7 +145,13 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
 impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
         collect_item_use_aliases(&node.items, &mut self.kani_any_aliases);
-        register_kani_helpers_in_items(&node.items, self.kani_depth > 0, &mut self.helpers);
+        let mut reg = HelperRegCtx {
+            parent_in_kani: self.kani_depth > 0,
+            rel_file: self.rel_file,
+            helpers: &mut self.helpers,
+            findings: self.findings,
+        };
+        register_kani_helpers_in_items(&node.items, &mut reg);
         visit::visit_file(self, node);
     }
 
@@ -156,7 +174,13 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         let saved_aliases = self.kani_any_aliases.clone();
         if let Some((_, items)) = &node.content {
             collect_item_use_aliases(items, &mut self.kani_any_aliases);
-            register_kani_helpers_in_items(items, self.kani_depth > 0, &mut self.helpers);
+            let mut reg = HelperRegCtx {
+                parent_in_kani: self.kani_depth > 0,
+                rel_file: self.rel_file,
+                helpers: &mut self.helpers,
+                findings: self.findings,
+            };
+            register_kani_helpers_in_items(items, &mut reg);
         }
         visit::visit_item_mod(self, node);
         self.kani_any_aliases = saved_aliases;
@@ -180,7 +204,15 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         if let Some(default_block) = &node.default {
-            check_fn_body_with_nested(self, &node.attrs, &node.sig.inputs, default_block);
+            let fn_name = ident_unraw(&node.sig.ident);
+            let req = FnBodyReq {
+                fn_name: &fn_name,
+                attrs: &node.attrs,
+                inputs: &node.sig.inputs,
+                block: default_block,
+                is_impl_method: false,
+            };
+            check_fn_body_with_nested(self, &req);
             return;
         }
         for attr in &node.attrs {
@@ -203,11 +235,27 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        check_fn_body_with_nested(self, &node.attrs, &node.sig.inputs, &node.block);
+        let fn_name = ident_unraw(&node.sig.ident);
+        let req = FnBodyReq {
+            fn_name: &fn_name,
+            attrs: &node.attrs,
+            inputs: &node.sig.inputs,
+            block: &node.block,
+            is_impl_method: false,
+        };
+        check_fn_body_with_nested(self, &req);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        check_fn_body_with_nested(self, &node.attrs, &node.sig.inputs, &node.block);
+        let fn_name = ident_unraw(&node.sig.ident);
+        let req = FnBodyReq {
+            fn_name: &fn_name,
+            attrs: &node.attrs,
+            inputs: &node.sig.inputs,
+            block: &node.block,
+            is_impl_method: true,
+        };
+        check_fn_body_with_nested(self, &req);
     }
 
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
@@ -311,51 +359,115 @@ fn collect_item_use_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>)
     }
 }
 
-fn register_kani_helpers_in_items(
-    items: &[syn::Item],
+struct HelperRegCtx<'a> {
     parent_in_kani: bool,
-    helpers: &mut HelperTable,
-) {
+    rel_file: &'a str,
+    helpers: &'a mut HelperTable,
+    findings: &'a mut Vec<Finding>,
+}
+
+fn register_kani_helpers_in_items(items: &[syn::Item], reg: &mut HelperRegCtx<'_>) {
     for item in items {
-        let syn::Item::Fn(item_fn) = item else {
-            continue;
-        };
-        let is_proof = item_fn.attrs.iter().any(|attr| {
-            super::shared::syn_path_normalized(attr.path()) == "kani::proof"
-        });
-        if is_proof || (!parent_in_kani && !has_kani_context_attr(&item_fn.attrs)) {
-            continue;
+        if let syn::Item::Fn(item_fn) = item {
+            register_free_fn_or_root(item_fn, reg);
+        } else if let syn::Item::Trait(item_trait) = item {
+            register_trait_helpers(item_trait, reg);
         }
-        helpers.register_fn(HelperFnInput {
-            name: item_fn.sig.ident.to_string(),
+    }
+}
+
+fn register_free_fn_or_root(item_fn: &syn::ItemFn, reg: &mut HelperRegCtx<'_>) {
+    let fn_name = ident_unraw(&item_fn.sig.ident);
+    let is_proof = item_fn
+        .attrs
+        .iter()
+        .any(|attr| syn_path_normalized(attr.path()) == "kani::proof");
+    if is_proof {
+        reg.helpers.record_proof_root(fn_name);
+        return;
+    }
+    if !reg.parent_in_kani && !has_kani_context_attr(&item_fn.attrs) {
+        return;
+    }
+    reg.helpers.register_fn(
+        HelperFnInput {
+            name: fn_name,
             vis: &item_fn.vis,
             inputs: &item_fn.sig.inputs,
             block: &item_fn.block,
             is_trait_method: false,
-        });
+            rel_file: reg.rel_file,
+            span: item_fn.sig.ident.span(),
+        },
+        reg.findings,
+    );
+}
+
+fn register_trait_helpers(item_trait: &syn::ItemTrait, reg: &mut HelperRegCtx<'_>) {
+    let trait_in_kani = reg.parent_in_kani || has_kani_context_attr(&item_trait.attrs);
+    for trait_item in &item_trait.items {
+        let syn::TraitItem::Fn(method) = trait_item else {
+            continue;
+        };
+        let Some(default_block) = &method.default else {
+            continue;
+        };
+        if !trait_in_kani && !has_kani_context_attr(&method.attrs) {
+            continue;
+        }
+        reg.helpers.register_fn(
+            HelperFnInput {
+                name: ident_unraw(&method.sig.ident),
+                vis: &item_trait.vis,
+                inputs: &method.sig.inputs,
+                block: default_block,
+                is_trait_method: true,
+                rel_file: reg.rel_file,
+                span: method.sig.ident.span(),
+            },
+            reg.findings,
+        );
     }
 }
 
-fn check_fn_body_with_nested(
-    ctx: &mut AntiCheatCtx<'_>,
-    attrs: &[Attribute],
-    inputs: &Punctuated<FnArg, Token![,]>,
-    block: &syn::Block,
-) {
-    for attr in attrs {
+struct FnBodyReq<'a> {
+    fn_name: &'a str,
+    attrs: &'a [Attribute],
+    inputs: &'a Punctuated<FnArg, Token![,]>,
+    block: &'a syn::Block,
+    is_impl_method: bool,
+}
+
+fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
+    for attr in req.attrs {
         check_meta_for_cheat(ctx.rel_file, attr.meta.clone(), ctx.findings);
     }
-    let in_kani = ctx.kani_depth > 0 || has_kani_context_attr(attrs);
-    let mut scope = seed_fn_scope(inputs, in_kani);
+    scan_body_attrs(ctx.rel_file, req.block, ctx.findings);
+    let in_kani = ctx.kani_depth > 0 || has_kani_context_attr(req.attrs);
+    let is_proof = req
+        .attrs
+        .iter()
+        .any(|attr| syn_path_normalized(attr.path()) == "kani::proof");
+    if is_proof {
+        ctx.helpers.record_proof_root(req.fn_name.to_owned());
+    }
+    let mut scope = seed_fn_scope(req.inputs, in_kani && !req.is_impl_method);
+    let mut aliases = ctx.kani_any_aliases.clone();
+    if !req.is_impl_method || is_proof {
+        for name in scope.symbolic_vars.iter() {
+            aliases.remove(name);
+        }
+    }
     let mut checker = FnBodyChecker {
         rel_file: ctx.rel_file,
+        caller_name: req.fn_name.to_owned(),
         in_kani,
-        kani_any_aliases: ctx.kani_any_aliases.clone(),
+        kani_any_aliases: aliases,
         helpers: &mut ctx.helpers,
         findings: ctx.findings,
         nested_items: Vec::new(),
     };
-    checker.check_block_depth(block, &mut scope, 0);
+    checker.check_block_depth(req.block, &mut scope, 0);
     let nested = checker.nested_items;
     let pushed_kani = in_kani && ctx.kani_depth == 0;
     if pushed_kani {
@@ -369,6 +481,23 @@ fn check_fn_body_with_nested(
     if pushed_kani {
         ctx.kani_depth = ctx.kani_depth.saturating_sub(1);
     }
+}
+
+fn scan_body_attrs(rel_file: &str, block: &syn::Block, findings: &mut Vec<Finding>) {
+    struct BodyAttrScanner<'a> {
+        rel_file: &'a str,
+        findings: &'a mut Vec<Finding>,
+    }
+
+    impl<'ast> Visit<'ast> for BodyAttrScanner<'_> {
+        fn visit_attribute(&mut self, node: &'ast Attribute) {
+            check_meta_for_cheat(self.rel_file, node.meta.clone(), self.findings);
+            visit::visit_attribute(self, node);
+        }
+    }
+
+    let mut scanner = BodyAttrScanner { rel_file, findings };
+    scanner.visit_block(block);
 }
 
 fn seed_fn_scope(inputs: &Punctuated<FnArg, Token![,]>, in_kani: bool) -> ScopeState {

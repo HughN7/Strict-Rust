@@ -1,6 +1,6 @@
 schema = 1
 strict_check_version = "0.1.0"
-locked_at = "2026-12-25T20:35:22Z"
+locked_at = "2026-12-26T02:46:19Z"
 review = "review/2026-12-25-001.json"
 
 [files]
@@ -19,12 +19,12 @@ review = "review/2026-12-25-001.json"
 ".claude/agents/spec-reviewer.md" = "sha256:098730e566859825acfbe1ced8a4c2cf5661a0024f4a853bad059a780247b7f9"
 ".claude/agents/test-reviewer.md" = "sha256:745b8c0858b9e921fd2c8769bba1cbb882c52b9759856567781a6e5830075b0b"
 ".claude/agents/verifier.md" = "sha256:126562d2aac0f989016535fa86e8f045fa342f4ed095dcf396a133ab655cb6cb"
-".claude/builder.settings.json" = "sha256:80d0a4de2285004f7b9cde325225f1213a88fa17441dcea121bef7f0e1c4c0f1"
-".claude/reviewer.settings.json" = "sha256:5216ea7440f052cf7fed8f88333febe693d9ea0f2b8f2864d9d3767158021f6e"
+".claude/builder.settings.json" = "sha256:95e12a121eef80fb7146dfbd96c10589e0df701d586aa2a11eab1f3a96ddb387"
+".claude/reviewer.settings.json" = "sha256:4140092756e4ac918fea3e0a23f2cd0878b1607fa1adc3e949a297160c732949"
 ".claude/skills/strict-rust/SKILL.md" = "sha256:6f80201deed0bc78e7e50a9019885ad0e2444e977e93921527949517390b3b26"
 ".claude/spec-author.settings.json" = "sha256:7ea54bbf25bd3d61bf0df6115d38b1885696be21a37018c7759733cb31b8f3ec"
 ".claude/spec-reviewer.settings.json" = "sha256:29cd449b54afad4df55d4d533cf9f5de1a2ff38d8708fee60b34b028de360cc4"
-".claude/verifier.settings.json" = "sha256:5f35d6789e6e36ae65ca0bfe56084ab2c1bcc10b958c172341b30809138cd4a7"
+".claude/verifier.settings.json" = "sha256:83c4955f70f62ff2d26a227875521dec0ca15e3a5fc5fb8626836e83d8ae3693"
 ".codex/config.toml" = "sha256:6003f036182185d063c1afad3afefa484751d092ebd267491cfef4b88e90a10c"
 ".codex/rules/strict-rust.rules" = "sha256:ecd1d5fd3587c052de65f9693898954b6909ba8aeee25651f46c7ab54d323b5b"
 ".github/CODEOWNERS" = "sha256:284b0238d589fc9f5099e50ff96abb8fbf671fb317595f9c3006ffe5124afae1"

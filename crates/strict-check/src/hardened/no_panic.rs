@@ -9,11 +9,11 @@ use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 use crate::scanner::span_pos;
 
-use super::no_panic_ast::{count_eligible_no_panic_fns, validate_release_profiles};
+use super::no_panic_ast::{NoPanicAstInput, inspect_no_panic_ast, validate_release_profiles};
 use super::{
-    CRATES_IO_SOURCE, HardenedGateReq, MemberPackage, collect_rs_includes, display_rel_path,
-    insert_canon_unique, is_test_rs_path, lock_package_source, resolve_include_target,
-    truncate_snippet,
+    HardenedGateReq, MemberPackage, collect_rs_includes, display_rel_path,
+    insert_canon_unique, is_test_rs_path, resolve_include_target, truncate_snippet,
+    verify_lock_package_is_crates_io,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,28 +110,23 @@ fn handle_empty_no_panic_targets(
     if should_emit {
         emit_unconfigured_no_panic(req.config.hardened.require_no_panic || req.ci, findings);
     }
-    if had_errors { "fail" } else { "unconfigured" }
+    if findings.iter().any(|finding| matches!(finding.severity, crate::output::Severity::Error)) {
+        "fail"
+    } else {
+        "unconfigured"
+    }
 }
 
 fn verify_no_panic_lock_source(root: &Path, findings: &mut Vec<Finding>) {
-    match lock_package_source(root, "no-panic") {
-        Some(source) if source == CRATES_IO_SOURCE => {}
-        Some(other) => findings.push(
+    if let Err(reason) = verify_lock_package_is_crates_io(root, "no-panic") {
+        findings.push(
             Finding::error(
                 "SR-H-NO-PANIC",
-                format!("`no-panic` in Cargo.lock must come from crates.io in --ci mode, got `{other}`"),
-                "use the vetted crates.io `no-panic` release",
+                reason,
+                "use the vetted crates.io `no-panic` release and remove local/git overrides",
             )
             .with_file("Cargo.lock"),
-        ),
-        None => findings.push(
-            Finding::error(
-                "SR-H-NO-PANIC",
-                "`no-panic` is missing or not a crates.io registry package in Cargo.lock",
-                "add `no-panic` from crates.io and regenerate Cargo.lock",
-            )
-            .with_file("Cargo.lock"),
-        ),
+        );
     }
 }
 
@@ -392,7 +387,13 @@ fn scan_src_file_for_no_panic(
         }
     }
 
-    let count = count_eligible_no_panic_fns(&syntax, state.aliases, state.is_bin_only);
+    let ast_in = NoPanicAstInput {
+        rel_file: &rel_file,
+        syntax: &syntax,
+        aliases: state.aliases,
+        is_bin_only: state.is_bin_only,
+    };
+    let count = inspect_no_panic_ast(&ast_in, state.findings);
     state.no_panic_count = state.no_panic_count.saturating_add(count);
 }
 
@@ -457,21 +458,18 @@ fn run_release_no_panic_build(
     target: &MemberPackage,
     kind: TargetBuildKind,
 ) {
-    // `cargo test --release --no-run` forces actual linking of lib crates (unlike `cargo build --lib` which stops at .rlib).
-    run_cargo_release_cmd(
-        ctx,
-        target,
-        &[
-            "test",
-            "--release",
-            "--no-run",
-            "-p",
-            &target.pkg_name,
-            "--all-features",
-            "--config",
-            "profile.release.panic=\"unwind\"",
-        ],
-    );
+    if matches!(kind, TargetBuildKind::LibOnly | TargetBuildKind::MixedOrOther) {
+        let args = [
+            "build", "--release", "-p", &target.pkg_name, "--lib", "--all-features",
+            "--config", "profile.release.panic=\"unwind\"",
+        ];
+        run_cargo_release_cmd(ctx, target, &args);
+    }
+    let test_args = [
+        "test", "--release", "--no-run", "-p", &target.pkg_name, "--all-features",
+        "--config", "profile.release.panic=\"unwind\"",
+    ];
+    run_cargo_release_cmd(ctx, target, &test_args);
     if matches!(kind, TargetBuildKind::BinsOnly | TargetBuildKind::MixedOrOther) {
         run_cargo_release_cmd(
             ctx,

@@ -471,6 +471,18 @@ struct LockCheckCtx<'a> {
 }
 
 fn verify_single_lock_entry(ctx: &mut LockCheckCtx<'_>, rel_path: &str, expected_hash: &str) {
+    if let Err(err) = crate::lock::ensure_no_symlink_components(ctx.root, rel_path) {
+        ctx.findings.push(Finding {
+            rule: String::from("SR-P-LOCK"),
+            severity: ctx.severity,
+            file: Some(rel_path.to_owned()),
+            line: None,
+            col: None,
+            message: format!("protected file `{rel_path}` traverses a symlink: {err}"),
+            fix_hint: String::from("replace the symlink with a regular file"),
+        });
+        return;
+    }
     let target = ctx.root.join(rel_path);
     match sha256_file_normalized(&target) {
         Ok(actual) if actual == expected_hash => {}

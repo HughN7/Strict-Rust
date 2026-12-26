@@ -1,0 +1,278 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command as StdCommand;
+
+use strict_check::config::load_config;
+use strict_check::env_scrub::scrub_env_pairs;
+use strict_check::proof::{ProofGateReq, anti_cheat, pure_core, verify_proof_gates};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const CRIT_ROOT_CARGO: &str = r#"[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+"#;
+
+const CRIT_TOML: &str = r#"schema = 1
+assurance = "critical"
+min_publish_age_days = 7
+
+[proof]
+backend = "none"
+core_crates = ["core"]
+allow_missing_tool = false
+
+[mutation]
+unresolved_survivors_max = 0
+score_soft_floor = 0.8
+
+[paths]
+builder_writable = ["crates/*/src/**"]
+builder_never = []
+protected = []
+
+[catalog]
+runtime = []
+dev = []
+proc_macro = []
+
+[agents]
+enabled = []
+"#;
+
+#[test]
+fn r2_s3_01_02_03_05_12_anti_cheat_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let src = r#"
+#[cfg(all(not(kani)))]
+pub fn skip_all() {}
+
+#[cfg_attr(not(kani), path = "real.rs")]
+pub mod m_cfg_attr {}
+
+#[verifier(external)]
+pub fn ext_ver() {}
+
+verus! {
+    pub axiom fn fake_axiom();
+}
+
+pub fn body_attrs() {
+    #[cfg(not(kani))]
+    let _x = 1;
+    let _y = r#admit();
+}
+
+pub struct Holder;
+impl Holder {
+    #[cfg(kani)]
+    pub fn bad_impl_assume(val: u8) {
+        kani::assume(val == 42);
+    }
+}
+
+#[kani::proof]
+fn proof_uses_raw() {
+    r#kani::r#assume(false);
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let findings = anti_cheat::scan_anti_cheat(root);
+    let needles = [
+        "cfg(...not(kani)...)",
+        "cfg_attr(...not(kani)...)",
+        "#[external]",
+        "axiom",
+        "admit",
+        "unconstrained or non-symbolic",
+        "constant or vacuous",
+    ];
+    assert_rule_messages(&findings, "SR-C-PROOF-CHEAT", &needles)
+}
+
+#[test]
+fn r2_s3_09_10_11_helpers_taint_and_contradictions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let src = r#"
+use kani::any as sym;
+
+#[cfg(kani)]
+fn bad_destructure((_a, b): (u8, u8)) {
+    kani::assume(b == 42);
+}
+
+struct S { x: u8 }
+
+#[kani::proof]
+fn taint_and_contradict() {
+    let sym = || 1u8;
+    let shadowed = sym();
+    kani::assume(shadowed == 1);
+
+    let mut s = S { x: kani::any() };
+    let _r = &mut s;
+    kani::assume(s.x == 42);
+
+    let x: u8 = kani::any();
+    let y: u8 = kani::any();
+    kani::assume(x == 1 && x != 1);
+    kani::assume(x < y && y < x);
+    kani::assume((x as u16) > 10 && (x as u16) < 5);
+    kani::assume((x & 0) == 1);
+    kani::assume(x > 0 && !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!false);
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let findings = anti_cheat::scan_anti_cheat(root);
+    let mut non_symbolic_hits = 0usize;
+    let mut vacuous_hits = 0usize;
+    for finding in &findings {
+        if finding.rule == "SR-C-PROOF-CHEAT"
+            && (finding.message.contains("non-symbolic")
+                || finding.message.contains("non-`kani::any` call"))
+        {
+            non_symbolic_hits = non_symbolic_hits.saturating_add(1);
+        }
+        if finding.rule == "SR-C-PROOF-CHEAT" && finding.message.contains("constant or vacuous") {
+            vacuous_hits = vacuous_hits.saturating_add(1);
+        }
+    }
+    if non_symbolic_hits < 2 || vacuous_hits < 5 {
+        return Err(format!("expected >=2 non-symbolic and >=5 vacuous hits (got {non_symbolic_hits}, {vacuous_hits}): {findings:#?}").into());
+    }
+    assert_rule_messages(&findings, "SR-C-PROOF-CHEAT", &["bad_destructure"])
+}
+
+#[test]
+fn r2_s3_04_05_06_07_08_14_pure_core_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "strict-rust.toml", CRIT_TOML)?;
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmy_helper = \"0.1.0\"\n",
+    )?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\ndependencies = [\"my-helper 0.1.0\"]\n\n[[package]]\nname = \"my-helper\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\"getrandom 0.2.15\"]\n\n[[package]]\nname = \"getrandom\"\nversion = \"0.2.15\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/core/src/lib.rs",
+        r#"
+pub mod inner {
+    pub mod tests;
+}
+use std::println as p;
+pub fn leaks() -> &'static str {
+    let _ = r#std::r#sync::Mutex::new(1);
+    p!("hi");
+    evil!(use std::*;);
+    env!("SECRET")
+}
+"#,
+    )?;
+    write_file(
+        root,
+        "crates/core/src/inner/tests.rs",
+        "pub fn hidden() { let _ = std::fs::read(\"x\"); }\n",
+    )?;
+    let cfg = load_config(root)?;
+    let findings = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(
+        &findings,
+        "SR-C-PURE-CORE",
+        &[
+            "getrandom",
+            "inner/tests.rs",
+            "std::println",
+            "std::sync",
+            "env!",
+            "aliasing forbidden I/O namespace `std`",
+        ],
+    )
+}
+
+#[test]
+fn r2_s3_08_missing_lock_and_13_verus_missing_summary() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let bin_dir = tempfile::tempdir()?;
+    write_file(root, "strict-rust.toml", &CRIT_TOML.replace("backend = \"none\"", "backend = \"verus\""))?;
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nsome_dep = \"0.1.0\"\n",
+    )?;
+    write_file(root, "crates/core/src/lib.rs", "pub fn ok() -> u8 { 1 }\n")?;
+    let cfg = load_config(root)?;
+    let pc = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(&pc, "SR-C-PURE-CORE", &["Cargo.lock could not be read"])?;
+
+    let src_path = bin_dir.path().join("verus.rs");
+    fs::write(&src_path, "fn main() { if std::env::args().any(|a| a == \"--version\") { println!(\"Verus 0.1.0\"); } }\n")?;
+    let exe_name = if cfg!(windows) { "verus.exe" } else { "verus" };
+    let status = StdCommand::new("rustc")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(bin_dir.path().join(exe_name))
+        .status()?;
+    if !status.success() {
+        return Err("rustc failed to compile mock verus".into());
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_var = format!(
+        "{}{sep}{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_else(|_| String::new())
+    );
+    let env = scrub_env_pairs(
+        &[(std::ffi::OsString::from("PATH"), std::ffi::OsString::from(path_var))],
+        None,
+    );
+    let mut findings = Vec::new();
+    let req = ProofGateReq { root, config: Some(&cfg), env: &env, ci: true };
+    let sum = verify_proof_gates(&req, &mut findings);
+    if sum.status != "fail" {
+        return Err(format!("expected verus 0-summary to fail: {sum:?}, {findings:#?}").into());
+    }
+    Ok(())
+}
+
+fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+fn assert_rule_messages(
+    findings: &[strict_check::output::Finding],
+    rule: &str,
+    needles: &[&str],
+) -> TestResult {
+    for needle in needles {
+        let matched = findings.iter().any(|finding| {
+            finding.rule == rule
+                && (finding.message.contains(needle)
+                    || finding.file.as_deref().is_some_and(|file| file.contains(needle)))
+        });
+        if !matched {
+            return Err(format!("missing {rule} matching `{needle}`; got: {findings:#?}").into());
+        }
+    }
+    Ok(())
+}

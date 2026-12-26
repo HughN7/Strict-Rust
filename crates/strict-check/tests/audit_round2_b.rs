@@ -184,6 +184,76 @@ fn h_05_no_panic_cfg_bare_without_use_dummy_and_missing_dep_rejected() -> TestRe
     Ok(())
 }
 
+#[test]
+fn r2_s2_01_to_07_hardened_round2_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let cfg_text = HARDENED_TOML.replace("require_no_panic = false", "require_no_panic = true");
+    write_file(root, "strict-rust.toml", &cfg_text)?;
+    let cargo = format!(
+        "{HARDENED_ROOT_CARGO}\n[profile.release.package.app]\ndebug-assertions = true\n"
+    );
+    write_file(root, "Cargo.toml", &cargo)?;
+    write_file(root, ".cargo/config.toml", "[build]\nrustflags = [\"-C\", \"opt-level=0\"]\n")?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"bolero\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"bolero\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nno-panic = \"0.1\"\n\n[dev-dependencies]\nbolero = \"0.13\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        "use other::noop as no_panic;\n#[no_panic::no_panic]\npub fn body_cfg(x: u8) -> u8 { #[cfg(not(test))] panic!(); x }\n#[no_panic::no_panic]\npub fn gen_only<T>(val: T) -> T { val }\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/tests/behaviour.rs",
+        "use bolero::check as fuzz;\nmacro_rules! fuzz { () => {}; }\n#[test]\nfn t() { #[cfg(false)] { fuzz!().for_each(|_v| {}); } }\n",
+    )?;
+    let cfg = load_config(root)?;
+    let env = scrub_env_pairs(&[], None);
+    let sum = run_hardened_gates(root, &cfg, &env, true);
+    let required = [
+        "local path override",
+        "release.package.app",
+        "rustflags",
+        "shadowing `no_panic`",
+        "contains `#[cfg]`",
+        "macro_rules!",
+        "contains `#[cfg]` or `#[cfg_attr]`",
+    ];
+    assert_contains_all(&sum.findings, &required)?;
+    // R2-S2-07: unconfigured + ci=true must return status "fail", not "unconfigured"
+    let empty_tmp = tempfile::tempdir()?;
+    write_file(empty_tmp.path(), "strict-rust.toml", HARDENED_TOML)?;
+    write_file(empty_tmp.path(), "Cargo.toml", HARDENED_ROOT_CARGO)?;
+    write_file(empty_tmp.path(), "crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")?;
+    write_file(empty_tmp.path(), "crates/app/src/lib.rs", "pub fn ok() -> u8 { 1 }\n")?;
+    let empty_cfg = load_config(empty_tmp.path())?;
+    let empty_sum = run_hardened_gates(empty_tmp.path(), &empty_cfg, &env, true);
+    if empty_sum.no_panic_status != "fail" {
+        return Err(format!("R2-S2-07 expected no_panic_status=fail in CI, got {}", empty_sum.no_panic_status).into());
+    }
+    Ok(())
+}
+
+fn assert_contains_all(
+    findings: &[strict_check::output::Finding],
+    needles: &[&str],
+) -> TestResult {
+    for needle in needles {
+        if !findings.iter().any(|finding| finding.message.contains(needle)) {
+            return Err(format!("missing finding `{needle}`: {findings:?}").into());
+        }
+    }
+    Ok(())
+}
+
 fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {

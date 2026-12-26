@@ -54,7 +54,7 @@ pub const CLAUDE_BUILDER_SETTINGS_JSON: &str = r#"{
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",
@@ -129,7 +129,7 @@ pub const CLAUDE_VERIFIER_SETTINGS_JSON: &str = r#"{
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",
@@ -190,7 +190,7 @@ pub const CLAUDE_REVIEWER_SETTINGS_JSON: &str = r#"{
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",

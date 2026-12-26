@@ -94,6 +94,11 @@ fn verify_locked_file_hashes(
             findings.push(Finding::error("SR-T-HASH", format!("invalid path `{rel_path}` in strict-rust.lock"), "restore strict-rust.lock from the base branch or re-run `strict-check lock`").with_file(rel_path));
             continue;
         }
+        if let Err(err) = crate::lock::ensure_no_symlink_components(root, rel_path) {
+            changed = changed.saturating_add(1);
+            findings.push(Finding::error("SR-T-HASH", format!("locked path `{rel_path}` traverses a symlink: {err}"), "replace the symlink with a regular file").with_file(rel_path));
+            continue;
+        }
         match sha256_file_normalized(&root.join(rel_path)) {
             Ok(actual) if actual == *expected_hash => {}
             Ok(_) => {

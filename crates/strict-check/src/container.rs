@@ -69,10 +69,18 @@ pub fn run_container(
 
     #[cfg(target_os = "linux")]
     {
+        let before_review = snapshot_review_entries(root);
         let mut cmd = std::process::Command::new(&invocation.program);
         cmd.args(&invocation.args);
         match cmd.status() {
             Ok(status) => {
+                if let Some(err_msg) = enforce_review_isolation(root, role, &before_review) {
+                    return RunOutput {
+                        stdout: String::new(),
+                        stderr: err_msg,
+                        exit_code: 1,
+                    };
+                }
                 let code = status
                     .code()
                     .and_then(|raw_code| u8::try_from(raw_code).ok())
@@ -105,6 +113,59 @@ pub fn run_container(
             exit_code: 1,
         }
     }
+}
+
+pub fn enforce_review_isolation(
+    root: &Path,
+    role: Role,
+    before: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    let protect_spec = match role {
+        Role::Reviewer => true,
+        Role::SpecReviewer => false,
+        Role::Builder | Role::Verifier | Role::SpecAuthor => return None,
+    };
+    let after = snapshot_review_entries(root);
+    let mut violations = Vec::new();
+    for name in after.difference(before) {
+        if name.to_ascii_lowercase().starts_with("spec-") != protect_spec {
+            continue;
+        }
+        remove_review_entry(&root.join("review").join(name));
+        violations.push(name.clone());
+    }
+    if violations.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "strict-check run: role created forbidden sibling review files (removed): {}\n",
+            violations.join(", ")
+        ))
+    }
+}
+
+fn remove_review_entry(target: &Path) {
+    let res = if target.is_dir() {
+        fs::remove_dir_all(target)
+    } else {
+        fs::remove_file(target)
+    };
+    if let Err(err) = res {
+        eprintln!("strict-check run: failed to remove forbidden review file `{}`: {err}", target.display());
+    }
+}
+
+pub fn snapshot_review_entries(root: &Path) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(root.join("review")) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            names.insert(name.to_owned());
+        }
+    }
+    names
 }
 
 pub fn build_container_invocation(

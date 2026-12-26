@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Span, TokenTree};
-use syn::visit::{self, Visit};
 use syn::Attribute;
 
 use crate::config::{discover_workspace_members, normalize_rel_path};
@@ -11,7 +10,7 @@ use crate::output::Finding;
 use crate::scanner::span_pos;
 
 use super::pure_core_deps::FORBIDDEN_CRATES;
-use super::shared::{IncludeRef, extract_attr_mod_paths, normalize_cmp_path, syn_path_normalized};
+use super::shared::{normalize_cmp_path, syn_path_normalized};
 
 #[derive(Debug, Clone)]
 pub(super) struct PureCoreMember {
@@ -288,69 +287,6 @@ fn canonical_dir_key(path: &Path) -> String {
     }
 }
 
-pub(super) fn collect_non_test_includes(syntax: &syn::File) -> Vec<IncludeRef> {
-    struct Collector {
-        targets: Vec<IncludeRef>,
-    }
-
-    impl<'ast> Visit<'ast> for Collector {
-        fn visit_item(&mut self, item: &'ast syn::Item) {
-            if has_exact_cfg_test(item_attrs(item)) {
-                return;
-            }
-            visit::visit_item(self, item);
-        }
-
-        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-            if has_exact_cfg_test(&node.attrs) {
-                return;
-            }
-            let mod_paths = extract_attr_mod_paths(&node.attrs);
-            if !mod_paths.is_empty() {
-                for rel_path in mod_paths {
-                    self.targets.push(IncludeRef {
-                        rel_path,
-                        is_mod_path: true,
-                    });
-                }
-            } else if node.content.is_none() {
-                let mod_name = node.ident.to_string();
-                self.targets.push(IncludeRef {
-                    rel_path: PathBuf::from(format!("{mod_name}.rs")),
-                    is_mod_path: true,
-                });
-                self.targets.push(IncludeRef {
-                    rel_path: PathBuf::from(format!("{mod_name}/mod.rs")),
-                    is_mod_path: true,
-                });
-            }
-            visit::visit_item_mod(self, node);
-        }
-
-        fn visit_macro(&mut self, node: &'ast syn::Macro) {
-            if node
-                .path
-                .segments
-                .last()
-                .is_some_and(|seg| seg.ident == "include")
-                && let Ok(lit) = syn::parse2::<syn::LitStr>(node.tokens.clone())
-            {
-                self.targets.push(IncludeRef {
-                    rel_path: PathBuf::from(lit.value()),
-                    is_mod_path: false,
-                });
-            }
-            visit::visit_macro(self, node);
-        }
-    }
-
-    let mut collector = Collector {
-        targets: Vec::new(),
-    };
-    collector.visit_file(syntax);
-    collector.targets
-}
-
 pub(super) fn has_exact_cfg_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let syn::Meta::List(list) = &attr.meta else {
@@ -360,7 +296,7 @@ pub(super) fn has_exact_cfg_test(attrs: &[Attribute]) -> bool {
             return false;
         }
         let tokens: Vec<TokenTree> = list.tokens.clone().into_iter().collect();
-        matches!(tokens.as_slice(), [TokenTree::Ident(ident)] if ident == "test")
+        matches!(tokens.as_slice(), [TokenTree::Ident(ident)] if super::shared::ident_unraw(ident) == "test")
     })
 }
 
@@ -416,6 +352,7 @@ const FORBIDDEN_PATHS: &[&str] = &[
     "std::env",
     "std::io",
     "std::os",
+    "std::sync",
     "std::time",
     "std::thread",
     "std::path",
@@ -436,6 +373,8 @@ pub(super) const FORBIDDEN_IO_MACROS: &[&str] = &[
     "dbg",
     "include_str",
     "include_bytes",
+    "env",
+    "option_env",
 ];
 
 pub(super) const FORBIDDEN_RENAME_NAMESPACES: &[&str] = &[
@@ -459,6 +398,35 @@ const FORBIDDEN_EXTERN_CRATES: &[&str] = &[
     "reqwest",
     "ureq",
     "std_shims",
+    "libc",
+    "rustix",
+    "nix",
+    "walkdir",
+    "tempfile",
+    "fs_err",
+    "hyper",
+    "smol",
+    "mio",
+    "socket2",
+    "windows_sys",
+    "winapi",
+    "windows",
+    "windows_link",
+    "async_io",
+    "async_fs",
+    "async_net",
+    "async_process",
+    "blocking",
+    "polling",
+    "io_uring",
+    "memmap2",
+    "libloading",
+    "dlopen2",
+    "getrandom",
+    "curl",
+    "syscalls",
+    "fs2",
+    "fs4",
 ];
 
 pub(super) fn check_extern_crate_name(

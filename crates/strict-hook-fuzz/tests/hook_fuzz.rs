@@ -99,8 +99,14 @@ fn fuzz_shell_commands_across_all_roles() -> FuzzResult {
         if lower.contains("git push")
             || lower.contains("cargo publish")
             || lower.contains("python -c")
+            || lower.contains("python3 -ic")
+            || lower.contains("perl -e")
+            || lower.contains("sh -c")
             || lower.contains("node -e")
             || lower.contains("pwsh ")
+            || lower.contains('\n')
+            || lower.contains("--output=")
+            || lower.contains('\\')
         {
             prop_assert!(res.is_err(), "command `{cmd}` must be denied for {role:?}");
         }
@@ -144,29 +150,54 @@ fn fuzz_grammar_aware_hook_json_payloads() -> FuzzResult {
         role_strategy(),
     );
     runner.run(&strat, |(bad_path, cmd, role)| {
+        let bad_esc = escape_json_str(&bad_path);
+        let cmd_esc = escape_json_str(&cmd);
         let claude_multi = format!(
-            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"file_path\":\"crates/app-core/src/lib.rs\",\"edits\":[{{\"file_path\":\"{bad_path}\"}}]}}}}",
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"file_path\":\"crates/app-core/src/lib.rs\",\"edits\":[{{\"file_path\":\"{bad_esc}\"}}]}}}}",
         );
         let claude_out = hook::evaluate_claude_hook(root, role, claude_multi.as_bytes());
         prop_assert_eq!(claude_out.exit_code, 2);
 
         let codex_mixed = format!(
-            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"crates/app-core/src/lib.rs\",\"path\":\"{bad_path}\"}}}}",
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"crates/app-core/src/lib.rs\",\"path\":\"{bad_esc}\"}}}}",
         );
         let codex_out = hook::evaluate_codex_hook(root, role, codex_mixed.as_bytes());
         prop_assert_eq!(codex_out.exit_code, 2);
 
         let agy_cmd = format!(
-            "{{\"toolCall\":{{\"id\":\"1\",\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"{cmd}\",\"command\":\"strict-check fast\"}}}}}}",
+            "{{\"toolCall\":{{\"id\":\"1\",\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"{cmd_esc}\"}}}}}}",
         );
         let agy_out = hook::evaluate_antigravity_hook(root, role, agy_cmd.as_bytes());
         prop_assert_eq!(agy_out.exit_code, 0);
-        if cmd != "strict-check fast" {
+        if hook_policy::evaluate_shell_command(role, &cmd).is_err() {
             prop_assert!(agy_out.stdout.contains("\"deny\""));
         }
+
+        let agy_mismatch = "{\"toolCall\":{\"id\":\"2\",\"name\":\"run_command\",\"args\":{\"CommandLine\":\"echo ok\",\"command\":\"strict-check fast\"}}}";
+        let agy_mis_out = hook::evaluate_antigravity_hook(root, role, agy_mismatch.as_bytes());
+        prop_assert_eq!(agy_mis_out.exit_code, 0);
+        prop_assert!(agy_mis_out.stdout.contains("\"deny\""));
         Ok(())
     })?;
     Ok(())
+}
+
+fn escape_json_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ctrl if u32::from(ctrl) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", u32::from(ctrl)));
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn verify_claude_bytes(root: &Path, role: Role, bytes: &[u8]) -> Result<(), TestCaseError> {

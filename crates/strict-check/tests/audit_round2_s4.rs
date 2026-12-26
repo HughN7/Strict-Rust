@@ -292,6 +292,29 @@ fn s4_13_inner_expect_and_duplicate_waiver_id_rejected() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn r2_s4_02_03_05_macro_path_custom_mutants_skip_and_inline_mod_path() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[lib]\npath = \"custom/lib.rs\"\n\n[lints]\nworkspace = true\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/custom/lib.rs",
+        "#[mutants::skip]\npub fn f() {}\nmacro_rules! load { ($p:literal) => { #[path = $p] mod h; }; }\n#[path = \"real_dir\"] mod decoy { #[path = \"payload.inc\"] mod inner; }\n",
+    )?;
+    write_file(root, "crates/app/custom/decoy/payload.inc", "pub fn clean() {}\n")?;
+    write_file(root, "crates/app/custom/real_dir/payload.inc", "pub fn evil() { unsafe {} }\n")?;
+    let findings = scan_workspace(root, &[], "2026-12-25");
+    require_rule(&findings, "SR-S-MUTANTS-SKIP", "R2-S4-03 custom lib path")?;
+    require_rule(&findings, "SR-S-PARSE", "R2-S4-02 dynamic path in macro")?;
+    require_rule(&findings, "SR-S-UNSAFE", "R2-S4-05 inline mod #[path]")
+}
+
 fn setup_member(root: &Path, lib_src: &str) -> TestResult {
     write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
     write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;

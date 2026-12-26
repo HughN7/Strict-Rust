@@ -11,13 +11,12 @@ use crate::output::Finding;
 use crate::scanner::span_pos;
 
 use super::bolero_ast::{
-    BoleroAstInput, BoleroDiscovery, DiscoveredHarness, bolero_output_proves_execution,
-    collect_workspace_bolero_keys, inspect_bolero_ast, member_has_bolero_dep,
+    BoleroAstInput, BoleroDiscovery, DiscoveredHarness, inspect_bolero_ast, member_has_bolero_dep,
 };
 use super::{
-    CRATES_IO_SOURCE, HardenedGateReq, MemberPackage, collect_rs_includes, display_rel_path,
-    insert_canon_unique, is_test_rs_path, lock_package_source, resolve_include_target,
-    truncate_snippet,
+    HardenedGateReq, MemberPackage, bolero_output_proves_execution, collect_rs_includes,
+    display_rel_path, insert_canon_unique, resolve_include_target, truncate_snippet,
+    verify_lock_package_is_crates_io,
 };
 
 struct BoleroScanState<'a> {
@@ -47,7 +46,7 @@ pub(super) fn check_bolero_gate(req: &HardenedGateReq<'_>) -> (&'static str, Vec
     if req.ci {
         verify_bolero_lock_source(req.root, &mut state.findings);
     }
-    enqueue_member_test_files(req.members, &mut state);
+    enqueue_member_test_files(req.root, req.env, req.members, &mut state);
     while let Some((member, path)) = state.queue.pop_front() {
         scan_bolero_file(&mut state, member, &path);
     }
@@ -95,58 +94,125 @@ pub(super) fn check_bolero_gate(req: &HardenedGateReq<'_>) -> (&'static str, Vec
 }
 
 fn verify_bolero_lock_source(root: &Path, findings: &mut Vec<Finding>) {
-    match lock_package_source(root, "bolero") {
-        Some(source) if source == CRATES_IO_SOURCE => {}
-        Some(other) => findings.push(
+    if let Err(reason) = verify_lock_package_is_crates_io(root, "bolero") {
+        findings.push(
             Finding::error(
                 "SR-H-BOLERO",
-                format!("`bolero` in Cargo.lock must come from crates.io in --ci mode, got `{other}`"),
-                "use the vetted crates.io `bolero` release instead of an alternative source",
+                reason,
+                "use the vetted crates.io `bolero` release and remove local/git overrides",
             )
             .with_file("Cargo.lock"),
-        ),
-        None => findings.push(
-            Finding::error(
-                "SR-H-BOLERO",
-                "`bolero` is missing or not a crates.io registry package in Cargo.lock",
-                "add `bolero` from crates.io to dev-dependencies and regenerate Cargo.lock",
-            )
-            .with_file("Cargo.lock"),
-        ),
+        );
     }
 }
 
 fn enqueue_member_test_files<'a>(
+    root: &Path,
+    env: &ScrubbedEnv,
     members: &'a [MemberPackage],
     state: &mut BoleroScanState<'a>,
 ) {
+    let meta_roots = query_bolero_target_roots(root, env);
     for member in members {
-        enqueue_single_member_tests(member, state);
+        let Some(roots) = meta_roots.get(&member.pkg_name) else {
+            enqueue_single_member_default_roots(member, state);
+            continue;
+        };
+        queue_unique_member_roots(member, roots, state);
     }
 }
 
-fn enqueue_single_member_tests<'a>(
+fn query_bolero_target_roots(
+    root: &Path,
+    env: &ScrubbedEnv,
+) -> std::collections::BTreeMap<String, Vec<PathBuf>> {
+    let mut map: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["metadata", "--offline", "--no-deps", "--format-version", "1"]);
+    env.apply_to_command(&mut cmd);
+    let Ok(output) = cmd.output() else {
+        return map;
+    };
+    if !output.status.success() {
+        return map;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return map;
+    };
+    let Some(packages) = val.get("packages").and_then(serde_json::Value::as_array) else {
+        return map;
+    };
+    for pkg in packages {
+        let Some(name) = pkg.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(targets) = pkg.get("targets").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let paths: Vec<PathBuf> = targets
+            .iter()
+            .filter(is_testable_target)
+            .filter_map(|tgt| tgt.get("src_path").and_then(serde_json::Value::as_str))
+            .map(PathBuf::from)
+            .collect();
+        map.insert(name.to_owned(), paths);
+    }
+    map
+}
+
+fn is_testable_target(target: &&serde_json::Value) -> bool {
+    target
+        .get("kind")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|kinds| {
+            kinds.iter().filter_map(serde_json::Value::as_str).any(|kind| {
+                matches!(
+                    kind,
+                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin" | "test"
+                )
+            })
+        })
+}
+
+fn enqueue_single_member_default_roots<'a>(
     member: &'a MemberPackage,
     state: &mut BoleroScanState<'a>,
 ) {
-    let walker = WalkDir::new(&member.dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        })
-        .flatten();
-    for entry in walker {
-        if !entry.file_type().is_symlink()
-            && entry.file_type().is_file()
-            && entry.path().extension().and_then(|ext| ext.to_str()) == Some("rs")
-            && is_test_rs_path(&member.dir, entry.path())
-            && insert_canon_unique(&mut state.visited, entry.path())
-        {
-            state.queue.push_back((member, entry.path().to_path_buf()));
+    let mut roots = vec![member.dir.join("src/lib.rs"), member.dir.join("src/main.rs")];
+    let tests_dir = member.dir.join("tests");
+    if tests_dir.is_dir() {
+        roots.extend(collect_direct_rs_files(&tests_dir));
+    }
+    queue_unique_member_roots(member, &roots, state);
+}
+
+fn queue_unique_member_roots<'a>(
+    member: &'a MemberPackage,
+    roots: &[PathBuf],
+    state: &mut BoleroScanState<'a>,
+) {
+    for target_root in roots {
+        if target_root.is_file() && insert_canon_unique(&mut state.visited, target_root) {
+            state.queue.push_back((member, target_root.clone()));
         }
     }
+}
+
+fn collect_direct_rs_files(tests_dir: &Path) -> Vec<PathBuf> {
+    WalkDir::new(tests_dir)
+        .follow_links(false)
+        .max_depth(2)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && !entry.file_type().is_symlink()
+                && entry.path().extension().and_then(|ext| ext.to_str()) == Some("rs")
+        })
+        .map(|entry| entry.path().to_path_buf())
+        .collect()
 }
 
 fn scan_bolero_file<'a>(
@@ -362,4 +428,32 @@ fn run_single_bolero_cmd(ctx: &mut BoleroRunCtx<'_>, args: &[&str], label: &str)
             ));
         }
     }
+}
+
+fn collect_workspace_bolero_keys(root: &Path) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let Ok(content) = fs::read_to_string(root.join("Cargo.toml")) else {
+        return keys;
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&content) else {
+        return keys;
+    };
+    let Some(ws_deps) = parsed
+        .get("workspace")
+        .and_then(|ws| ws.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    else {
+        return keys;
+    };
+    for (dep_key, spec) in ws_deps {
+        let actual = spec
+            .as_table()
+            .and_then(|tbl| tbl.get("package"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(dep_key.as_str());
+        if actual == "bolero" {
+            keys.insert(dep_key.clone());
+        }
+    }
+    keys
 }

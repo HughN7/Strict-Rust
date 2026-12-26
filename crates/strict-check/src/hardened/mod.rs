@@ -73,19 +73,45 @@ pub fn run_hardened_gates(
     }
 }
 
-pub(super) fn lock_package_source(root: &Path, pkg_name: &str) -> Option<String> {
-    let content = fs::read_to_string(root.join("Cargo.lock")).ok()?;
-    let parsed = toml::from_str::<toml::Value>(&content).ok()?;
-    let packages = parsed.get("package")?.as_array()?;
-    packages.iter().find_map(|pkg| {
-        if pkg.get("name").and_then(toml::Value::as_str) == Some(pkg_name) {
-            pkg.get("source")
-                .and_then(toml::Value::as_str)
-                .map(str::to_owned)
-        } else {
-            None
+pub(super) fn verify_lock_package_is_crates_io(root: &Path, pkg_name: &str) -> Result<(), String> {
+    let content = fs::read_to_string(root.join("Cargo.lock"))
+        .map_err(|err| format!("Cargo.lock could not be read: {err}"))?;
+    let parsed = toml::from_str::<toml::Value>(&content)
+        .map_err(|err| format!("Cargo.lock could not be parsed: {err}"))?;
+    let packages = parsed
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| String::from("Cargo.lock missing `[[package]]` array"))?;
+    let target_norm = pkg_name.replace('_', "-");
+    let mut found = false;
+    for pkg in packages {
+        let Some(name) = pkg.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        if name.replace('_', "-") != target_norm {
+            continue;
         }
-    })
+        found = true;
+        match pkg.get("source").and_then(toml::Value::as_str) {
+            Some(source) if source == CRATES_IO_SOURCE => {}
+            Some(other) => {
+                return Err(format!(
+                    "`{pkg_name}` entry in Cargo.lock must come from crates.io in --ci mode, got `{other}`"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`{pkg_name}` entry in Cargo.lock has no registry source (local path override forbidden in --ci mode)"
+                ));
+            }
+        }
+    }
+    if !found {
+        return Err(format!(
+            "`{pkg_name}` is missing from Cargo.lock"
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn collect_member_packages(
@@ -258,6 +284,115 @@ pub(super) fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
     false
 }
 
+pub(super) fn is_const_false_cond(mut expr: &Expr) -> bool {
+    while let Expr::Paren(paren) = expr {
+        expr = &paren.expr;
+    }
+    if let Expr::Lit(expr_lit) = expr {
+        return matches!(expr_lit.lit, Lit::Bool(ref b_lit) if !b_lit.value);
+    }
+    if let Expr::Binary(bin) = expr
+        && matches!(bin.op, syn::BinOp::Eq(_))
+    {
+        return matches!(
+            (eval_small_int(&bin.left), eval_small_int(&bin.right)),
+            (Some(lv), Some(rv)) if lv != rv
+        );
+    }
+    false
+}
+
+pub(super) fn is_zero_int_expr(expr: &Expr) -> bool {
+    eval_small_int(expr) == Some(0)
+}
+
+pub(super) fn is_zero_duration_expr(expr: &Expr) -> bool {
+    if let Expr::Path(ep) = expr {
+        return path_segments_string(&ep.path).ends_with("Duration::ZERO");
+    }
+    if let Expr::Call(call) = expr {
+        return call.args.first().is_some_and(is_zero_int_expr)
+            && matches!(call.func.as_ref(), Expr::Path(ep) if path_segments_string(&ep.path).contains("Duration::from_"));
+    }
+    false
+}
+
+fn eval_small_int(mut expr: &Expr) -> Option<i128> {
+    while let Expr::Paren(paren) = expr {
+        expr = &paren.expr;
+    }
+    if let Expr::Lit(expr_lit) = expr {
+        if let Lit::Int(int_lit) = &expr_lit.lit {
+            return int_lit.base10_parse::<i128>().ok();
+        }
+        return None;
+    }
+    let Expr::Binary(bin) = expr else {
+        return None;
+    };
+    if !matches!(bin.op, syn::BinOp::Sub(_)) {
+        return None;
+    }
+    let (Expr::Lit(ll), Expr::Lit(rl)) = (unwrap_parens(&bin.left), unwrap_parens(&bin.right)) else {
+        return None;
+    };
+    let (Lit::Int(li), Lit::Int(ri)) = (&ll.lit, &rl.lit) else {
+        return None;
+    };
+    li.base10_parse::<i128>()
+        .ok()?
+        .checked_sub(ri.base10_parse::<i128>().ok()?)
+}
+
+fn unwrap_parens(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(paren) = expr {
+        expr = &paren.expr;
+    }
+    expr
+}
+
+pub(super) fn bolero_output_proves_execution(stdout: &[u8], stderr: &[u8]) -> bool {
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+    let mut total_passed: usize = 0;
+    let mut total_ignored: usize = 0;
+    for line in combined.lines() {
+        let Some(rest) = line.trim().strip_prefix("test result: ok.") else {
+            continue;
+        };
+        let (passed, ignored) = parse_test_result_counts(rest);
+        total_passed = total_passed.saturating_add(passed);
+        total_ignored = total_ignored.saturating_add(ignored);
+    }
+    total_passed >= 1 && total_ignored == 0
+}
+
+fn parse_test_result_counts(rest: &str) -> (usize, usize) {
+    let parts: Vec<&str> = rest
+        .split(|ch: char| ch.is_whitespace() || ch == ';' || ch == '.')
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let mut passed: usize = 0;
+    let mut ignored: usize = 0;
+    for pair in parts.windows(2) {
+        let (Some(num_str), Some(word)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        let Ok(val) = num_str.parse::<usize>() else {
+            continue;
+        };
+        if *word == "passed" {
+            passed = passed.saturating_add(val);
+        } else if *word == "ignored" {
+            ignored = ignored.saturating_add(val);
+        }
+    }
+    (passed, ignored)
+}
+
 pub(super) fn path_segments_string(path: &syn::Path) -> String {
     path.segments
         .iter()
@@ -266,13 +401,7 @@ pub(super) fn path_segments_string(path: &syn::Path) -> String {
         .join("::")
 }
 
-pub(super) fn display_rel_path(root: &Path, path: &Path) -> String {
-    if let Some(rel) = normalize_rel_path(root, path) {
-        rel
-    } else {
-        path.to_string_lossy().replace('\\', "/")
-    }
-}
+pub(super) use crate::proof::display_rel_path;
 
 pub(super) fn truncate_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     let out = String::from_utf8_lossy(stdout);

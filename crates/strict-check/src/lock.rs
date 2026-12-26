@@ -259,7 +259,7 @@ pub fn collect_protected_files(
             StrictCheckError::Config(format!("failed to walk protected paths: {err}"))
         })?;
         if entry.file_type().is_symlink() {
-            check_protected_symlink(root, entry.path(), &globset)?;
+            check_protected_symlink(root, entry.path(), &globset, protected_globs)?;
             continue;
         }
         if !entry.file_type().is_file() {
@@ -282,17 +282,34 @@ fn check_protected_symlink(
     root: &Path,
     path: &Path,
     globset: &GlobSet,
+    protected_globs: &[String],
 ) -> Result<(), StrictCheckError> {
     let Some(rel) = normalize_rel_path(root, path) else {
         return Ok(());
     };
+    if rel == "strict-rust.lock" {
+        return Ok(());
+    }
     let probe = format!("{rel}/__symlink_probe__");
-    if rel != "strict-rust.lock" && (globset.is_match(&rel) || globset.is_match(&probe)) {
+    if globset.is_match(&rel) || globset.is_match(&probe) || symlink_under_protected_glob(&rel, protected_globs) {
         return Err(StrictCheckError::Config(format!(
             "symlink `{rel}` is not allowed in protected paths"
         )));
     }
     Ok(())
+}
+
+fn symlink_under_protected_glob(rel: &str, protected_globs: &[String]) -> bool {
+    let rel_segs: Vec<&str> = rel.split('/').filter(|seg| !seg.is_empty()).collect();
+    protected_globs.iter().any(|glob| {
+        let glob_segs: Vec<&str> = glob.split('/').filter(|seg| !seg.is_empty()).collect();
+        if rel_segs.len() > glob_segs.len() {
+            return false;
+        }
+        rel_segs.iter().zip(glob_segs.iter()).all(|(r_seg, g_seg)| {
+            *g_seg == "**" || *g_seg == "*" || g_seg.contains('*') || g_seg == r_seg
+        })
+    })
 }
 
 pub(crate) fn ensure_no_symlink_components(

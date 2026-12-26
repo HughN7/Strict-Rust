@@ -1,5 +1,6 @@
 pub mod anti_cheat;
 mod anti_cheat_assume;
+mod anti_cheat_contradict;
 mod anti_cheat_eval;
 mod anti_cheat_helpers;
 mod anti_cheat_macros;
@@ -7,9 +8,12 @@ mod anti_cheat_scope;
 mod kani;
 pub mod pure_core;
 mod pure_core_deps;
+mod pure_core_macros;
 mod pure_core_manifest;
 mod shared;
 mod verus;
+
+pub(crate) use shared::display_rel_path;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

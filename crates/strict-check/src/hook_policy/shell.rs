@@ -29,6 +29,10 @@ const BUILDER_SHELL_FORBIDDEN: &[&str] = &[
     "strict-rust.lock",
     "strict-rust.waivers",
     "tests.rs",
+    "tests/",
+    "behaviour.rs",
+    "spec/",
+    "review/",
     "cargo.toml",
     "cargo.lock",
     "clippy.toml",
@@ -74,7 +78,7 @@ pub fn evaluate_shell_command(role: Role, command: &str) -> Result<(), String> {
 }
 
 fn reject_shell_metachars(command: &str) -> Result<(), String> {
-    for ch in ['\n', '\r', '\0', '`', ';', '|', '<'] {
+    for ch in ['\n', '\r', '\0', '`', ';', '|', '<', '\\'] {
         if command.contains(ch) {
             return Err(format!("shell command contains forbidden character `{ch:?}`"));
         }
@@ -271,36 +275,65 @@ fn check_target_globs(
 fn check_role_allowlist(role: Role, program: &str, tokens: &[String]) -> Result<(), String> {
     let sub1 = tokens.get(1).map(|tok| tok.to_ascii_lowercase());
     let sub2 = tokens.get(2).map(|tok| tok.to_ascii_lowercase());
-    let is_cargo_check = program == "cargo" && matches!(sub1.as_deref(), Some("check"));
-    let is_cargo_clippy = program == "cargo" && matches!(sub1.as_deref(), Some("clippy"));
-    let is_nextest_list =
-        program == "cargo" && sub1.as_deref() == Some("nextest") && sub2.as_deref() == Some("list");
-    let is_nextest_run =
-        program == "cargo" && sub1.as_deref() == Some("nextest") && sub2.as_deref() == Some("run");
-    let is_strict = program == "strict-check" && matches!(sub1.as_deref(), Some("fast" | "explain"));
-    let is_git_ro = program == "git" && matches!(sub1.as_deref(), Some("status" | "diff"));
-
-    if is_git_ro {
-        let rest = tokens.get(1..).unwrap_or(&[]);
-        reject_dangerous_git_args(rest)?;
-        return Ok(());
+    let rest = tokens.get(1..).unwrap_or(&[]);
+    if program == "git" && matches!(sub1.as_deref(), Some("status" | "diff")) {
+        return reject_dangerous_git_args(rest);
     }
-    let cargo_args = tokens.get(1..).unwrap_or(&[]);
-    if program == "cargo" && has_cargo_config_override(cargo_args) {
-        return Err(String::from("cargo `--config` or `-Z` override is forbidden"));
-    }
-    let allowed = match role {
-        Role::Builder | Role::Verifier => {
-            is_cargo_check || is_cargo_clippy || is_nextest_list || is_nextest_run || is_strict || program == "echo"
+    let is_cargo_check = program == "cargo" && sub1.as_deref() == Some("check");
+    let is_cargo_clippy = program == "cargo" && sub1.as_deref() == Some("clippy");
+    if program == "cargo" {
+        if has_cargo_config_override(rest) {
+            return Err(String::from("cargo `--config`, `-Z`, `--target-dir`, or `--manifest-path` override is forbidden"));
         }
-        Role::Reviewer => is_nextest_list || is_strict || program == "echo",
-        Role::SpecAuthor => is_cargo_check || is_strict,
-        Role::SpecReviewer => is_strict,
-    };
-    if !allowed {
+        check_cargo_passthrough_args(is_cargo_check || is_cargo_clippy, rest)?;
+    }
+    let kind = classify_allowlist_cmd(program, sub1.as_deref(), sub2.as_deref());
+    if !role_allows_cmd_kind(role, kind) {
         return Err(format!("shell command `{program}` is not on the allowlist for this role"));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ShellCmdKind {
+    CargoCheck,
+    CargoClippy,
+    NextestList,
+    NextestRun,
+    StrictCheck,
+    Echo,
+    Other,
+}
+
+fn classify_allowlist_cmd(program: &str, sub1: Option<&str>, sub2: Option<&str>) -> ShellCmdKind {
+    if program == "cargo" {
+        return match (sub1, sub2) {
+            (Some("check"), _) => ShellCmdKind::CargoCheck,
+            (Some("clippy"), _) => ShellCmdKind::CargoClippy,
+            (Some("nextest"), Some("list")) => ShellCmdKind::NextestList,
+            (Some("nextest"), Some("run")) => ShellCmdKind::NextestRun,
+            _ => ShellCmdKind::Other,
+        };
+    }
+    if program == "strict-check" && matches!(sub1, Some("fast" | "explain")) {
+        return ShellCmdKind::StrictCheck;
+    }
+    if program == "echo" {
+        return ShellCmdKind::Echo;
+    }
+    ShellCmdKind::Other
+}
+
+fn role_allows_cmd_kind(role: Role, kind: ShellCmdKind) -> bool {
+    match role {
+        Role::Builder | Role::Verifier => !matches!(kind, ShellCmdKind::Other),
+        Role::Reviewer => matches!(
+            kind,
+            ShellCmdKind::NextestList | ShellCmdKind::StrictCheck | ShellCmdKind::Echo
+        ),
+        Role::SpecAuthor => matches!(kind, ShellCmdKind::CargoCheck | ShellCmdKind::StrictCheck),
+        Role::SpecReviewer => matches!(kind, ShellCmdKind::StrictCheck),
+    }
 }
 
 fn reject_dangerous_git_args(args: &[String]) -> Result<(), String> {
@@ -321,16 +354,58 @@ fn reject_dangerous_git_args(args: &[String]) -> Result<(), String> {
 fn has_cargo_config_override(args: &[String]) -> bool {
     args.iter().any(|arg| {
         let lower = arg.to_ascii_lowercase();
-        lower == "--config" || lower.starts_with("--config=") || lower == "-z" || lower.starts_with("-z")
+        lower == "--config"
+            || lower.starts_with("--config=")
+            || lower == "-z"
+            || lower.starts_with("-z")
+            || lower == "--target-dir"
+            || lower.starts_with("--target-dir=")
+            || lower == "--manifest-path"
+            || lower.starts_with("--manifest-path=")
     })
+}
+
+fn check_cargo_passthrough_args(is_check_or_clippy: bool, args: &[String]) -> Result<(), String> {
+    let Some(dd_pos) = args.iter().position(|arg| arg == "--") else {
+        return Ok(());
+    };
+    let rest = args.get(dd_pos.saturating_add(1)..).unwrap_or(&[]);
+    if is_check_or_clippy {
+        return validate_check_passthrough(rest);
+    }
+    if let Some(bad) = rest
+        .iter()
+        .find(|arg| arg.starts_with('@') || arg.starts_with("-o") || arg.starts_with("--out-dir"))
+    {
+        return Err(format!("forbidden cargo passthrough argument `{bad}`"));
+    }
+    Ok(())
+}
+
+fn validate_check_passthrough(rest: &[String]) -> Result<(), String> {
+    let mut skip_next = false;
+    for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "-D" | "-W" | "-F" | "--deny" | "--warn" | "--forbid") {
+            skip_next = true;
+            continue;
+        }
+        if !arg.starts_with("-D") && !arg.starts_with("-W") && !arg.starts_with("-F") {
+            return Err(format!("forbidden rustc/clippy passthrough argument `{arg}`"));
+        }
+    }
+    Ok(())
 }
 
 fn check_role_forbidden_tokens(role: Role, command: &str) -> Result<(), String> {
     let lower = command.to_ascii_lowercase();
     let needles: &[&str] = match role {
         Role::Builder => BUILDER_SHELL_FORBIDDEN,
-        Role::Verifier => &["strict-rust.", "cargo.toml", "cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", ".git", ".cargo", ".config", ".gitignore"],
-        Role::Reviewer => &["strict-rust.", "cargo.toml", "cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", ".git", ".config", ".gitignore", "spec-"],
+        Role::Verifier => &["strict-rust.", "cargo.toml", "cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", ".git", ".cargo", ".config", ".gitignore", "src/lib.rs", "src/main.rs"],
+        Role::Reviewer => &["strict-rust.", "cargo.toml", "cargo.lock", "clippy.toml", ".clippy.toml", "deny.toml", "rust-toolchain.toml", ".git", ".config", ".gitignore", "spec-", "crates/", "spec/"],
         Role::SpecAuthor => SPEC_AUTHOR_DENIED,
         Role::SpecReviewer => SPEC_REVIEWER_DENIED,
     };

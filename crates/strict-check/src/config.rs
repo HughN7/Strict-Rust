@@ -437,7 +437,7 @@ pub fn discover_workspace_members(root: &Path) -> Result<Vec<PathBuf>, StrictChe
         include_set,
         exclude_set,
     };
-    let mut members = collect_matching_members(root, &globs);
+    let mut members = collect_matching_members(root, &globs)?;
     if value.get("package").is_some() && !members.iter().any(|member| member == root) {
         members.insert(0, root.to_path_buf());
     }
@@ -472,7 +472,10 @@ fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, StrictCh
         .map_err(|err| StrictCheckError::Config(format!("invalid {label} globset: {err}")))
 }
 
-fn collect_matching_members(root: &Path, globs: &WorkspaceGlobs) -> Vec<PathBuf> {
+fn collect_matching_members(
+    root: &Path,
+    globs: &WorkspaceGlobs,
+) -> Result<Vec<PathBuf>, StrictCheckError> {
     let mut members = BTreeSet::new();
     let walker = WalkDir::new(root)
         .follow_links(false)
@@ -486,29 +489,44 @@ fn collect_matching_members(root: &Path, globs: &WorkspaceGlobs) -> Vec<PathBuf>
         let Ok(entry) = entry_result else {
             continue;
         };
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        if !path.join("Cargo.toml").is_file() {
-            continue;
-        }
-        if path == root && globs.member_patterns.iter().any(|pattern| pattern == ".") {
-            members.insert(path.to_path_buf());
-            continue;
-        }
-        if path == root {
-            continue;
-        }
-        let Some(rel) = normalize_rel_path(root, path) else {
-            continue;
-        };
-        if globs.include_set.is_match(&rel) && !globs.exclude_set.is_match(&rel) {
-            members.insert(path.to_path_buf());
+        if let Some(member_path) = classify_member_entry(root, &entry, globs)? {
+            members.insert(member_path);
         }
     }
 
-    members.into_iter().collect()
+    Ok(members.into_iter().collect())
+}
+
+fn classify_member_entry(
+    root: &Path,
+    entry: &walkdir::DirEntry,
+    globs: &WorkspaceGlobs,
+) -> Result<Option<PathBuf>, StrictCheckError> {
+    let path = entry.path();
+    let is_member_rel = |rel: &str| globs.include_set.is_match(rel) && !globs.exclude_set.is_match(rel);
+    if entry.file_type().is_symlink() {
+        let rel = normalize_rel_path(root, path);
+        if let Some(rel_str) = rel
+            && is_member_rel(&rel_str)
+            && path.is_dir()
+        {
+            return Err(StrictCheckError::Config(format!(
+                "symlinked workspace member directory `{rel_str}` is forbidden"
+            )));
+        }
+        return Ok(None);
+    }
+    if !entry.file_type().is_dir() || !path.join("Cargo.toml").is_file() {
+        return Ok(None);
+    }
+    if path == root {
+        let include_root = globs.member_patterns.iter().any(|pattern| pattern == ".");
+        return Ok(include_root.then(|| path.to_path_buf()));
+    }
+    let Some(rel) = normalize_rel_path(root, path) else {
+        return Ok(None);
+    };
+    Ok(is_member_rel(&rel).then(|| path.to_path_buf()))
 }
 
 #[must_use]

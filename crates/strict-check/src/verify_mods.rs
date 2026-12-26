@@ -16,6 +16,26 @@ pub(crate) fn verify_locked_test_modules(
     let module_paths = collect_test_module_paths(root, lock_doc);
     for rel_path in module_paths {
         verify_parent_mod_for_tests(root, &rel_path, findings);
+        let Some(parent_dir) = rel_path
+            .strip_suffix("/tests/mod.rs")
+            .or_else(|| rel_path.strip_suffix("/tests.rs"))
+        else {
+            continue;
+        };
+        let mut cur_dir = parent_dir;
+        while !cur_dir.ends_with("/src") && cur_dir != "src" {
+            let Some((parent, child_mod)) = cur_dir.rsplit_once('/') else {
+                break;
+            };
+            let req = AncestorCheckReq {
+                root,
+                parent_dir: parent,
+                child_mod,
+                orig_rel: &rel_path,
+            };
+            verify_single_ancestor_mod(&req, findings);
+            cur_dir = parent;
+        }
     }
 }
 
@@ -72,7 +92,13 @@ fn verify_parent_mod_for_tests(root: &Path, rel_path: &str, findings: &mut Vec<F
 
     let mut found_external = false;
     for parent_rel in &existing {
-        let (ext, inline) = inspect_parent_module_file(root, parent_rel, findings);
+        let req = ModInspectReq {
+            root,
+            parent_rel,
+            target_mod: "tests",
+            require_cfg_test: true,
+        };
+        let (ext, inline) = inspect_named_mod_in_file(&req, findings);
         if ext {
             found_external = true;
         }
@@ -85,17 +111,63 @@ fn verify_parent_mod_for_tests(root: &Path, rel_path: &str, findings: &mut Vec<F
     }
 }
 
-fn inspect_parent_module_file(
-    root: &Path,
-    parent_rel: &str,
+struct AncestorCheckReq<'a> {
+    root: &'a Path,
+    parent_dir: &'a str,
+    child_mod: &'a str,
+    orig_rel: &'a str,
+}
+
+fn verify_single_ancestor_mod(req: &AncestorCheckReq<'_>, findings: &mut Vec<Finding>) {
+    let candidates: Vec<String> = if req.parent_dir.ends_with("/src") || req.parent_dir == "src" {
+        vec![format!("{}/lib.rs", req.parent_dir), format!("{}/main.rs", req.parent_dir)]
+    } else {
+        vec![format!("{}/mod.rs", req.parent_dir), format!("{}.rs", req.parent_dir)]
+    };
+    let existing: Vec<String> = candidates
+        .into_iter()
+        .filter(|rel| req.root.join(rel).is_file())
+        .collect();
+    if existing.is_empty() {
+        findings.push(Finding::error("SR-T-NAMES", format!("ancestor module for `{}` is missing in `{}`", req.orig_rel, req.parent_dir), "restore the ancestor module declaration leading to the locked tests").with_file(req.orig_rel));
+        return;
+    }
+    let mut found_external = false;
+    for parent_rel in &existing {
+        let inspect_req = ModInspectReq {
+            root: req.root,
+            parent_rel,
+            target_mod: req.child_mod,
+            require_cfg_test: false,
+        };
+        let (ext, bad) = inspect_named_mod_in_file(&inspect_req, findings);
+        found_external |= ext;
+        if bad {
+            findings.push(Finding::error("SR-T-NAMES", format!("ancestor module `{parent_rel}` uses an inline, redirected, or macro-generated `mod {}` disconnecting `{}`", req.child_mod, req.orig_rel), format!("replace it with plain `mod {};`", req.child_mod)).with_file(parent_rel));
+        }
+    }
+    if !found_external {
+        findings.push(Finding::error("SR-T-NAMES", format!("locked test module `{}` is disconnected: missing plain `mod {};` in `{}`", req.orig_rel, req.child_mod, req.parent_dir), format!("restore `mod {};` in the ancestor module", req.child_mod)).with_file(req.orig_rel));
+    }
+}
+
+struct ModInspectReq<'a> {
+    root: &'a Path,
+    parent_rel: &'a str,
+    target_mod: &'a str,
+    require_cfg_test: bool,
+}
+
+fn inspect_named_mod_in_file(
+    req: &ModInspectReq<'_>,
     findings: &mut Vec<Finding>,
 ) -> (bool, bool) {
-    let Ok(src) = fs::read_to_string(root.join(parent_rel)) else {
-        findings.push(Finding::error("SR-T-NAMES", format!("failed to read parent module `{parent_rel}`"), "ensure the parent module file is readable").with_file(parent_rel));
+    let Ok(src) = fs::read_to_string(req.root.join(req.parent_rel)) else {
+        findings.push(Finding::error("SR-T-NAMES", format!("failed to read parent module `{}`", req.parent_rel), "ensure the parent module file is readable").with_file(req.parent_rel));
         return (false, false);
     };
     let Ok(parsed) = syn::parse_file(&src) else {
-        findings.push(Finding::error("SR-T-NAMES", format!("failed to parse parent module `{parent_rel}` while checking `mod tests;`"), "fix Rust syntax errors in the parent module").with_file(parent_rel));
+        findings.push(Finding::error("SR-T-NAMES", format!("failed to parse parent module `{}` while checking `mod {};`", req.parent_rel, req.target_mod), "fix Rust syntax errors in the parent module").with_file(req.parent_rel));
         return (false, false);
     };
 
@@ -103,22 +175,63 @@ fn inspect_parent_module_file(
     let mut has_inline = false;
     for item in &parsed.items {
         if let Item::Macro(item_macro) = item {
-            has_inline |= macro_declares_tests_mod(&item_macro.mac.tokens);
+            has_inline |= macro_declares_mod(&item_macro.mac.tokens, req.target_mod);
             continue;
         }
         let Item::Mod(item_mod) = item else {
             continue;
         };
-        if item_mod.ident != "tests" {
+        if item_mod.ident != req.target_mod {
             continue;
         }
-        if item_mod.content.is_none() && has_only_exact_cfg_test(&item_mod.attrs) {
+        let attrs_ok = if req.require_cfg_test {
+            has_only_exact_cfg_test(&item_mod.attrs)
+        } else {
+            !has_path_or_cfg_attr(&item_mod.attrs)
+        };
+        if item_mod.content.is_none() && attrs_ok {
             has_external = true;
         } else {
             has_inline = true;
         }
     }
     (has_external, has_inline)
+}
+
+fn has_path_or_cfg_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let Some(seg) = attr.path().segments.last() else {
+            return false;
+        };
+        matches!(seg.ident.to_string().as_str(), "path" | "cfg" | "cfg_attr")
+    })
+}
+
+fn macro_declares_mod(root_tokens: &TokenStream, target_mod: &str) -> bool {
+    let mut stack = vec![root_tokens.clone()];
+    while let Some(stream) = stack.pop() {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        if trees_declare_mod(&trees, target_mod, &mut stack) {
+            return true;
+        }
+    }
+    false
+}
+
+fn trees_declare_mod(trees: &[TokenTree], target_mod: &str, stack: &mut Vec<TokenStream>) -> bool {
+    for (idx, tree) in trees.iter().enumerate() {
+        if let TokenTree::Group(group) = tree {
+            stack.push(group.stream());
+            continue;
+        }
+        if let TokenTree::Ident(ident) = tree
+            && ident == "mod"
+            && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Ident(name)) if name == target_mod)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_only_exact_cfg_test(attrs: &[syn::Attribute]) -> bool {
@@ -135,36 +248,6 @@ fn has_only_exact_cfg_test(attrs: &[syn::Attribute]) -> bool {
         return false;
     }
     syn::parse2::<syn::Ident>(list.tokens.clone()).is_ok_and(|pred| pred == "test")
-}
-
-fn macro_declares_tests_mod(tokens: &TokenStream) -> bool {
-    let mut stack = vec![tokens.clone()];
-    while let Some(stream) = stack.pop() {
-        let trees: Vec<TokenTree> = stream.into_iter().collect();
-        if stream_trees_declare_tests_mod(&trees, &mut stack) {
-            return true;
-        }
-    }
-    false
-}
-
-fn stream_trees_declare_tests_mod(trees: &[TokenTree], stack: &mut Vec<TokenStream>) -> bool {
-    for (idx, tree) in trees.iter().enumerate() {
-        match tree {
-            TokenTree::Group(group) => stack.push(group.stream()),
-            TokenTree::Ident(ident)
-                if ident == "mod"
-                    && matches!(
-                        trees.get(idx.saturating_add(1)),
-                        Some(TokenTree::Ident(name)) if name == "tests"
-                    ) =>
-            {
-                return true;
-            }
-            TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -200,6 +283,32 @@ mod tests {
 
         let mut files = BTreeMap::new();
         files.insert(String::from("crates/app/src/tests.rs"), String::from("00"));
+        let lock_doc = LockFile {
+            schema: 1,
+            strict_check_version: String::from("0.1.0"),
+            locked_at: String::from("2026-12-25"),
+            review: String::from("review/2026-12-25-001.json"),
+            files,
+            tests: crate::config::LockedTests::default(),
+            scenarios: crate::config::LockedScenarios::default(),
+        };
+        let mut findings = Vec::new();
+        verify_locked_test_modules(root, &lock_doc, &mut findings);
+        assert!(findings.iter().any(|finding| finding.rule == "SR-T-NAMES"));
+    }
+
+    #[test]
+    fn r2_s4_01_nested_test_mod_ancestor_detachment_caught() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/app/src/sub")).expect("mkdir");
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").expect("root");
+        fs::write(root.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").expect("app");
+        fs::write(root.join("crates/app/src/lib.rs"), "#[cfg(test)]\nmod sub { pub mod tests {} }\n").expect("lib");
+        fs::write(root.join("crates/app/src/sub/mod.rs"), "#[cfg(test)]\nmod tests;\n").expect("sub");
+        fs::write(root.join("crates/app/src/sub/tests.rs"), "#[test]\nfn sr_001() {}\n").expect("tests");
+        let mut files = BTreeMap::new();
+        files.insert(String::from("crates/app/src/sub/tests.rs"), String::from("00"));
         let lock_doc = LockFile {
             schema: 1,
             strict_check_version: String::from("0.1.0"),

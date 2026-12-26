@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use proc_macro2::Span;
 use syn::visit::{self, Visit};
 use syn::{Attribute, UseTree};
 
@@ -10,14 +10,14 @@ use crate::config::{AssuranceTier, StrictRustConfig};
 use crate::output::Finding;
 use crate::scanner::span_pos;
 
+use super::pure_core_macros::{collect_non_test_includes, scan_macro_tokens};
 use super::pure_core_manifest::{
     FORBIDDEN_IO_MACROS, FORBIDDEN_RENAME_NAMESPACES, ManifestScanCtx, PureCoreMember,
     build_workspace_catalog, check_extern_crate_name, check_member_manifest, check_normalized_path,
-    collect_non_test_includes, emit_pure_core_alias_error, has_exact_cfg_test, item_attrs,
-    matches_forbidden_path,
+    emit_pure_core_alias_error, has_exact_cfg_test, item_attrs, matches_forbidden_path,
 };
 use super::shared::{
-    display_rel_path, insert_canon, read_colon_path, resolve_included_file, syn_path_normalized,
+    display_rel_path, ident_unraw, insert_canon, resolve_included_file, syn_path_normalized,
 };
 
 struct PureCoreSourceState<'a> {
@@ -138,11 +138,7 @@ fn scan_pure_core_rs_file(state: &mut PureCoreSourceState<'_>, path: &Path) {
     };
 
     for inc in collect_non_test_includes(&syntax) {
-        if let Some(resolved) = resolve_included_file(state.root, path, &inc)
-            && insert_canon(&mut state.visited, &resolved)
-        {
-            state.queue.push_back(resolved);
-        }
+        enqueue_resolved_include(state, path, &rel_file, &inc);
     }
 
     let mut visitor = PureCoreAstVisitor {
@@ -152,8 +148,48 @@ fn scan_pure_core_rs_file(state: &mut PureCoreSourceState<'_>, path: &Path) {
     visitor.visit_file(&syntax);
 }
 
+fn enqueue_resolved_include(
+    state: &mut PureCoreSourceState<'_>,
+    source_path: &Path,
+    rel_file: &str,
+    inc: &super::shared::IncludeRef,
+) {
+    let Some(resolved) = resolve_included_file(state.root, source_path, inc) else {
+        state.findings.push(
+            Finding::error(
+                "SR-C-PURE-CORE",
+                format!(
+                    "unresolved non-test module or include target `{}` in pure-core crate",
+                    inc.rel_path.display()
+                ),
+                "ensure every non-`#[cfg(test)]` `mod`/`#[path]`/`include!` target exists inside the workspace",
+            )
+            .with_file(rel_file.to_owned()),
+        );
+        return;
+    };
+    if insert_canon(&mut state.visited, &resolved) {
+        state.queue.push_back(resolved);
+    }
+}
+
 impl<'ast> Visit<'ast> for PureCoreAstVisitor<'_> {
-    fn visit_attribute(&mut self, _node: &'ast Attribute) {}
+    fn visit_attribute(&mut self, node: &'ast Attribute) {
+        if let syn::Meta::List(list) = &node.meta {
+            let attr_path = syn_path_normalized(&list.path);
+            if attr_path == "cfg_attr" {
+                scan_cfg_attr_list(self, list);
+                return;
+            }
+            let is_cfg_test =
+                attr_path == "cfg" && has_exact_cfg_test(std::slice::from_ref(node));
+            if !is_cfg_test {
+                scan_macro_tokens(self.rel_file, &list.tokens, self.findings);
+            }
+        } else if let syn::Meta::NameValue(nv) = &node.meta {
+            visit::visit_meta_name_value(self, nv);
+        }
+    }
 
     fn visit_item(&mut self, item: &'ast syn::Item) {
         if has_exact_cfg_test(item_attrs(item)) {
@@ -204,7 +240,7 @@ impl<'ast> Visit<'ast> for PureCoreAstVisitor<'_> {
         }
         check_extern_crate_name(
             self.rel_file,
-            &node.ident.to_string(),
+            &ident_unraw(&node.ident),
             node.ident.span(),
             self.findings,
         );
@@ -222,7 +258,7 @@ impl<'ast> Visit<'ast> for PureCoreAstVisitor<'_> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if let Some(last) = node.path.segments.last().map(|seg| seg.ident.to_string())
+        if let Some(last) = node.path.segments.last().map(|seg| ident_unraw(&seg.ident))
             && FORBIDDEN_IO_MACROS.contains(&last.as_str())
         {
             let (line, col) = span_pos(node.path.segments.first().map_or_else(Span::call_site, |seg| seg.ident.span()));
@@ -243,6 +279,44 @@ impl<'ast> Visit<'ast> for PureCoreAstVisitor<'_> {
 
 type UseSegment = (String, Span);
 type UseStackItem<'a> = (&'a UseTree, Vec<UseSegment>);
+
+fn scan_cfg_attr_list(visitor: &mut PureCoreAstVisitor<'_>, root_list: &syn::MetaList) {
+    let mut stack = vec![root_list.tokens.clone()];
+    while let Some(tokens) = stack.pop() {
+        let Ok(metas) = syn::parse::Parser::parse2(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            tokens.clone(),
+        ) else {
+            scan_macro_tokens(visitor.rel_file, &tokens, visitor.findings);
+            continue;
+        };
+        for meta in metas {
+            scan_cfg_attr_meta(visitor, meta, &mut stack);
+        }
+    }
+}
+
+fn scan_cfg_attr_meta(
+    visitor: &mut PureCoreAstVisitor<'_>,
+    meta: syn::Meta,
+    stack: &mut Vec<proc_macro2::TokenStream>,
+) {
+    match meta {
+        syn::Meta::List(inner) => {
+            if syn_path_normalized(&inner.path) == "cfg_attr" {
+                stack.push(inner.tokens);
+            } else {
+                scan_macro_tokens(visitor.rel_file, &inner.tokens, visitor.findings);
+            }
+        }
+        syn::Meta::NameValue(nv) => {
+            visit::visit_meta_name_value(visitor, &nv);
+        }
+        syn::Meta::Path(path) => {
+            visitor.visit_path(&path);
+        }
+    }
+}
 
 struct UseTreeWalkCtx<'a> {
     rel_file: &'a str,
@@ -268,7 +342,7 @@ fn step_use_tree_item<'a>(
 ) {
     match tree {
         UseTree::Path(path_node) => {
-            prefix.push((path_node.ident.to_string(), path_node.ident.span()));
+            prefix.push((ident_unraw(&path_node.ident), path_node.ident.span()));
             ctx.stack.push((&path_node.tree, prefix));
         }
         UseTree::Group(group) => {
@@ -277,12 +351,13 @@ fn step_use_tree_item<'a>(
             }
         }
         UseTree::Name(name_node) => {
-            prefix.push((name_node.ident.to_string(), name_node.ident.span()));
+            prefix.push((ident_unraw(&name_node.ident), name_node.ident.span()));
             check_use_rename_segments(ctx.rel_file, &prefix, name_node.ident.span(), ctx.findings);
         }
         UseTree::Rename(rename_node) => {
-            if rename_node.ident != "self" || prefix.is_empty() {
-                prefix.push((rename_node.ident.to_string(), rename_node.ident.span()));
+            let ident_name = ident_unraw(&rename_node.ident);
+            if ident_name != "self" || prefix.is_empty() {
+                prefix.push((ident_name, rename_node.ident.span()));
             }
             check_use_rename_segments(
                 ctx.rel_file,
@@ -320,198 +395,29 @@ fn check_use_rename_segments(
         check_normalized_path(rel_file, &joined, span, findings);
     } else if FORBIDDEN_RENAME_NAMESPACES.contains(&joined.as_str()) {
         emit_pure_core_alias_error(rel_file, span, &joined, findings);
-    }
-}
-
-struct MacroChunkCtx<'a> {
-    rel_file: &'a str,
-    stack: Vec<(TokenStream, Vec<String>)>,
-    findings: &'a mut Vec<Finding>,
-}
-
-fn scan_macro_tokens(rel_file: &str, root_stream: &TokenStream, findings: &mut Vec<Finding>) {
-    let mut ctx = MacroChunkCtx {
-        rel_file,
-        stack: vec![(root_stream.clone(), Vec::new())],
-        findings,
-    };
-    while let Some((stream, prefix)) = ctx.stack.pop() {
-        scan_macro_stream_chunk(&mut ctx, &stream, &prefix);
-    }
-}
-
-fn scan_macro_stream_chunk(
-    ctx: &mut MacroChunkCtx<'_>,
-    stream: &TokenStream,
-    prefix: &[String],
-) {
-    let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
-    let mut pos: usize = 0;
-    while let Some(tree) = trees.get(pos) {
-        if let Some(next_pos) = try_scan_macro_extern_crate(ctx, &trees, pos) {
-            pos = next_pos;
-            continue;
-        }
-        if let Some(next_pos) = try_scan_macro_path(ctx, &trees, pos, prefix) {
-            pos = next_pos;
-            continue;
-        }
-        if let TokenTree::Group(group) = tree {
-            ctx.stack.push((group.stream(), Vec::new()));
-        }
-        pos = pos.saturating_add(1);
-    }
-}
-
-fn try_scan_macro_extern_crate(
-    ctx: &mut MacroChunkCtx<'_>,
-    trees: &[TokenTree],
-    pos: usize,
-) -> Option<usize> {
-    let (
-        Some(TokenTree::Ident(ext_kw)),
-        Some(TokenTree::Ident(crate_kw)),
-        Some(TokenTree::Ident(crate_ident)),
-    ) = (
-        trees.get(pos),
-        trees.get(pos.saturating_add(1)),
-        trees.get(pos.saturating_add(2)),
-    )
-    else {
-        return None;
-    };
-    if ext_kw != "extern" || crate_kw != "crate" {
-        return None;
-    }
-    check_extern_crate_name(
-        ctx.rel_file,
-        &crate_ident.to_string(),
-        crate_ident.span(),
-        ctx.findings,
-    );
-    Some(pos.saturating_add(3))
-}
-
-fn try_scan_macro_path(
-    ctx: &mut MacroChunkCtx<'_>,
-    trees: &[TokenTree],
-    pos: usize,
-    prefix: &[String],
-) -> Option<usize> {
-    if !matches!(trees.get(pos), Some(TokenTree::Ident(_))) {
-        return None;
-    }
-    let (mut segs, span, next_pos) = read_colon_path(trees, pos)?;
-    let mut full = prefix.to_vec();
-    if segs.as_slice() != ["self"] || full.is_empty() {
-        full.append(&mut segs);
-    }
-    let joined = full.join("::");
-    if matches_forbidden_path(&joined).is_some() {
-        check_normalized_path(ctx.rel_file, &joined, span, ctx.findings);
-    } else if FORBIDDEN_RENAME_NAMESPACES.contains(&joined.as_str())
-        && (is_followed_by_as_ident(trees, next_pos) || is_followed_by_dollar_splice(trees, next_pos))
-    {
-        emit_pure_core_alias_error(ctx.rel_file, span, &joined, ctx.findings);
-    }
-    check_macro_io_or_directive(ctx, &joined, span, trees, next_pos);
-    if let Some(group_stream) = trailing_brace_group(trees, next_pos) {
-        ctx.stack.push((group_stream, full));
-        return Some(next_pos.saturating_add(3));
-    }
-    Some(next_pos)
-}
-
-fn check_macro_io_or_directive(
-    ctx: &mut MacroChunkCtx<'_>,
-    joined: &str,
-    span: Span,
-    trees: &[TokenTree],
-    next_pos: usize,
-) {
-    if FORBIDDEN_IO_MACROS.contains(&joined)
-        && matches!(trees.get(next_pos), Some(TokenTree::Punct(bang)) if bang.as_char() == '!')
-    {
+    } else if is_forbidden_io_macro_use(segments) {
         let (line, col) = span_pos(span);
-        ctx.findings.push(
+        findings.push(
             Finding::error(
                 "SR-C-PURE-CORE",
-                format!("forbidden I/O or file-embedding macro `{joined}!` inside macro in pure-core crate"),
-                "remove stdio/embed macros from pure-core crates",
+                format!("importing or aliasing forbidden I/O/embed macro `{joined}` in pure-core crate"),
+                "remove stdio/env/embed macro imports from pure-core crates",
             )
-            .with_file(ctx.rel_file.to_owned())
-            .with_span(line, col),
-        );
-    }
-    if (joined == "include" || joined == "path")
-        && matches!(trees.get(next_pos), Some(TokenTree::Punct(punct)) if punct.as_char() == '!' || punct.as_char() == '=')
-    {
-        let (line, col) = span_pos(span);
-        ctx.findings.push(
-            Finding::error(
-                "SR-C-PURE-CORE",
-                format!("macro-generated `{joined}` directive is forbidden in pure-core crate"),
-                "declare modules and includes directly at top level without macros",
-            )
-            .with_file(ctx.rel_file.to_owned())
-            .with_span(line, col),
-        );
-    }
-    if joined == "mod"
-        && matches!(trees.get(next_pos), Some(TokenTree::Ident(_)))
-        && matches!(trees.get(next_pos.saturating_add(1)), Some(TokenTree::Punct(semi)) if semi.as_char() == ';')
-    {
-        let (line, col) = span_pos(span);
-        ctx.findings.push(
-            Finding::error(
-                "SR-C-PURE-CORE",
-                "macro-generated external `mod <name>;` declaration is forbidden in pure-core crate",
-                "declare modules directly at top level without macros",
-            )
-            .with_file(ctx.rel_file.to_owned())
+            .with_file(rel_file.to_owned())
             .with_span(line, col),
         );
     }
 }
 
-fn is_followed_by_dollar_splice(trees: &[TokenTree], pos: usize) -> bool {
-    matches!(
-        (
-            trees.get(pos),
-            trees.get(pos.saturating_add(1)),
-            trees.get(pos.saturating_add(2)),
-        ),
-        (
-            Some(TokenTree::Punct(p1)),
-            Some(TokenTree::Punct(p2)),
-            Some(TokenTree::Punct(dollar)),
-        ) if p1.as_char() == ':' && p2.as_char() == ':' && dollar.as_char() == '$'
-    )
-}
-
-fn is_followed_by_as_ident(trees: &[TokenTree], pos: usize) -> bool {
-    matches!(
-        (trees.get(pos), trees.get(pos.saturating_add(1))),
-        (Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(_))) if kw == "as"
-    )
-}
-
-fn trailing_brace_group(trees: &[TokenTree], pos: usize) -> Option<TokenStream> {
-    let (
-        Some(TokenTree::Punct(p1)),
-        Some(TokenTree::Punct(p2)),
-        Some(TokenTree::Group(group)),
-    ) = (
-        trees.get(pos),
-        trees.get(pos.saturating_add(1)),
-        trees.get(pos.saturating_add(2)),
-    )
-    else {
-        return None;
+fn is_forbidden_io_macro_use(segments: &[(String, Span)]) -> bool {
+    let Some((last, _)) = segments.last() else {
+        return false;
     };
-    if p1.as_char() == ':' && p2.as_char() == ':' && group.delimiter() == Delimiter::Brace {
-        Some(group.stream())
-    } else {
-        None
+    if !FORBIDDEN_IO_MACROS.contains(&last.as_str()) {
+        return false;
     }
+    let Some((first, _)) = segments.first() else {
+        return false;
+    };
+    segments.len() == 1 || matches!(first.as_str(), "std" | "core" | "alloc" | "std_shims")
 }

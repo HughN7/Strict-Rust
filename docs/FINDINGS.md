@@ -224,3 +224,30 @@ All Stage 0 verification gates passed on Windows MSVC (`--offline`, VS2022 `vcva
 
 
 
+
+## Round 2 Adversarial Audit & Remediation (32 confirmed findings)
+All 32 confirmed Round 2 findings across all 4 surfaces (at `3e3f4e3`) were remediated, covered by regression tests (`audit_round2_s1.rs`, `audit_round2_b.rs`, `audit_round2_c.rs`, `audit_round3_c.rs`, `audit_round2_s4.rs`, `verify_mods.rs`, `hook_fuzz.rs`), and brought to **Topdown `0 blocking, 0 advisory`**.
+- **Surface 1 (`R2-S1-01`..`04`, 1 Crit / 3 High):**
+  - `R2-S1-01` (`hook_policy/shell.rs`): fixed `\"` quote-desync bypass of redirect/metachar/comment filtering.
+  - `R2-S1-02` (`adapters/claude_settings.rs`, `template/.claude/{builder,verifier,reviewer}.settings.json`): added `|Bash` matcher to Claude `PreToolUse` settings and re-locked `template/strict-rust.lock`.
+  - `R2-S1-03` (`hook_policy/shell.rs`): blocked arbitrary `rustc`/`clippy-driver` passthrough flags after `--` (`-o`, `--out-dir`, `@*`) and `--target-dir`/`--manifest-path`.
+  - `R2-S1-04` (`container.rs`): added `snapshot_review_entries` + `enforce_review_isolation` to delete any newly created sibling-pattern review file inside `:rw` `review/` and exit `1`.
+- **Surface 2 (`R2-S2-01`..`08`, 6 High / 2 Med):**
+  - `R2-S2-01` (`hardened/mod.rs`): checked all duplicate `Cargo.lock` entries instead of `find_map`.
+  - `R2-S2-02` (`hardened/no_panic.rs`, `no_panic_ast.rs`): built `LibOnly` targets with `--release --lib` (no `cfg(test)`), handled inner `#[cfg]`/`cfg!(test)`, and rejected unmonomorphized generics.
+  - `R2-S2-03` (`hardened/no_panic_ast.rs`): validated `.package.*`, `.build-override`, `inherits = "dev"/"test"`, and `.cargo/config*` profiles & `rustflags`.
+  - `R2-S2-04` (`hardened/no_panic_ast.rs`): added `mod no_panic` / `use ... as no_panic` shadowing checks and scoped imports.
+  - `R2-S2-05` (`hardened/bolero_ast.rs`): caught inner `#[cfg]`/`#[cfg_attr]` in harness bodies, `use ... as bolero`, aliased `macro_rules!`, unrelated `.for_each`/`.run`, early `return`, `Duration::ZERO`, `1 - 1`, and `if 1 == 2`.
+  - `R2-S2-06` (`hardened/bolero.rs`): discovered target roots via `cargo metadata --offline --no-deps --format-version 1` instead of uncompiled `src/tests.rs`.
+  - `R2-S2-07` (`hardened/mod.rs`, `no_panic.rs`): returned `"fail"` for `no_panic_status` in `--ci` error cases and reused `proof::display_rel_path` to strip Windows `\\?\` prefixes.
+  - `R2-S2-08` (`strict-hook-fuzz/tests/hook_fuzz.rs`): escaped generated JSON without adding `serde_json`, fixed Antigravity key mismatch, and added shell denial assertions (`\n`, `sh -c`, `perl -e`, `python3 -Ic`, `--output=`, `\`).
+- **Surface 3 (`R2-S3-01`..`15`, 3 Crit / 7 High / 3 Med / 2 Low):**
+  - `R2-S3-01`..`03` (`proof/anti_cheat*.rs`): caught compound `#[cfg(...not(kani)...)]` / `#[cfg_attr(not(kani), ...)]`, scanned attrs on `Expr`/`Stmt::Expr`/`MatchArm`/`FieldValue`, and registered `impl` methods and trait default methods (banning `impl` parameter-assuming helpers and `pub` trait defaults while keeping private uncalled `#[cfg(kani)]` trait defaults checked on call/method-call args for `c08`).
+  - `R2-S3-04`..`08` (`proof/pure_core*.rs`, `shared.rs`): added `mod_dir_stack` for nested/inline `#[path]`, unrawed identifiers (`r#...`), blocked `env!`/`option_env!` and renamed I/O macros, caught `use std::*;`/`use std::{*};` and isolated macro args, parsed `#[cfg_attr(...)]` nested metas in `visit_attribute` (preserving `#[cfg_attr(all(), path = "...")]` location reporting while scanning nested values), and failed closed on missing/unreadable `Cargo.lock` and `_` vs `-` mismatches.
+  - `R2-S3-09`..`15` (`proof/anti_cheat*.rs`, `anti_cheat_contradict.rs`, `anti_cheat_eval.rs`, `pure_core_deps.rs`, `verus.rs`): closed `HelperTable`, `&mut`/`&raw mut`/`ref mut`/`use kani::any` shadowing, iterative `eval_const_bool`/`eval_lit_int` (no recursion or `depth >= 32` bail-out, `!=`/`!(cmp)`/casts/two-var contradictions/`* 0`/`& 0`), `#[verifier(external)]`/`verus! { axiom fn }`, Verus exit-0 `summary_count == 0`, `FORBIDDEN_*` (`std::sync`) / version-aware BFS, standalone `scan_anti_cheat` parse fail-closed, `--crate-type=lib`, and `[[example]]`/`[[bench]]`.
+- **Surface 4 (`R2-S4-01`..`05`, 4 High / 1 Med):**
+  - `R2-S4-01` (`verify_mods.rs`): verified full ancestor module chain for nested `src/**/tests.rs` (not just immediate parent).
+  - `R2-S4-02` (`scanner/macros.rs`): rejected dynamic `#[path = $p]` inside macros.
+  - `R2-S4-03` (`mutants_diff.rs`, `scanner/mod.rs`): stopped hardcoding `src/**`/`src/`, supporting custom `[lib]`/`[[bin]]`/`#[path]` outside `src/`.
+  - `R2-S4-04` (`config.rs`, `lock.rs`, `verify_lock.rs`, `policy/mod.rs`): caught symlinked workspace member dirs and added multi-level `ensure_no_symlink_components` checks.
+  - `R2-S4-05` (`scanner/mod.rs`, `scanner/attrs.rs`): respected `#[path = "..."]` on inline `mod`.

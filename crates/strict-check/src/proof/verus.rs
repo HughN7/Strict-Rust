@@ -4,18 +4,19 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use crate::config::{StrictRustConfig, normalize_rel_path};
+use crate::config::StrictRustConfig;
 use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 
+use super::shared::display_rel_path;
 use super::{
-    ProofRunOutcome, combine_output, missing_tool_finding, resolve_core_member_dirs,
-    truncate_snippet, unique_core_crates,
+    ProofRunOutcome, combine_output, missing_tool_finding, truncate_snippet, unique_core_crates,
 };
 
 struct VerusEntry {
     crate_name: String,
     rel_path: String,
+    is_lib: bool,
 }
 
 pub(super) fn run_verus_backend(
@@ -41,15 +42,12 @@ pub(super) fn run_verus_backend(
     }
 
     let core_crates = unique_core_crates(&config.proof.core_crates);
-    let mut entries = resolve_verus_entry_targets(root, &core_crates, env);
-    if entries.is_empty() {
-        entries = collect_fallback_entry_paths(root, &core_crates);
-    }
+    let entries = resolve_verus_entry_targets(root, &core_crates, env, &mut findings);
     if entries.is_empty() {
         findings.push(Finding::error(
             "SR-C-PROOF-FAIL",
             "could not resolve any safe lib/bin entry targets for `[proof].core_crates`",
-            "ensure each pure-core crate has `src/lib.rs` or `src/main.rs` inside the workspace",
+            "ensure each pure-core crate has valid lib/bin targets inside the workspace",
         ));
         return ProofRunOutcome {
             backend: "verus",
@@ -118,6 +116,7 @@ fn resolve_verus_entry_targets(
     root: &Path,
     core_crates: &[&str],
     env: &ScrubbedEnv,
+    findings: &mut Vec<Finding>,
 ) -> Vec<VerusEntry> {
     let core_set: BTreeSet<&str> = core_crates.iter().copied().collect();
     let mut map: BTreeMap<(String, String), VerusEntry> = BTreeMap::new();
@@ -126,11 +125,35 @@ fn resolve_verus_entry_targets(
         .args(["metadata", "--no-deps", "--format-version", "1"]);
     env.apply_to_command(&mut cmd);
 
-    if let Ok(output) = cmd.output()
-        && output.status.success()
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-        && let Some(packages) = val.get("packages").and_then(serde_json::Value::as_array)
-    {
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            findings.push(Finding::error(
+                "SR-C-PROOF-FAIL",
+                format!("failed to invoke `cargo metadata` for Verus target discovery: {err}"),
+                "ensure `cargo` is installed and workspace manifests are valid",
+            ));
+            return Vec::new();
+        }
+    };
+    if !output.status.success() {
+        let snippet = truncate_snippet(&combine_output(&output.stdout, &output.stderr));
+        findings.push(Finding::error(
+            "SR-C-PROOF-FAIL",
+            format!("`cargo metadata --no-deps` failed for Verus target discovery: {snippet}"),
+            "fix workspace manifest errors before running Verus",
+        ));
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        findings.push(Finding::error(
+            "SR-C-PROOF-FAIL",
+            "could not parse `cargo metadata --no-deps` JSON output for Verus",
+            "ensure `cargo metadata` outputs valid JSON",
+        ));
+        return Vec::new();
+    };
+    if let Some(packages) = val.get("packages").and_then(serde_json::Value::as_array) {
         for pkg in packages {
             collect_pkg_entry_paths(root, pkg, &core_set, &mut map);
         }
@@ -154,69 +177,42 @@ fn collect_pkg_entry_paths(
         return;
     };
     for target in targets {
-        if !target_is_entry_kind(target) {
-            continue;
-        }
-        let Some(raw_rel) = target
-            .get("src_path")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|src| normalize_rel_path(root, Path::new(src)))
-        else {
+        let Some(is_lib) = target_entry_is_lib(target) else {
             continue;
         };
+        let Some(src_str) = target.get("src_path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let raw_rel = display_rel_path(root, Path::new(src_str));
         if let Some(rel) = sanitize_verus_entry_rel(root, &raw_rel) {
             entries.insert(
                 (name.to_owned(), rel.clone()),
                 VerusEntry {
                     crate_name: name.to_owned(),
                     rel_path: rel,
+                    is_lib,
                 },
             );
         }
     }
 }
 
-fn target_is_entry_kind(target: &serde_json::Value) -> bool {
-    target
-        .get("kind")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|kinds| {
-            kinds
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(|kind_name| {
-                    matches!(
-                        kind_name,
-                        "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin"
-                    )
-                })
-        })
-}
-
-fn collect_fallback_entry_paths(root: &Path, core_crates: &[&str]) -> Vec<VerusEntry> {
-    let core_set: BTreeSet<&str> = core_crates.iter().copied().collect();
-    let mut entries = BTreeMap::new();
-    let members = resolve_core_member_dirs(root, &core_set);
-    for (crate_name, dir) in members {
-        for candidate in [dir.join("src/lib.rs"), dir.join("src/main.rs")] {
-            let Some(rel) = candidate
-                .is_file()
-                .then(|| normalize_rel_path(root, &candidate))
-                .flatten()
-                .and_then(|raw| sanitize_verus_entry_rel(root, &raw))
-            else {
-                continue;
-            };
-            entries.insert(
-                (crate_name.clone(), rel.clone()),
-                VerusEntry {
-                    crate_name: crate_name.clone(),
-                    rel_path: rel,
-                },
-            );
+fn target_entry_is_lib(target: &serde_json::Value) -> Option<bool> {
+    let kinds = target.get("kind").and_then(serde_json::Value::as_array)?;
+    let mut is_lib = false;
+    let mut is_entry = false;
+    for kind_name in kinds.iter().filter_map(serde_json::Value::as_str) {
+        if matches!(
+            kind_name,
+            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+        ) {
+            is_lib = true;
+            is_entry = true;
+        } else if kind_name == "bin" {
+            is_entry = true;
         }
     }
-    entries.into_values().collect()
+    is_entry.then_some(is_lib)
 }
 
 fn sanitize_verus_entry_rel(root: &Path, rel: &str) -> Option<String> {
@@ -252,7 +248,11 @@ fn run_verus_on_entry(
 ) -> (usize, bool) {
     let cli_arg = format!("./{}", entry.rel_path);
     let mut cmd = Command::new("verus");
-    cmd.current_dir(root).arg("--").arg(&cli_arg);
+    cmd.current_dir(root);
+    if entry.is_lib {
+        cmd.arg("--crate-type=lib");
+    }
+    cmd.arg("--").arg(&cli_arg);
     env.apply_to_command(&mut cmd);
 
     let output = match cmd.output() {
@@ -267,13 +267,13 @@ fn run_verus_on_entry(
         }
     };
 
-    // Parse ONLY stdout with line-anchored summary check; reject duplicate summaries.
+    // Parse ONLY stdout with line-anchored summary check; require exactly one summary.
     let stdout_text = String::from_utf8_lossy(&output.stdout);
     let (verified, errors, summary_count) = parse_verus_stdout_results(&stdout_text);
-    if summary_count > 1 {
+    if summary_count != 1 {
         findings.push(Finding::error(
             "SR-C-PROOF-FAIL",
-            format!("`verus -- {cli_arg}` emitted {summary_count} conflicting `verification results::` lines on stdout"),
+            format!("`verus -- {cli_arg}` emitted {summary_count} `verification results::` lines on stdout (expected exactly 1)"),
             "ensure Verus stdout contains exactly one `verification results::` summary",
         ));
         return (0, true);

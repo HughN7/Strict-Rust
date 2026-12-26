@@ -11,8 +11,18 @@ use crate::scanner::span_pos;
 
 #[derive(Debug, Clone)]
 pub(super) struct IncludeRef {
+    pub mod_subdir: PathBuf,
     pub rel_path: PathBuf,
+    pub alt_rel_path: Option<PathBuf>,
     pub is_mod_path: bool,
+}
+
+struct ResolveRelReq<'a> {
+    root: &'a Path,
+    source_path: &'a Path,
+    mod_subdir: &'a Path,
+    rel_path: &'a Path,
+    is_mod_path: bool,
 }
 
 pub(super) fn resolve_included_file(
@@ -20,15 +30,43 @@ pub(super) fn resolve_included_file(
     source_path: &Path,
     inc: &IncludeRef,
 ) -> Option<PathBuf> {
-    let parent = source_path.parent()?;
-    let direct = parent.join(&inc.rel_path);
-    let candidate = if !inc.is_mod_path || direct.exists() {
+    let req = ResolveRelReq {
+        root,
+        source_path,
+        mod_subdir: &inc.mod_subdir,
+        rel_path: &inc.rel_path,
+        is_mod_path: inc.is_mod_path,
+    };
+    if let Some(found) = try_resolve_rel(&req) {
+        return Some(found);
+    }
+    let alt = inc.alt_rel_path.as_ref()?;
+    let alt_req = ResolveRelReq {
+        root,
+        source_path,
+        mod_subdir: &inc.mod_subdir,
+        rel_path: alt,
+        is_mod_path: inc.is_mod_path,
+    };
+    try_resolve_rel(&alt_req)
+}
+
+fn try_resolve_rel(req: &ResolveRelReq<'_>) -> Option<PathBuf> {
+    let parent = req.source_path.parent()?;
+    let base = if req.mod_subdir.as_os_str().is_empty() {
+        parent.to_path_buf()
+    } else {
+        parent.join(req.mod_subdir)
+    };
+    let direct = base.join(req.rel_path);
+    let candidate = if !req.is_mod_path || direct.exists() {
         direct
-    } else if let Some(stem) = source_path.file_stem().and_then(|name| name.to_str())
+    } else if req.mod_subdir.as_os_str().is_empty()
+        && let Some(stem) = req.source_path.file_stem().and_then(|name| name.to_str())
         && !matches!(stem, "lib" | "main" | "mod")
-        && parent.join(stem).join(&inc.rel_path).exists()
+        && parent.join(stem).join(req.rel_path).exists()
     {
-        parent.join(stem).join(&inc.rel_path)
+        parent.join(stem).join(req.rel_path)
     } else {
         direct
     };
@@ -36,7 +74,7 @@ pub(super) fn resolve_included_file(
     if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return None;
     }
-    let canon_root = fs::canonicalize(root).ok()?;
+    let canon_root = fs::canonicalize(req.root).ok()?;
     let canon_cand = fs::canonicalize(&candidate).ok()?;
     if !canon_cand.is_file() {
         return None;
@@ -51,7 +89,7 @@ pub(super) fn resolve_included_file(
     }
 }
 
-pub(super) fn display_rel_path(root: &Path, path: &Path) -> String {
+pub(crate) fn display_rel_path(root: &Path, path: &Path) -> String {
     if let Some(rel) = normalize_rel_path(root, path) {
         return rel;
     }
@@ -81,6 +119,49 @@ fn strip_normalized_root_prefix(canon_root: &Path, path: &Path) -> Option<String
     };
     let slashes = stripped.replace('\\', "/");
     slashes.get(prefix.len()..).map(str::to_owned)
+}
+
+pub(super) fn cfg_tokens_forbid_proof_skip(root_tokens: &TokenStream) -> bool {
+    let mut stack = vec![(root_tokens.clone(), false)];
+    while let Some((stream, under_not)) = stack.pop() {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        if cfg_trees_have_forbidden(&trees, under_not, &mut stack) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cfg_trees_have_forbidden(
+    trees: &[TokenTree],
+    under_not: bool,
+    stack: &mut Vec<(TokenStream, bool)>,
+) -> bool {
+    let mut pos: usize = 0;
+    while let Some(tree) = trees.get(pos) {
+        if let TokenTree::Group(group) = tree {
+            stack.push((group.stream(), under_not));
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        let TokenTree::Ident(ident) = tree else {
+            pos = pos.saturating_add(1);
+            continue;
+        };
+        let name = ident_unraw(ident);
+        if under_not && (name == "kani" || name == "verus_keep_ghost") {
+            return true;
+        }
+        if let Some(TokenTree::Group(group)) = trees.get(pos.saturating_add(1))
+            && matches!(name.as_str(), "not" | "all" | "any")
+        {
+            stack.push((group.stream(), under_not || name == "not"));
+            pos = pos.saturating_add(2);
+            continue;
+        }
+        pos = pos.saturating_add(1);
+    }
+    false
 }
 
 pub(super) fn extract_attr_mod_paths(attrs: &[Attribute]) -> Vec<PathBuf> {
@@ -200,7 +281,7 @@ fn step_expr_pair<'a>(
 pub(super) fn syn_path_normalized(path: &syn::Path) -> String {
     path.segments
         .iter()
-        .map(|seg| seg.ident.to_string())
+        .map(|seg| ident_unraw(&seg.ident))
         .collect::<Vec<_>>()
         .join("::")
 }
@@ -295,7 +376,7 @@ pub(super) fn read_colon_path(
         return None;
     };
     let span = first.span();
-    let mut segments = vec![first.to_string()];
+    let mut segments = vec![ident_unraw(first)];
     let mut pos = start.saturating_add(1);
     while let (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)), Some(TokenTree::Ident(next))) = (
         trees.get(pos),
@@ -305,10 +386,18 @@ pub(super) fn read_colon_path(
         if p1.as_char() != ':' || p2.as_char() != ':' {
             break;
         }
-        segments.push(next.to_string());
+        segments.push(ident_unraw(next));
         pos = pos.saturating_add(3);
     }
     Some((segments, span, pos))
+}
+
+pub(super) fn ident_unraw(ident: &proc_macro2::Ident) -> String {
+    let raw = ident.to_string();
+    match raw.strip_prefix("r#") {
+        Some(stripped) => stripped.to_owned(),
+        None => raw,
+    }
 }
 
 pub(super) fn is_forbidden_cheat_attr(normalized: &str) -> bool {

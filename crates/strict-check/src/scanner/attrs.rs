@@ -222,6 +222,42 @@ fn extract_concat_literals(tokens: &TokenStream) -> Result<String, &'static str>
     Ok(out)
 }
 
+pub(super) fn is_non_src_rs_path(rel: &str) -> bool {
+    rel.starts_with("tests/")
+        || rel.contains("/tests/")
+        || rel == "tests.rs"
+        || rel.ends_with("/tests.rs")
+        || rel.starts_with("benches/")
+        || rel.contains("/benches/")
+        || rel.starts_with("examples/")
+        || rel.contains("/examples/")
+        || rel == "build.rs"
+        || rel.ends_with("/build.rs")
+}
+
+pub(super) fn resolve_inline_mod_dir(scanner: &mut FileScanner<'_>, node: &syn::ItemMod) -> String {
+    let mut pushed_dir = node.ident.to_string();
+    for attr in &node.attrs {
+        let is_cfg_path = matches!(&attr.meta, Meta::List(list) if list.path.is_ident("cfg_attr") && list.tokens.to_string().contains("path"));
+        if is_cfg_path {
+            scanner.emit(
+                "SR-S-PARSE",
+                attr.bracket_token.span.open(),
+                "`#[cfg_attr(..., path = ...)]` on inline `mod` is forbidden",
+                "remove conditional `#[path]` from inline module blocks",
+            );
+        }
+        if let Meta::NameValue(nv) = &attr.meta
+            && nv.path.is_ident("path")
+            && let syn::Expr::Lit(expr_lit) = &nv.value
+            && let Lit::Str(lit_str) = &expr_lit.lit
+        {
+            pushed_dir = lit_str.value();
+        }
+    }
+    pushed_dir
+}
+
 fn append_lit_to_string(lit: &Lit, out: &mut String) -> Result<(), &'static str> {
     match lit {
         Lit::Str(lit_str) => out.push_str(&lit_str.value()),

@@ -11,7 +11,7 @@ use super::anti_cheat_eval::{
     has_trivial_self_comparison, is_constant_or_vacuous, is_kani_any_expr, member_to_string,
     unwrap_pat_wrappers,
 };
-use super::shared::{emit_cheat, syn_path_normalized, unwrap_expr_wrappers};
+use super::shared::{emit_cheat, ident_unraw, syn_path_normalized, unwrap_expr_wrappers};
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct ScopeState {
@@ -76,7 +76,7 @@ fn step_kani_any_use_tree<'a>(
 ) {
     match tree {
         UseTree::Path(path_node) => {
-            prefix.push(path_node.ident.to_string());
+            prefix.push(ident_unraw(&path_node.ident));
             stack.push((&path_node.tree, prefix));
         }
         UseTree::Group(group) => {
@@ -85,13 +85,13 @@ fn step_kani_any_use_tree<'a>(
             }
         }
         UseTree::Name(name_node) => {
-            if is_kani_any_use_leaf(&prefix, &name_node.ident.to_string()) {
+            if is_kani_any_use_leaf(&prefix, &ident_unraw(&name_node.ident)) {
                 aliases.insert(String::from("any"));
             }
         }
         UseTree::Rename(rename_node) => {
-            let alias = rename_node.rename.to_string();
-            if is_kani_any_use_leaf(&prefix, &rename_node.ident.to_string()) && alias != "_" {
+            let alias = ident_unraw(&rename_node.rename);
+            if is_kani_any_use_leaf(&prefix, &ident_unraw(&rename_node.ident)) && alias != "_" {
                 aliases.insert(alias);
             }
         }
@@ -161,8 +161,15 @@ pub(super) fn bind_local_pat(
     root_pat: &Pat,
     root_init: Option<&Expr>,
     scope: &mut ScopeState,
-    kani_any_aliases: &BTreeSet<String>,
+    kani_any_aliases: &mut BTreeSet<String>,
 ) {
+    if pat_has_ref_mut(root_pat)
+        && let Some(init_expr) = root_init
+    {
+        for ident in collect_expr_idents(init_expr) {
+            clear_var_and_fields(&ident, scope);
+        }
+    }
     let mut stack = vec![(root_pat, root_init)];
     while let Some((pat, init)) = stack.pop() {
         let inner_pat = unwrap_pat_wrappers(pat);
@@ -172,13 +179,33 @@ pub(super) fn bind_local_pat(
             continue;
         }
         if let Pat::Ident(pat_ident) = inner_pat {
-            let name = pat_ident.ident.to_string();
+            let name = ident_unraw(&pat_ident.ident);
+            kani_any_aliases.remove(&name);
             scope.local_declared.insert(name.clone());
             apply_ident_place(&name, inner_init, scope, kani_any_aliases);
             continue;
         }
         bind_non_ident_pat(inner_pat, inner_init, scope, kani_any_aliases);
     }
+}
+
+fn pat_has_ref_mut(pat: &Pat) -> bool {
+    struct RefMutFinder {
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for RefMutFinder {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if node.by_ref.is_some() && node.mutability.is_some() {
+                self.found = true;
+            }
+            visit::visit_pat_ident(self, node);
+        }
+    }
+
+    let mut finder = RefMutFinder { found: false };
+    finder.visit_pat(pat);
+    finder.found
 }
 
 pub(super) fn apply_assign_target(
@@ -309,10 +336,11 @@ fn bind_non_ident_pat(
     pat: &Pat,
     init: Option<&Expr>,
     scope: &mut ScopeState,
-    kani_any_aliases: &BTreeSet<String>,
+    kani_any_aliases: &mut BTreeSet<String>,
 ) {
     let has_call = init.is_some_and(|expr| expr_has_non_kani_call(expr, kani_any_aliases));
     for name in collect_pat_idents(pat) {
+        kani_any_aliases.remove(&name);
         scope.local_declared.insert(name.clone());
         clear_var_and_fields(&name, scope);
         if has_call {
@@ -328,7 +356,7 @@ pub(super) fn collect_pat_idents(pat: &Pat) -> Vec<String> {
 
     impl<'ast> Visit<'ast> for PatCollector {
         fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
-            self.names.push(node.ident.to_string());
+            self.names.push(ident_unraw(&node.ident));
             visit::visit_pat_ident(self, node);
         }
     }
@@ -358,7 +386,7 @@ fn single_ident_path(expr: &Expr) -> Option<String> {
     ep.path
         .segments
         .first()
-        .map(|seg| seg.ident.to_string())
+        .map(|seg| ident_unraw(&seg.ident))
 }
 
 fn invalidate_target_idents(
@@ -441,7 +469,7 @@ fn step_place_value<'a>(
     }
 }
 
-fn clear_var_and_fields(prefix: &str, scope: &mut ScopeState) {
+pub(super) fn clear_var_and_fields(prefix: &str, scope: &mut ScopeState) {
     let dot_prefix = format!("{prefix}.");
     scope
         .symbolic_vars

@@ -73,7 +73,7 @@ pub fn scan_workspace(root: &Path, waivers: &[Waiver], today_ymd: &str) -> Vec<F
             Err(_) => path.clone(),
         };
         let rel = display_rel_path(ctx.root, &ctx.canonical_root, &path);
-        let is_in_src = rel.starts_with("src/") || rel.contains("/src/");
+        let is_in_src = !attrs::is_non_src_rs_path(&rel);
         if ctx.visited.insert(key) {
             ctx.queue.push_back(ScanQueueItem {
                 path,
@@ -342,7 +342,8 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
             attrs::check_meta_tree(self, attr.meta.clone(), is_inner);
         }
         if let Some((_, items)) = &node.content {
-            self.mod_dir_stack.push(node.ident.to_string());
+            let pushed_dir = attrs::resolve_inline_mod_dir(self, node);
+            self.mod_dir_stack.push(pushed_dir);
             for item in items {
                 self.visit_item(item);
             }

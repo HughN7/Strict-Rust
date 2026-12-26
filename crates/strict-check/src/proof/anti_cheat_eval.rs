@@ -1,23 +1,28 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use syn::visit::{self, Visit};
 use syn::{BinOp, Expr, Lit, Pat, UnOp};
 
-use super::shared::{expr_structurally_equal, syn_path_normalized, unwrap_expr_wrappers};
+use super::anti_cheat_contradict::has_contradiction;
+use super::shared::{
+    expr_structurally_equal, ident_unraw, syn_path_normalized, unwrap_expr_wrappers,
+};
 
 pub(super) fn is_constant_or_vacuous(expr: &Expr) -> bool {
     let inner = unwrap_expr_wrappers(expr);
-    if contains_disallowed_subexpr(inner)
-        || eval_const_bool(inner, 0).is_some()
-        || is_literal_only_expr(inner)
-    {
+    if contains_disallowed_subexpr(inner) || is_literal_only_expr(inner) {
+        return true;
+    }
+    if !matches!(eval_const_bool(inner, 0), EvalBool::Unknown) {
         return true;
     }
     let Expr::Binary(bin) = inner else {
         return false;
     };
     if matches!(bin.op, BinOp::And(_)) {
-        return has_false_conjunct(inner) || has_single_var_contradiction(inner);
+        let mut conjuncts = Vec::new();
+        collect_conjuncts(inner, &mut conjuncts);
+        return has_false_conjunct(&conjuncts) || has_contradiction(&conjuncts);
     }
     if matches!(bin.op, BinOp::Or(_)) {
         return has_vacuous_disjunct(inner);
@@ -58,7 +63,7 @@ pub(super) fn collect_expr_idents(expr: &Expr) -> BTreeSet<String> {
                 && node.path.segments.len() == 1
                 && let Some(seg) = node.path.segments.first()
             {
-                self.names.insert(seg.ident.to_string());
+                self.names.insert(ident_unraw(&seg.ident));
             }
             visit::visit_expr_path(self, node);
         }
@@ -141,7 +146,7 @@ fn is_kani_any_path(ep: &syn::ExprPath, kani_any_aliases: &BTreeSet<String>) -> 
             .path
             .segments
             .first()
-            .is_some_and(|seg| kani_any_aliases.contains(&seg.ident.to_string()))
+            .is_some_and(|seg| kani_any_aliases.contains(&ident_unraw(&seg.ident)))
 }
 
 pub(super) fn unwrap_pat_wrappers(mut pat: &Pat) -> &Pat {
@@ -158,19 +163,24 @@ pub(super) fn unwrap_pat_wrappers(mut pat: &Pat) -> &Pat {
     }
 }
 
-fn has_false_conjunct(root: &Expr) -> bool {
-    let mut conjuncts = Vec::new();
-    collect_conjuncts(root, &mut conjuncts);
-    conjuncts
-        .into_iter()
-        .any(|expr| eval_const_bool(expr, 0) == Some(false))
+fn has_false_conjunct(conjuncts: &[&Expr]) -> bool {
+    conjuncts.iter().any(|expr| {
+        matches!(
+            eval_const_bool(expr, 0),
+            EvalBool::Known(false) | EvalBool::DepthExceeded
+        )
+    })
 }
 
 fn has_vacuous_disjunct(root: &Expr) -> bool {
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
         let inner = unwrap_expr_wrappers(current);
-        if eval_const_bool(inner, 0) == Some(true) || has_trivial_self_comparison(inner) {
+        if matches!(
+            eval_const_bool(inner, 0),
+            EvalBool::Known(true) | EvalBool::DepthExceeded
+        ) || has_trivial_self_comparison(inner)
+        {
             return true;
         }
         if let Expr::Binary(bin) = inner
@@ -181,145 +191,6 @@ fn has_vacuous_disjunct(root: &Expr) -> bool {
         }
     }
     false
-}
-
-fn has_single_var_contradiction(root: &Expr) -> bool {
-    let mut conjuncts = Vec::new();
-    collect_conjuncts(root, &mut conjuncts);
-    let mut bounds: BTreeMap<String, VarBounds> = BTreeMap::new();
-    let mut bool_pos: BTreeSet<String> = BTreeSet::new();
-    let mut bool_neg: BTreeSet<String> = BTreeSet::new();
-
-    for expr in conjuncts {
-        if record_bool_polarity(expr, &mut bool_pos, &mut bool_neg) {
-            return true;
-        }
-        if let Some(cmp) = normalize_var_int_cmp(expr)
-            && apply_int_bound(cmp, &mut bounds)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[derive(Default)]
-struct VarBounds {
-    min_inclusive: Option<i128>,
-    max_inclusive: Option<i128>,
-    eq_val: Option<i128>,
-}
-
-fn record_bool_polarity(
-    expr: &Expr,
-    pos: &mut BTreeSet<String>,
-    neg: &mut BTreeSet<String>,
-) -> bool {
-    let inner = unwrap_expr_wrappers(expr);
-    if let Expr::Unary(un) = inner
-        && matches!(un.op, UnOp::Not(_))
-        && let Some(name) = simple_var_name(&un.expr)
-    {
-        neg.insert(name.clone());
-        return pos.contains(&name);
-    }
-    if let Some(name) = simple_var_name(inner) {
-        pos.insert(name.clone());
-        return neg.contains(&name);
-    }
-    false
-}
-
-fn apply_int_bound(
-    (var, op, val): (String, CmpKind, i128),
-    bounds: &mut BTreeMap<String, VarBounds>,
-) -> bool {
-    let slot = bounds.entry(var).or_default();
-    match op {
-        CmpKind::Eq => {
-            if slot.eq_val.is_some_and(|prev| prev != val) {
-                return true;
-            }
-            slot.eq_val = Some(val);
-            slot.min_inclusive = Some(slot.min_inclusive.map_or(val, |prev| prev.max(val)));
-            slot.max_inclusive = Some(slot.max_inclusive.map_or(val, |prev| prev.min(val)));
-        }
-        CmpKind::Gt => {
-            let bound = val.saturating_add(1);
-            slot.min_inclusive = Some(slot.min_inclusive.map_or(bound, |prev| prev.max(bound)));
-        }
-        CmpKind::Ge => {
-            slot.min_inclusive = Some(slot.min_inclusive.map_or(val, |prev| prev.max(val)));
-        }
-        CmpKind::Lt => {
-            let bound = val.saturating_sub(1);
-            slot.max_inclusive = Some(slot.max_inclusive.map_or(bound, |prev| prev.min(bound)));
-        }
-        CmpKind::Le => {
-            slot.max_inclusive = Some(slot.max_inclusive.map_or(val, |prev| prev.min(val)));
-        }
-    }
-    matches!((slot.min_inclusive, slot.max_inclusive), (Some(lo), Some(hi)) if lo > hi)
-}
-
-#[derive(Clone, Copy)]
-enum CmpKind {
-    Eq,
-    Gt,
-    Ge,
-    Lt,
-    Le,
-}
-
-fn normalize_var_int_cmp(expr: &Expr) -> Option<(String, CmpKind, i128)> {
-    let Expr::Binary(bin) = unwrap_expr_wrappers(expr) else {
-        return None;
-    };
-    let (var, val, flip) = if let (Some(name), Some(num)) =
-        (simple_var_name(&bin.left), eval_lit_int(&bin.right, 0))
-    {
-        (name, num, false)
-    } else if let (Some(num), Some(name)) =
-        (eval_lit_int(&bin.left, 0), simple_var_name(&bin.right))
-    {
-        (name, num, true)
-    } else {
-        return None;
-    };
-    let kind = match (bin.op, flip) {
-        (BinOp::Eq(_), _) => CmpKind::Eq,
-        (BinOp::Gt(_), false) | (BinOp::Lt(_), true) => CmpKind::Gt,
-        (BinOp::Ge(_), false) | (BinOp::Le(_), true) => CmpKind::Ge,
-        (BinOp::Lt(_), false) | (BinOp::Gt(_), true) => CmpKind::Lt,
-        (BinOp::Le(_), false) | (BinOp::Ge(_), true) => CmpKind::Le,
-        _ => return None,
-    };
-    Some((var, kind, val))
-}
-
-fn simple_var_name(expr: &Expr) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut cur = unwrap_expr_wrappers(expr);
-    while let Expr::Field(field) = cur {
-        parts.push(match &field.member {
-            syn::Member::Named(ident) => ident.to_string(),
-            syn::Member::Unnamed(idx) => idx.index.to_string(),
-        });
-        cur = unwrap_expr_wrappers(&field.base);
-    }
-    let Expr::Path(ep) = cur else {
-        return None;
-    };
-    if ep.qself.is_some() || ep.path.leading_colon.is_some() || ep.path.segments.len() != 1 {
-        return None;
-    }
-    let root = ep.path.segments.first()?.ident.to_string();
-    if parts.is_empty() {
-        return Some(root);
-    }
-    parts.push(root);
-    parts.reverse();
-    Some(parts.join("."))
 }
 
 pub(super) fn collect_expr_field_chain(field: &syn::ExprField) -> Option<String> {
@@ -335,7 +206,7 @@ pub(super) fn collect_expr_field_chain(field: &syn::ExprField) -> Option<String>
     if ep.qself.is_some() || ep.path.leading_colon.is_some() || ep.path.segments.len() != 1 {
         return None;
     }
-    let root = ep.path.segments.first()?.ident.to_string();
+    let root = ident_unraw(&ep.path.segments.first()?.ident);
     parts.push(root);
     parts.reverse();
     Some(parts.join("."))
@@ -343,7 +214,7 @@ pub(super) fn collect_expr_field_chain(field: &syn::ExprField) -> Option<String>
 
 pub(super) fn member_to_string(member: &syn::Member) -> String {
     match member {
-        syn::Member::Named(ident) => ident.to_string(),
+        syn::Member::Named(ident) => ident_unraw(ident),
         syn::Member::Unnamed(idx) => idx.index.to_string(),
     }
 }
@@ -431,76 +302,216 @@ fn is_literal_only_expr(root: &Expr) -> bool {
     true
 }
 
-fn eval_const_bool(root: &Expr, depth: usize) -> Option<bool> {
-    if depth >= 32 {
-        return None;
+enum EvalBool {
+    Known(bool),
+    Unknown,
+    DepthExceeded,
+}
+
+pub(super) enum EvalInt {
+    Known(i128),
+    Unknown,
+    DepthExceeded,
+}
+
+enum BoolOp<'a> {
+    Eval(&'a Expr, usize),
+    Not,
+    And,
+    Or,
+}
+
+enum IntOp<'a> {
+    Eval(&'a Expr, usize),
+    Neg,
+    Bin(BinOp),
+}
+
+fn eval_const_bool(root: &Expr, _initial_depth: usize) -> EvalBool {
+    let mut work = vec![BoolOp::Eval(root, 0)];
+    let mut vals: Vec<EvalBool> = Vec::new();
+    while let Some(step) = work.pop() {
+        let BoolOp::Eval(expr, depth) = step else {
+            apply_bool_op(step, &mut vals);
+            continue;
+        };
+        if depth >= 32 {
+            return EvalBool::DepthExceeded;
+        }
+        push_bool_eval(expr, depth.saturating_add(1), &mut work, &mut vals);
     }
-    let next = depth.saturating_add(1);
-    let inner = unwrap_expr_wrappers(root);
+    vals.pop().unwrap_or(EvalBool::Unknown)
+}
+
+fn apply_bool_op(step: BoolOp<'_>, vals: &mut Vec<EvalBool>) {
+    if matches!(step, BoolOp::Not) {
+        let top = vals.pop().unwrap_or(EvalBool::Unknown);
+        vals.push(match top {
+            EvalBool::Known(flag) => EvalBool::Known(!flag),
+            EvalBool::DepthExceeded => EvalBool::DepthExceeded,
+            EvalBool::Unknown => EvalBool::Unknown,
+        });
+        return;
+    }
+    let right = vals.pop().unwrap_or(EvalBool::Unknown);
+    let left = vals.pop().unwrap_or(EvalBool::Unknown);
+    let is_and = matches!(step, BoolOp::And);
+    vals.push(combine_bool_pair(is_and, left, right));
+}
+
+fn push_bool_eval<'a>(
+    expr: &'a Expr,
+    next_depth: usize,
+    work: &mut Vec<BoolOp<'a>>,
+    vals: &mut Vec<EvalBool>,
+) {
+    let inner = unwrap_expr_wrappers(expr);
     if let Expr::Lit(expr_lit) = inner
         && let Lit::Bool(bool_lit) = &expr_lit.lit
     {
-        return Some(bool_lit.value);
+        vals.push(EvalBool::Known(bool_lit.value));
+        return;
     }
     if let Expr::Unary(un) = inner
         && matches!(un.op, UnOp::Not(_))
     {
-        return eval_const_bool(&un.expr, next).map(|val| !val);
+        work.push(BoolOp::Not);
+        work.push(BoolOp::Eval(&un.expr, next_depth));
+        return;
     }
     let Expr::Binary(bin) = inner else {
-        return None;
+        vals.push(EvalBool::Unknown);
+        return;
     };
     if matches!(bin.op, BinOp::And(_)) {
-        return Some(eval_const_bool(&bin.left, next)? && eval_const_bool(&bin.right, next)?);
-    }
-    if matches!(bin.op, BinOp::Or(_)) {
-        return Some(eval_const_bool(&bin.left, next)? || eval_const_bool(&bin.right, next)?);
-    }
-    if matches!(
+        work.push(BoolOp::And);
+        work.push(BoolOp::Eval(&bin.right, next_depth));
+        work.push(BoolOp::Eval(&bin.left, next_depth));
+    } else if matches!(bin.op, BinOp::Or(_)) {
+        work.push(BoolOp::Or);
+        work.push(BoolOp::Eval(&bin.right, next_depth));
+        work.push(BoolOp::Eval(&bin.left, next_depth));
+    } else if matches!(
         bin.op,
         BinOp::Eq(_) | BinOp::Ne(_) | BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_)
     ) {
-        return Some(compare_i128(
-            bin.op,
-            eval_lit_int(&bin.left, next)?,
-            eval_lit_int(&bin.right, next)?,
-        ));
+        vals.push(match (eval_lit_int(&bin.left, 0), eval_lit_int(&bin.right, 0)) {
+            (EvalInt::DepthExceeded, _) | (_, EvalInt::DepthExceeded) => EvalBool::DepthExceeded,
+            (EvalInt::Known(lv), EvalInt::Known(rv)) => EvalBool::Known(compare_i128(bin.op, lv, rv)),
+            _ => EvalBool::Unknown,
+        });
+    } else {
+        vals.push(EvalBool::Unknown);
     }
-    None
 }
 
-fn eval_lit_int(expr: &Expr, depth: usize) -> Option<i128> {
-    if depth >= 32 {
-        return None;
+fn combine_bool_pair(is_and: bool, left: EvalBool, right: EvalBool) -> EvalBool {
+    match (left, right) {
+        (EvalBool::DepthExceeded, _) | (_, EvalBool::DepthExceeded) => EvalBool::DepthExceeded,
+        (EvalBool::Known(lv), EvalBool::Known(rv)) => {
+            EvalBool::Known(if is_and { lv && rv } else { lv || rv })
+        }
+        _ => EvalBool::Unknown,
     }
-    let next = depth.saturating_add(1);
+}
+
+pub(super) fn eval_lit_int(root: &Expr, _initial_depth: usize) -> EvalInt {
+    let mut work = vec![IntOp::Eval(root, 0)];
+    let mut vals: Vec<EvalInt> = Vec::new();
+    while let Some(step) = work.pop() {
+        let IntOp::Eval(expr, depth) = step else {
+            apply_int_step(step, &mut vals);
+            continue;
+        };
+        if depth >= 32 {
+            return EvalInt::DepthExceeded;
+        }
+        push_int_eval(expr, depth.saturating_add(1), &mut work, &mut vals);
+    }
+    vals.pop().unwrap_or(EvalInt::Unknown)
+}
+
+fn apply_int_step(step: IntOp<'_>, vals: &mut Vec<EvalInt>) {
+    if matches!(step, IntOp::Neg) {
+        apply_int_neg(vals);
+        return;
+    }
+    let IntOp::Bin(op) = step else {
+        return;
+    };
+    let right_val = vals.pop().unwrap_or(EvalInt::Unknown);
+    let left_val = vals.pop().unwrap_or(EvalInt::Unknown);
+    if matches!(left_val, EvalInt::DepthExceeded) || matches!(right_val, EvalInt::DepthExceeded) {
+        vals.push(EvalInt::DepthExceeded);
+        return;
+    }
+    if matches!(op, BinOp::Mul(_) | BinOp::BitAnd(_))
+        && (matches!(left_val, EvalInt::Known(0)) || matches!(right_val, EvalInt::Known(0)))
+    {
+        vals.push(EvalInt::Known(0));
+        return;
+    }
+    let (EvalInt::Known(left), EvalInt::Known(right)) = (left_val, right_val) else {
+        vals.push(EvalInt::Unknown);
+        return;
+    };
+    vals.push(eval_int_binop(op, left, right).map_or(EvalInt::Unknown, EvalInt::Known));
+}
+
+fn apply_int_neg(vals: &mut Vec<EvalInt>) {
+    let top = vals.pop().unwrap_or(EvalInt::Unknown);
+    vals.push(match top {
+        EvalInt::Known(val) => val.checked_neg().map_or(EvalInt::Unknown, EvalInt::Known),
+        EvalInt::DepthExceeded => EvalInt::DepthExceeded,
+        EvalInt::Unknown => EvalInt::Unknown,
+    });
+}
+
+fn push_int_eval<'a>(
+    expr: &'a Expr,
+    next_depth: usize,
+    work: &mut Vec<IntOp<'a>>,
+    vals: &mut Vec<EvalInt>,
+) {
     let inner = unwrap_expr_wrappers(expr);
     if let Expr::Lit(expr_lit) = inner
         && let Lit::Int(int_lit) = &expr_lit.lit
     {
-        return int_lit.base10_parse::<i128>().ok();
+        vals.push(
+            int_lit
+                .base10_parse::<i128>()
+                .map_or(EvalInt::Unknown, EvalInt::Known),
+        );
+        return;
     }
     if let Expr::Unary(un) = inner
         && matches!(un.op, UnOp::Neg(_))
     {
-        return eval_lit_int(&un.expr, next).and_then(i128::checked_neg);
+        work.push(IntOp::Neg);
+        work.push(IntOp::Eval(&un.expr, next_depth));
+        return;
     }
     let Expr::Binary(bin) = inner else {
-        return None;
+        vals.push(EvalInt::Unknown);
+        return;
     };
-    let left = eval_lit_int(&bin.left, next)?;
-    let right = eval_lit_int(&bin.right, next)?;
-    if matches!(bin.op, BinOp::Add(_)) {
+    work.push(IntOp::Bin(bin.op));
+    work.push(IntOp::Eval(&bin.right, next_depth));
+    work.push(IntOp::Eval(&bin.left, next_depth));
+}
+
+fn eval_int_binop(op: BinOp, left: i128, right: i128) -> Option<i128> {
+    if matches!(op, BinOp::Add(_)) {
         left.checked_add(right)
-    } else if matches!(bin.op, BinOp::Sub(_)) {
+    } else if matches!(op, BinOp::Sub(_)) {
         left.checked_sub(right)
-    } else if matches!(bin.op, BinOp::Mul(_)) {
+    } else if matches!(op, BinOp::Mul(_)) {
         left.checked_mul(right)
-    } else if matches!(bin.op, BinOp::BitAnd(_)) {
+    } else if matches!(op, BinOp::BitAnd(_)) {
         Some(left & right)
-    } else if matches!(bin.op, BinOp::BitOr(_)) {
+    } else if matches!(op, BinOp::BitOr(_)) {
         Some(left | right)
-    } else if matches!(bin.op, BinOp::BitXor(_)) {
+    } else if matches!(op, BinOp::BitXor(_)) {
         Some(left ^ right)
     } else {
         None

@@ -120,7 +120,7 @@ fn contradiction_checks() {
         "UFCS call to `DummyTrait::admit`",
         "external_body",
         "assume_specification",
-        "cfg(not(kani))",
+        "cfg(...not(kani)...)",
         "pub_helper_assume",
         "uncalled_helper_assume",
         "macro",

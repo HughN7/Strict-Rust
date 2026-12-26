@@ -185,6 +185,13 @@ fn scan_macro_attr_arg(
         scanner.emit("SR-S-MUTANTS-SKIP", ident.span(), "`mutants::skip` passed to macro in src/ is forbidden", "remove mutants::skip from macro arguments");
         return Some(4);
     }
+    if ident == "path"
+        && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Punct(punct)) if punct.as_char() == '=')
+        && !matches!(trees.get(idx.saturating_add(2)), Some(TokenTree::Literal(_)))
+    {
+        scanner.emit("SR-S-PARSE", ident.span(), "dynamic `#[path = ...]` inside macro is forbidden", "replace dynamic path attribute with a static string literal path");
+        return Some(2);
+    }
     if ident == "doc"
         && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Punct(punct)) if punct.as_char() == '=')
         && matches!(trees.get(idx.saturating_add(2)), Some(TokenTree::Ident(rhs)) if rhs == "include_str" || rhs == "concat")

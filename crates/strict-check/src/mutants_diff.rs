@@ -74,13 +74,22 @@ fn build_member_src_pathspecs(root: &Path) -> Vec<String> {
             continue;
         };
         if rel.is_empty() {
-            specs.push(String::from("src/**"));
-            specs.push(String::from(":!src/**/tests.rs"));
-            specs.push(String::from(":!src/**/tests/**"));
+            specs.push(String::from("*.rs"));
+            specs.push(String::from("**/*.rs"));
+            specs.push(String::from(":!tests/**"));
+            specs.push(String::from(":!**/tests.rs"));
+            specs.push(String::from(":!**/tests/**"));
+            specs.push(String::from(":!benches/**"));
+            specs.push(String::from(":!examples/**"));
+            specs.push(String::from(":!build.rs"));
         } else {
-            specs.push(format!("{rel}/src/**"));
-            specs.push(format!(":!{rel}/src/**/tests.rs"));
-            specs.push(format!(":!{rel}/src/**/tests/**"));
+            specs.push(format!("{rel}/**/*.rs"));
+            specs.push(format!(":!{rel}/tests/**"));
+            specs.push(format!(":!{rel}/**/tests.rs"));
+            specs.push(format!(":!{rel}/**/tests/**"));
+            specs.push(format!(":!{rel}/benches/**"));
+            specs.push(format!(":!{rel}/examples/**"));
+            specs.push(format!(":!{rel}/build.rs"));
         }
     }
     if specs.is_empty() {
@@ -99,10 +108,16 @@ fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String,
         .map(|entry| entry.replace('\\', "/"))
         .collect();
     let test_excludes = lock::build_globset(&[
-        String::from("**/src/**/tests.rs"),
-        String::from("**/src/**/tests/**"),
-        String::from("src/**/tests.rs"),
-        String::from("src/**/tests/**"),
+        String::from("**/tests.rs"),
+        String::from("**/tests/**"),
+        String::from("tests.rs"),
+        String::from("tests/**"),
+        String::from("**/benches/**"),
+        String::from("benches/**"),
+        String::from("**/examples/**"),
+        String::from("examples/**"),
+        String::from("**/build.rs"),
+        String::from("build.rs"),
     ])
     .map_err(|err| format!("failed to build test exclude globs: {err}"))?;
     let members = discover_workspace_members(root)
@@ -116,9 +131,8 @@ fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String,
         out: &mut rel_paths,
     };
     for member in members {
-        let src_dir = member.join("src");
-        if src_dir.is_dir() {
-            collect_untracked_rs_in_dir(&src_dir, &mut scan_ctx);
+        if member.is_dir() {
+            collect_untracked_rs_in_dir(&member, &mut scan_ctx);
         }
     }
 

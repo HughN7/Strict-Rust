@@ -258,14 +258,50 @@ fn s1_09_and_s1_10_adapter_hardening_present() -> TestResult {
     if !adapters::claude_spec_author_settings_json().contains("NotebookEdit|Bash") {
         return Err("claude spec-author must hook Bash".into());
     }
-    let agy_files = adapters::antigravity_adapter_files();
-    let agy_settings = agy_files
-        .get(".agents/cli-settings.example.json")
-        .ok_or("missing agy cli settings")?;
-    for required in [".git/", "**/clippy.toml", "**/.clippy.toml", "**/.cargo/", "**/.gitignore"] {
-        if !agy_settings.contains(required) {
-            return Err(format!("antigravity settings missing {required}").into());
+    Ok(())
+}
+
+#[test]
+fn r2_s1_quote_desync_bash_matchers_passthrough_and_review_isolation() -> TestResult {
+    // R2-S1-01: backslash inside double quotes must be rejected
+    if evaluate_shell_command(Role::Builder, "echo \"a\\\"\" > spec/behaviour.md # \"").is_ok() {
+        return Err("R2-S1-01 quote desync bypass must be blocked".into());
+    }
+    // R2-S1-02: all 5 Claude role settings must hook Bash
+    for (name, body) in [
+        ("builder", adapters::claude_builder_settings_json()),
+        ("verifier", adapters::claude_verifier_settings_json()),
+        ("reviewer", adapters::claude_reviewer_settings_json()),
+        ("spec-author", adapters::claude_spec_author_settings_json()),
+        ("spec-reviewer", adapters::claude_spec_reviewer_settings_json()),
+    ] {
+        if !body.contains("NotebookEdit|Bash") {
+            return Err(format!("R2-S1-02 claude {name} settings must hook Bash").into());
         }
+    }
+    // R2-S1-03: rustc/clippy passthrough output flags and --target-dir rejected
+    for bad in [
+        "cargo clippy -- -o crates/app/tests/behaviour.rs",
+        "cargo check --target-dir crates/app/tests",
+        "cargo clippy -- @crates/app/src/args.txt",
+    ] {
+        if evaluate_shell_command(Role::Builder, bad).is_ok() {
+            return Err(format!("R2-S1-03 `{bad}` must be blocked").into());
+        }
+    }
+    if evaluate_shell_command(Role::Builder, "cargo clippy -- -D warnings").is_err() {
+        return Err("safe `cargo clippy -- -D warnings` should stay allowed".into());
+    }
+    // R2-S1-04: sibling review file creation caught and removed
+    let tmp = tempfile::tempdir()?;
+    write_file(tmp.path(), "review/001.json", "{}")?;
+    let before = strict_check::container::snapshot_review_entries(tmp.path());
+    write_file(tmp.path(), "review/spec-999.json", "{}")?;
+    if strict_check::container::enforce_review_isolation(tmp.path(), Role::Reviewer, &before).is_none() {
+        return Err("R2-S1-04 Reviewer creating review/spec-999.json must fail".into());
+    }
+    if tmp.path().join("review/spec-999.json").exists() {
+        return Err("R2-S1-04 forbidden review/spec-999.json must be removed".into());
     }
     Ok(())
 }

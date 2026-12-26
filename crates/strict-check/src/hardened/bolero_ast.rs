@@ -1,6 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
 
 use proc_macro2::Span;
 use syn::visit::{self, Visit};
@@ -9,7 +7,9 @@ use syn::{Attribute, Expr, UseTree};
 use crate::output::Finding;
 use crate::scanner::span_pos;
 
-use super::path_segments_string;
+use super::{
+    is_const_false_cond, is_zero_duration_expr, is_zero_int_expr, path_segments_string,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct DiscoveredHarness {
@@ -214,18 +214,32 @@ impl<'ast> Visit<'ast> for BoleroAstVisitor<'_> {
         }
     }
 
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if use_tree_aliases_bolero(&node.tree) {
+            self.findings.push(
+                Finding::error(
+                    "SR-H-BOLERO",
+                    "aliasing `bolero` via `use ... as bolero` shadows the `bolero` crate and is forbidden",
+                    "remove the shadowing `as bolero` import",
+                )
+                .with_file(self.rel_file.to_owned()),
+            );
+        }
+        visit::visit_item_use(self, node);
+    }
+
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
         if self.has_bolero_dep
-            && node
-                .ident
-                .as_ref()
-                .is_some_and(|ident| ident == "check" || ident == "test")
+            && let Some(ident) = node.ident.as_ref()
+            && (ident == "check"
+                || ident == "test"
+                || self.imported_macros.contains(&ident.to_string()))
         {
             self.findings.push(
                 Finding::error(
                     "SR-H-BOLERO",
-                    "local `macro_rules! check/test` shadows Bolero harness macros",
-                    "rename the local macro so it does not shadow `bolero::check!` / `bolero::test!`",
+                    "local `macro_rules!` shadows Bolero harness macros",
+                    "rename the local macro so it does not shadow `bolero::check!` / `bolero::test!` or its aliases",
                 )
                 .with_file(self.rel_file.to_owned()),
             );
@@ -240,7 +254,7 @@ impl<'ast> Visit<'ast> for BoleroAstVisitor<'_> {
         let prev_harness = self.current_fn_has_harness;
 
         self.current_fn_blocked = self.mod_blocked_depth > 0 || has_ignore_or_cfg(&node.attrs);
-        self.current_fn_has_runner = block_has_bolero_runner(&node.block);
+        self.current_fn_has_runner = block_has_bolero_runner(&node.block, self.imported_macros);
         self.current_fn_has_harness = false;
         if has_test_attr(&node.attrs) {
             self.current_test_fn = Some(node.sig.ident.to_string());
@@ -291,12 +305,22 @@ fn validate_finished_harness_fn(visitor: &mut BoleroAstVisitor<'_>, block: &syn:
     if !visitor.current_fn_has_harness {
         return;
     }
+    if block_has_inner_cfg(block) {
+        visitor.findings.push(
+            Finding::error(
+                "SR-H-BOLERO",
+                "Bolero harness body contains `#[cfg]` or `#[cfg_attr]` attribute",
+                "remove conditional compilation inside Bolero harness functions",
+            )
+            .with_file(visitor.rel_file.to_owned()),
+        );
+    }
     if block_has_zero_iters_or_if_false(block) {
         visitor.findings.push(
             Finding::error(
                 "SR-H-BOLERO",
-                "Bolero harness disables execution via `with_iterations(0)` or `if false`",
-                "remove `with_iterations(0)` and `if false` guards around Bolero harnesses",
+                "Bolero harness disables execution via zero iterations, zero time, early `return`, or constant-false branch",
+                "remove zero-iteration, zero-time, early return, and dead-branch guards around Bolero harnesses",
             )
             .with_file(visitor.rel_file.to_owned()),
         );
@@ -305,12 +329,45 @@ fn validate_finished_harness_fn(visitor: &mut BoleroAstVisitor<'_>, block: &syn:
         visitor.findings.push(
             Finding::error(
                 "SR-H-BOLERO",
-                "Bolero harness must invoke `.for_each(...)` or `.run(...)`",
-                "chain `.for_each(...)` or `.run(...)` onto `bolero::check!()` / `bolero::test!()`",
+                "Bolero harness must chain `.for_each(...)` or `.run(...)` onto `bolero::check!` / `bolero::test!`",
+                "chain `.for_each(...)` or `.run(...)` directly onto `bolero::check!()` / `bolero::test!()`",
             )
             .with_file(visitor.rel_file.to_owned()),
         );
     }
+}
+
+fn use_tree_aliases_bolero(root: &UseTree) -> bool {
+    let mut stack = vec![root];
+    while let Some(tree) = stack.pop() {
+        match tree {
+            UseTree::Path(node) => stack.push(&node.tree),
+            UseTree::Group(group) => stack.extend(group.items.iter()),
+            UseTree::Rename(node) if node.rename == "bolero" => return true,
+            UseTree::Rename(_) | UseTree::Name(_) | UseTree::Glob(_) => {}
+        }
+    }
+    false
+}
+
+fn block_has_inner_cfg(block: &syn::Block) -> bool {
+    struct CfgFinder {
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for CfgFinder {
+        fn visit_attribute(&mut self, node: &'ast Attribute) {
+            let path = path_segments_string(node.path());
+            if path == "cfg" || path == "cfg_attr" {
+                self.found = true;
+            }
+            visit::visit_attribute(self, node);
+        }
+    }
+
+    let mut finder = CfgFinder { found: false };
+    finder.visit_block(block);
+    finder.found
 }
 
 fn record_bolero_macro_site(visitor: &mut BoleroAstVisitor<'_>, node: &syn::Macro) {
@@ -340,23 +397,45 @@ fn record_bolero_macro_site(visitor: &mut BoleroAstVisitor<'_>, node: &syn::Macr
     });
 }
 
-fn block_has_bolero_runner(block: &syn::Block) -> bool {
-    struct RunnerFinder {
+fn block_has_bolero_runner(block: &syn::Block, imported_macros: &BTreeSet<String>) -> bool {
+    struct RunnerFinder<'a> {
+        imported: &'a BTreeSet<String>,
         found: bool,
     }
 
-    impl<'ast> Visit<'ast> for RunnerFinder {
+    impl<'ast> Visit<'ast> for RunnerFinder<'_> {
         fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-            if matches!(node.method.to_string().as_str(), "for_each" | "run") {
+            if matches!(node.method.to_string().as_str(), "for_each" | "run")
+                && receiver_chains_from_bolero(&node.receiver, self.imported)
+            {
                 self.found = true;
             }
             visit::visit_expr_method_call(self, node);
         }
     }
 
-    let mut finder = RunnerFinder { found: false };
+    let mut finder = RunnerFinder {
+        imported: imported_macros,
+        found: false,
+    };
     finder.visit_block(block);
     finder.found
+}
+
+fn receiver_chains_from_bolero(mut expr: &Expr, imported_macros: &BTreeSet<String>) -> bool {
+    loop {
+        if let Expr::MethodCall(call) = expr {
+            expr = &call.receiver;
+        } else if let Expr::Paren(paren) = expr {
+            expr = &paren.expr;
+        } else if let Expr::Group(group) = expr {
+            expr = &group.expr;
+        } else if let Expr::Macro(mac) = expr {
+            return is_bolero_macro(&mac.mac.path, imported_macros);
+        } else {
+            return false;
+        }
+    }
 }
 
 fn block_has_zero_iters_or_if_false(block: &syn::Block) -> bool {
@@ -367,18 +446,24 @@ fn block_has_zero_iters_or_if_false(block: &syn::Block) -> bool {
     impl<'ast> Visit<'ast> for SabotageFinder {
         fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
             if node.method == "with_iterations"
-                && node.args.first().is_some_and(is_zero_lit_expr)
+                && node.args.first().is_some_and(is_zero_int_expr)
+            {
+                self.found = true;
+            }
+            if node.method == "with_test_time"
+                && node.args.first().is_some_and(is_zero_duration_expr)
             {
                 self.found = true;
             }
             visit::visit_expr_method_call(self, node);
         }
 
+        fn visit_expr_return(&mut self, _node: &'ast syn::ExprReturn) {
+            self.found = true;
+        }
+
         fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-            if matches!(
-                node.cond.as_ref(),
-                Expr::Lit(expr_lit) if matches!(expr_lit.lit, syn::Lit::Bool(ref b_lit) if !b_lit.value)
-            ) {
+            if is_const_false_cond(&node.cond) {
                 self.found = true;
             }
             visit::visit_expr_if(self, node);
@@ -388,14 +473,6 @@ fn block_has_zero_iters_or_if_false(block: &syn::Block) -> bool {
     let mut finder = SabotageFinder { found: false };
     finder.visit_block(block);
     finder.found
-}
-
-fn is_zero_lit_expr(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Lit(expr_lit)
-            if matches!(expr_lit.lit, syn::Lit::Int(ref int_lit) if int_lit.base10_digits() == "0")
-    )
 }
 
 fn has_ignore_or_cfg(attrs: &[Attribute]) -> bool {
@@ -430,74 +507,4 @@ fn is_bolero_macro(path: &syn::Path, imported_macros: &BTreeSet<String>) -> bool
     path.leading_colon.is_none()
         && path.segments.len() == 1
         && imported_macros.contains(&full)
-}
-
-pub(super) fn collect_workspace_bolero_keys(root: &Path) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
-    let Ok(content) = fs::read_to_string(root.join("Cargo.toml")) else {
-        return keys;
-    };
-    let Ok(parsed) = toml::from_str::<toml::Value>(&content) else {
-        return keys;
-    };
-    let Some(ws_deps) = parsed
-        .get("workspace")
-        .and_then(|ws| ws.get("dependencies"))
-        .and_then(toml::Value::as_table)
-    else {
-        return keys;
-    };
-    for (dep_key, spec) in ws_deps {
-        let actual = spec
-            .as_table()
-            .and_then(|tbl| tbl.get("package"))
-            .and_then(toml::Value::as_str)
-            .unwrap_or(dep_key.as_str());
-        if actual == "bolero" {
-            keys.insert(dep_key.clone());
-        }
-    }
-    keys
-}
-
-pub(super) fn bolero_output_proves_execution(stdout: &[u8], stderr: &[u8]) -> bool {
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(stdout),
-        String::from_utf8_lossy(stderr)
-    );
-    let mut total_passed: usize = 0;
-    let mut total_ignored: usize = 0;
-    for line in combined.lines() {
-        let Some(rest) = line.trim().strip_prefix("test result: ok.") else {
-            continue;
-        };
-        let (passed, ignored) = parse_test_result_counts(rest);
-        total_passed = total_passed.saturating_add(passed);
-        total_ignored = total_ignored.saturating_add(ignored);
-    }
-    total_passed >= 1 && total_ignored == 0
-}
-
-fn parse_test_result_counts(rest: &str) -> (usize, usize) {
-    let parts: Vec<&str> = rest
-        .split(|ch: char| ch.is_whitespace() || ch == ';' || ch == '.')
-        .filter(|tok| !tok.is_empty())
-        .collect();
-    let mut passed: usize = 0;
-    let mut ignored: usize = 0;
-    for pair in parts.windows(2) {
-        let (Some(num_str), Some(word)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
-        let Ok(val) = num_str.parse::<usize>() else {
-            continue;
-        };
-        if *word == "passed" {
-            passed = passed.saturating_add(val);
-        } else if *word == "ignored" {
-            ignored = ignored.saturating_add(val);
-        }
-    }
-    (passed, ignored)
 }

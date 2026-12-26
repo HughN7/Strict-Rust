@@ -10,8 +10,8 @@ use crate::scanner::macros::extract_macro_attr_stream;
 
 use super::anti_cheat_assume::{ScopeState, validate_kani_assume_tokens};
 use super::shared::{
-    IncludeRef, emit_cheat, extract_attr_mod_paths, is_forbidden_cheat_attr, read_colon_path,
-    scan_attr_tokens_fallback, syn_path_normalized,
+    IncludeRef, cfg_tokens_forbid_proof_skip, emit_cheat, extract_attr_mod_paths, ident_unraw,
+    is_forbidden_cheat_attr, read_colon_path, scan_attr_tokens_fallback, syn_path_normalized,
 };
 
 pub(super) struct MacroScanCtx<'a> {
@@ -40,7 +40,10 @@ fn step_macro_tree(
     stack: &mut Vec<TokenStream>,
 ) -> usize {
     if let Some((advance, attr_stream, _is_inner)) = extract_macro_attr_stream(trees, pos) {
-        check_macro_attr_stream(ctx.rel_file, &attr_stream, ctx.findings);
+        match syn::parse2::<Meta>(attr_stream.clone()) {
+            Ok(meta) => check_meta_for_cheat(ctx.rel_file, meta, ctx.findings),
+            Err(_) => scan_attr_tokens_fallback(ctx.rel_file, &attr_stream, ctx.findings),
+        }
         return pos.saturating_add(advance);
     }
     if let Some(next_pos) = try_scan_macro_call(ctx, trees, pos, stack) {
@@ -56,10 +59,19 @@ fn step_macro_tree(
 }
 
 fn check_macro_cheat_ident(ctx: &mut MacroScanCtx<'_>, ident: &proc_macro2::Ident) {
-    let name = ident.to_string();
+    let name = ident_unraw(ident);
     if matches!(
         name.as_str(),
-        "admit" | "assume" | "external_body" | "assume_specification"
+        "admit"
+            | "assume"
+            | "external_body"
+            | "assume_specification"
+            | "axiom"
+            | "stub"
+            | "stub_verified"
+            | "unwind"
+            | "should_panic"
+            | "external"
     ) {
         emit_cheat(
             ctx.findings,
@@ -79,7 +91,8 @@ pub(super) fn has_kani_context_attr(attrs: &[Attribute]) -> bool {
         if norm == "cfg"
             && let Meta::List(list) = &attr.meta
         {
-            return syn::parse2::<syn::Ident>(list.tokens.clone()).is_ok_and(|id| id == "kani");
+            return syn::parse2::<syn::Ident>(list.tokens.clone())
+                .is_ok_and(|id| ident_unraw(&id) == "kani");
         }
         false
     })
@@ -87,18 +100,28 @@ pub(super) fn has_kani_context_attr(attrs: &[Attribute]) -> bool {
 
 pub(super) fn collect_all_includes(syntax: &syn::File) -> Vec<IncludeRef> {
     struct Collector {
+        mod_dir_stack: Vec<PathBuf>,
         targets: Vec<IncludeRef>,
     }
 
     impl<'ast> Visit<'ast> for Collector {
         fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            let cur_dir = current_mod_subdir(&self.mod_dir_stack);
             for rel_path in extract_attr_mod_paths(&node.attrs) {
                 self.targets.push(IncludeRef {
+                    mod_subdir: cur_dir.clone(),
                     rel_path,
+                    alt_rel_path: None,
                     is_mod_path: true,
                 });
             }
-            visit::visit_item_mod(self, node);
+            if node.content.is_some() {
+                self.mod_dir_stack.push(PathBuf::from(ident_unraw(&node.ident)));
+                visit::visit_item_mod(self, node);
+                self.mod_dir_stack.pop();
+            } else {
+                visit::visit_item_mod(self, node);
+            }
         }
 
         fn visit_macro(&mut self, node: &'ast syn::Macro) {
@@ -106,11 +129,13 @@ pub(super) fn collect_all_includes(syntax: &syn::File) -> Vec<IncludeRef> {
                 .path
                 .segments
                 .last()
-                .is_some_and(|seg| seg.ident == "include")
+                .is_some_and(|seg| ident_unraw(&seg.ident) == "include")
                 && let Ok(lit) = syn::parse2::<syn::LitStr>(node.tokens.clone())
             {
                 self.targets.push(IncludeRef {
+                    mod_subdir: current_mod_subdir(&self.mod_dir_stack),
                     rel_path: PathBuf::from(lit.value()),
+                    alt_rel_path: None,
                     is_mod_path: false,
                 });
             }
@@ -119,17 +144,25 @@ pub(super) fn collect_all_includes(syntax: &syn::File) -> Vec<IncludeRef> {
     }
 
     let mut collector = Collector {
+        mod_dir_stack: Vec::new(),
         targets: Vec::new(),
     };
     collector.visit_file(syntax);
     collector.targets
 }
 
-fn check_macro_attr_stream(rel_file: &str, attr_stream: &TokenStream, findings: &mut Vec<Finding>) {
-    match syn::parse2::<Meta>(attr_stream.clone()) {
-        Ok(meta) => check_meta_for_cheat(rel_file, meta, findings),
-        Err(_) => scan_attr_tokens_fallback(rel_file, attr_stream, findings),
+fn current_mod_subdir(stack: &[PathBuf]) -> PathBuf {
+    let mut out = PathBuf::new();
+    for seg in stack {
+        out.push(seg);
     }
+    out
+}
+
+struct MetaStepCtx<'a> {
+    rel_file: &'a str,
+    pending: Vec<(Meta, bool)>,
+    findings: &'a mut Vec<Finding>,
 }
 
 pub(super) fn check_meta_for_cheat(
@@ -137,61 +170,85 @@ pub(super) fn check_meta_for_cheat(
     initial: Meta,
     findings: &mut Vec<Finding>,
 ) {
-    let mut pending = vec![initial];
-    while let Some(meta) = pending.pop() {
-        let path = syn_path_normalized(meta.path());
-        let span = meta
-            .path()
-            .segments
-            .first()
-            .map_or_else(Span::call_site, |seg| seg.ident.span());
-        if is_forbidden_cheat_attr(&path) {
-            emit_cheat(
-                findings,
-                rel_file,
-                span,
-                format!("proof-cheat attribute `#[{path}]` is forbidden"),
-            );
-            continue;
-        }
-        let Meta::List(list) = meta else {
-            continue;
-        };
-        if path != "cfg_attr" && path != "verifier" && path != "vstd::verifier" && path != "cfg" {
-            continue;
-        }
-        if path == "cfg" && is_forbidden_cfg_not(&list.tokens) {
-            emit_cheat(
-                findings,
-                rel_file,
-                span,
-                "proof-bypassing `#[cfg(not(kani))]` or `#[cfg(not(verus_keep_ghost))]` is forbidden",
-            );
-            continue;
-        }
-        if path == "cfg" {
-            continue;
-        }
-        let skip_count = usize::from(path == "cfg_attr");
-        match syn::parse::Parser::parse2(
-            Punctuated::<Meta, Token![,]>::parse_terminated,
-            list.tokens.clone(),
-        ) {
-            Ok(items) => pending.extend(items.into_iter().skip(skip_count)),
-            Err(_) => scan_attr_tokens_fallback(rel_file, &list.tokens, findings),
-        }
+    let mut ctx = MetaStepCtx {
+        rel_file,
+        pending: vec![(initial, false)],
+        findings,
+    };
+    while let Some((meta, in_verifier)) = ctx.pending.pop() {
+        step_meta_for_cheat(&mut ctx, meta, in_verifier);
     }
 }
 
-fn is_forbidden_cfg_not(tokens: &TokenStream) -> bool {
-    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    matches!(
-        (trees.first(), trees.get(1)),
-        (Some(TokenTree::Ident(kw)), Some(TokenTree::Group(group)))
-            if kw == "not"
-                && syn::parse2::<syn::Ident>(group.stream())
-                    .is_ok_and(|id| id == "kani" || id == "verus_keep_ghost")
-    )
+fn step_meta_for_cheat(ctx: &mut MetaStepCtx<'_>, meta: Meta, in_verifier: bool) {
+    let path = syn_path_normalized(meta.path());
+    let span = meta
+        .path()
+        .segments
+        .first()
+        .map_or_else(Span::call_site, |seg| seg.ident.span());
+    if is_forbidden_cheat_attr(&path) || (in_verifier && path == "external") {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            span,
+            format!("proof-cheat attribute `#[{path}]` is forbidden"),
+        );
+        return;
+    }
+    let Meta::List(list) = meta else {
+        return;
+    };
+    if path == "cfg" {
+        if cfg_tokens_forbid_proof_skip(&list.tokens) {
+            emit_cheat(
+                ctx.findings,
+                ctx.rel_file,
+                span,
+                "proof-bypassing `#[cfg(...not(kani)...)]` or `#[cfg(...not(verus_keep_ghost)...)]` is forbidden",
+            );
+        }
+        return;
+    }
+    if path != "cfg_attr" && path != "verifier" && path != "vstd::verifier" {
+        return;
+    }
+    if path == "cfg_attr"
+        && let Some(pred) = first_comma_segment(&list.tokens)
+        && cfg_tokens_forbid_proof_skip(&pred)
+    {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            span,
+            "proof-bypassing `#[cfg_attr(...not(kani)...)]` or `#[cfg_attr(...not(verus_keep_ghost)...)]` is forbidden",
+        );
+    }
+    let skip_count = usize::from(path == "cfg_attr");
+    let child_in_verifier = in_verifier || path == "verifier" || path == "vstd::verifier";
+    match syn::parse::Parser::parse2(
+        Punctuated::<Meta, Token![,]>::parse_terminated,
+        list.tokens.clone(),
+    ) {
+        Ok(items) => ctx.pending.extend(
+            items
+                .into_iter()
+                .skip(skip_count)
+                .map(|item| (item, child_in_verifier)),
+        ),
+        Err(_) => scan_attr_tokens_fallback(ctx.rel_file, &list.tokens, ctx.findings),
+    }
+}
+
+fn first_comma_segment(tokens: &TokenStream) -> Option<TokenStream> {
+    let mut out = TokenStream::new();
+    for tree in tokens.clone() {
+        if matches!(&tree, TokenTree::Punct(punct) if punct.as_char() == ',') {
+            break;
+        }
+        out.extend(std::iter::once(tree));
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn try_scan_macro_call(
@@ -222,6 +279,17 @@ fn check_macro_call_cheat(
     span: Span,
     args_stream: &TokenStream,
 ) {
+    if joined == "cfg" {
+        if cfg_tokens_forbid_proof_skip(args_stream) {
+            emit_cheat(
+                ctx.findings,
+                ctx.rel_file,
+                span,
+                "proof-bypassing `cfg(...not(kani)...)` or `cfg(...not(verus_keep_ghost)...)` inside macro is forbidden",
+            );
+        }
+        return;
+    }
     if joined == "admit" || joined.ends_with("::admit") {
         emit_cheat(
             ctx.findings,
