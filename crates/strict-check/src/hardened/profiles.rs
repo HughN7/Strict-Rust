@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::output::Finding;
 
-pub(super) fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+pub(crate) fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
     if let Some(attrs) = expr_compound_attrs(expr) {
         return attrs;
     }
@@ -304,10 +304,11 @@ fn rustflags_weakens_no_panic(joined: &str) -> bool {
         let flag = raw
             .strip_prefix("-C")
             .or_else(|| raw.strip_prefix("--codegen="))
+            .or_else(|| raw.strip_prefix("--cfg="))
             .filter(|rest| !rest.is_empty())
             .or_else(|| {
                 let prev = idx.checked_sub(1).and_then(|pos| tokens.get(pos))?;
-                (*prev == "-C" || *prev == "--codegen").then_some(*raw)
+                (*prev == "-C" || *prev == "--codegen" || *prev == "--cfg").then_some(*raw)
             })
             .unwrap_or(*raw);
         let lower = flag.to_ascii_lowercase();

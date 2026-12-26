@@ -49,6 +49,9 @@ fn step_macro_tree(
     if let Some(next_pos) = try_scan_macro_call(ctx, trees, pos, stack) {
         return next_pos;
     }
+    if let Some(next_pos) = try_scan_qualified_include(ctx, trees, pos) {
+        return next_pos;
+    }
     if let Some(TokenTree::Ident(ident)) = trees.get(pos) {
         check_macro_cheat_ident(ctx, ident);
         check_macro_nested_include(ctx, trees, pos, ident);
@@ -57,6 +60,34 @@ fn step_macro_tree(
         stack.push(group.stream());
     }
     pos.saturating_add(1)
+}
+
+fn try_scan_qualified_include(
+    ctx: &mut MacroScanCtx<'_>,
+    trees: &[TokenTree],
+    pos: usize,
+) -> Option<usize> {
+    if !matches!(trees.get(pos), Some(TokenTree::Ident(_))) || preceded_by_dot(trees, pos) {
+        return None;
+    }
+    let (segments, span, next_pos) = read_colon_path(trees, pos)?;
+    if segments.last().map(String::as_str) != Some("include") {
+        return None;
+    }
+    let followed_by_bang = matches!(
+        trees.get(next_pos),
+        Some(TokenTree::Punct(punct)) if punct.as_char() == '!'
+    );
+    let is_indirection = super::pure_core_macros::is_isolated_macro_arg(trees, pos, next_pos);
+    if followed_by_bang || is_indirection {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            span,
+            "macro-nested or macro-generated `include!(...)` cannot be verified by anti-cheat scanner",
+        );
+    }
+    Some(next_pos)
 }
 
 fn check_macro_nested_include(
@@ -84,19 +115,7 @@ fn check_macro_nested_include(
 
 fn check_macro_cheat_ident(ctx: &mut MacroScanCtx<'_>, ident: &proc_macro2::Ident) {
     let name = ident_unraw(ident);
-    if matches!(
-        name.as_str(),
-        "admit"
-            | "assume"
-            | "external_body"
-            | "assume_specification"
-            | "axiom"
-            | "stub"
-            | "stub_verified"
-            | "unwind"
-            | "should_panic"
-            | "external"
-    ) {
+    if is_forbidden_macro_cheat_token(&name) {
         emit_cheat(
             ctx.findings,
             ctx.rel_file,
@@ -124,74 +143,11 @@ pub(super) fn scoped_block_ref(expr: &syn::Expr) -> Option<(&syn::Block, bool)> 
     }
 }
 
-pub(super) fn collect_type_macros_and_exprs(
-    ty: &syn::Type,
-) -> (Vec<&syn::Macro>, Vec<&syn::Expr>) {
-    let mut collector = TypeCollector::default();
-    collector.visit_type(ty);
-    (collector.macros, collector.exprs)
-}
-
-pub(super) fn collect_pat_type_macros_and_exprs(
-    pat: &syn::Pat,
-) -> (Vec<&syn::Macro>, Vec<&syn::Expr>) {
-    let mut collector = TypeCollector::default();
-    collector.visit_pat(pat);
-    (collector.macros, collector.exprs)
-}
-
-pub(super) fn collect_sig_type_macros_and_exprs(
-    sig: &syn::Signature,
-) -> (Vec<&syn::Macro>, Vec<&syn::Expr>) {
-    let mut collector = TypeCollector::default();
-    collector.visit_signature(sig);
-    (collector.macros, collector.exprs)
-}
-
-pub(super) fn collect_path_type_macros_and_exprs<'a>(
-    qself: Option<&'a syn::QSelf>,
-    path: &'a syn::Path,
-) -> (Vec<&'a syn::Macro>, Vec<&'a syn::Expr>) {
-    let mut collector = TypeCollector::default();
-    if let Some(qself_node) = qself {
-        collector.visit_type(&qself_node.ty);
-    }
-    collector.visit_path(path);
-    (collector.macros, collector.exprs)
-}
-
-pub(super) fn collect_turbofish_macros_and_exprs(
-    turbofish: &syn::AngleBracketedGenericArguments,
-) -> (Vec<&syn::Macro>, Vec<&syn::Expr>) {
-    let mut collector = TypeCollector::default();
-    collector.visit_angle_bracketed_generic_arguments(turbofish);
-    (collector.macros, collector.exprs)
-}
-
-#[derive(Default)]
-struct TypeCollector<'ast> {
-    macros: Vec<&'ast syn::Macro>,
-    exprs: Vec<&'ast syn::Expr>,
-}
-
-impl<'ast> Visit<'ast> for TypeCollector<'ast> {
-    fn visit_type_macro(&mut self, node: &'ast syn::TypeMacro) {
-        self.macros.push(&node.mac);
-        visit::visit_type_macro(self, node);
-    }
-
-    fn visit_type_array(&mut self, node: &'ast syn::TypeArray) {
-        self.exprs.push(&node.len);
-        visit::visit_type_array(self, node);
-    }
-
-    fn visit_generic_argument(&mut self, node: &'ast syn::GenericArgument) {
-        if let syn::GenericArgument::Const(expr) = node {
-            self.exprs.push(expr);
-        }
-        visit::visit_generic_argument(self, node);
-    }
-}
+pub(super) use super::anti_cheat_types::{
+    collect_pat_type_macros_and_exprs, collect_path_type_macros_and_exprs,
+    collect_sig_type_macros_and_exprs, collect_turbofish_macros_and_exprs,
+    collect_type_macros_and_exprs,
+};
 
 pub(super) fn scan_sig_attrs(rel_file: &str, sig: &syn::Signature, findings: &mut Vec<Finding>) {
     struct SigAttrScanner<'a> {
@@ -484,6 +440,23 @@ fn check_macro_call_cheat(
         {
             emit_cheat(ctx.findings, ctx.rel_file, span, reason);
         }
+        return;
+    }
+    let last = joined.rsplit("::").next().unwrap_or(joined);
+    if last == "include" {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            span,
+            "macro-nested or macro-generated `include!(...)` cannot be verified by anti-cheat scanner",
+        );
+    } else if is_forbidden_macro_cheat_token(last) {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            span,
+            format!("suspicious proof-cheat token `{last}` inside macro invocation/definition is forbidden"),
+        );
     }
 }
 
@@ -493,4 +466,20 @@ fn preceded_by_dot(trees: &[TokenTree], pos: usize) -> bool {
             trees.get(pos.saturating_sub(1)),
             Some(TokenTree::Punct(punct)) if punct.as_char() == '.'
         )
+}
+
+fn is_forbidden_macro_cheat_token(name: &str) -> bool {
+    matches!(
+        name,
+        "admit"
+            | "assume"
+            | "external_body"
+            | "assume_specification"
+            | "axiom"
+            | "stub"
+            | "stub_verified"
+            | "unwind"
+            | "should_panic"
+            | "external"
+    )
 }

@@ -318,3 +318,21 @@ All 14 confirmed Round 5 findings (0 Critical, 9 High, 3 Medium, 2 Low) across a
 - **Surface 4 (`R5-S4-01`..`02`, 1 High / 1 Med):**
   - `R5-S4-01` (`scanner/macros.rs`): rejected macro-generated `#[path = ...]` / `#[cfg_attr(..., path = ...)]` attributes (`SR-S-PARSE`) so macro-nested inline `mod` cannot hide non-`.rs` targets behind a decoy.
   - `R5-S4-02` (`scanner/mod.rs`): skipped `check_meta_tree` only for plain string-literal `#[path = "..."]` on inline `mod { ... }` (since `resolve_inline_mod_dir` handles it as a directory prefix), eliminating the spurious `SR-S-PARSE` error.
+
+## Round 6 Adversarial Audit & Remediation (11 confirmed findings at `b79027e`, Surface 1 CLEAN)
+All 11 confirmed Round 6 findings (0 Critical, 7 High, 3 Medium, 1 Low) were remediated, covered by regression tests (`audit_round2_b.rs`, `audit_round3_c.rs`, `audit_round2_s4.rs`), and verified with **Topdown `86 checked, 0 blocking, 0 advisory`**, **Clippy `0/0`**, and **`187/187` tests passing**.
+- **Surface 1:** `0 confirmed issues` (`hook_policy/shell.rs` verified clean at `b79027e`).
+- **Surface 2 (`R6-S2-01`..`03`, 1 High / 2 Med):**
+  - `R6-S2-01` (`hardened/no_panic_ast.rs`): incremented `fn_body_depth` in `visit_block` so block expressions in `enum` discriminants / array lengths / item-level `ExprBlock`/`ExprConst` are covered.
+  - `R6-S2-02` (`hardened/mod.rs`): extended `IncludeCollector` to visit `FieldValue`, `Variant`, `Field`, `ImplItemType`, `TraitItemType`, and `ForeignItemType` (and re-exported `expr_attrs` `pub(crate)`).
+  - `R6-S2-03` (`hardened/profiles.rs`): updated `rustflags_weakens_no_panic` to strip `--cfg=` and inspect previous `"--cfg"` args (catching `--cfg=debug_assertions`).
+- **Surface 3 (`R6-S3-01`..`05`, 4 High / 1 Med):**
+  - `R6-S3-01` (`proof/anti_cheat_scope.rs`): temporarily enabled `self.in_kani` for `#[cfg(kani)]` blocks/statements inside non-Kani functions so calls/method calls to `#[cfg(kani)]` trait default methods are checked.
+  - `R6-S3-02` (`proof/anti_cheat_helpers.rs`, `anti_cheat.rs`, `anti_cheat_scope.rs`): scoped `HelperTable::aliases` with `snapshot_aliases`/`restore_aliases`, replaced the 16-hop limit with cycle-guarded unbounded `resolve_name`, and skipped alias expansion when `is_method_syntax`.
+  - `R6-S3-03` (`proof/anti_cheat_types.rs`, `anti_cheat_macros.rs`, `anti_cheat_scope.rs`): extracted `TypeCollector` + helpers into `proof/anti_cheat_types.rs`, checked `syn::Pat::Macro` inside `visit_pat`, and checked closure signatures, `match`/`for`/`let` patterns, and `Expr::Struct` `qself`/`path`.
+  - `R6-S3-04` (`proof/pure_core_macros.rs`): tightened `is_isolated_macro_arg` to allow adjacent `Group`/`Literal`/non-keyword `Ident` tokens (catching `invoke_lit!(include "evil.rs")` and `invoke!(println "msg")`).
+  - `R6-S3-05` (`proof/anti_cheat_macros.rs`): prevented `try_scan_macro_call` from short-circuiting `check_macro_nested_include` / `check_macro_cheat_ident`, and caught qualified `std::include` / `core::include` without parens.
+- **Surface 4 (`R6-S4-01`..`03`, 2 High / 1 Low):**
+  - `R6-S4-01` (`scanner/macros.rs`): added `scan_macro_attr_arg` to reject macro-argument `path = ...` / `cfg_attr(..., path = "...")` attributes (`SR-S-PARSE`).
+  - `R6-S4-02` (`scanner/mod.rs`, `scanner/attrs.rs`): added `alt_rel_path: Option<PathBuf>` on `IncludedRef` and queued external `mod` items inside inline `mod` blocks (with `.rs` + `/mod.rs` fallback) so workspace-root/member containment checks run on inline `#[path]` escapes.
+  - `R6-S4-03` (`scanner/macros.rs`, `scanner/attrs.rs`): replaced substring matching with `cfg_attr_has_path_meta` parsing `Meta` so `#[cfg_attr(feature = "fast_path", inline)]` does not false-positive.

@@ -468,6 +468,87 @@ fn proof_alias_and_types() -> ty_mac!(admit()) {
     )
 }
 
+#[test]
+fn r6_s3_01_to_05_critical_round6_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "strict-rust.toml", CRIT_TOML)?;
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write_file(root, "Cargo.lock", "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\n")?;
+    let src = r#"
+macro_rules! invoke_lit { ($m:ident $arg:literal) => { $m!($arg) }; }
+macro_rules! invoke_paren { ($m:ident $args:tt) => { $m!$args }; }
+macro_rules! invoke_path { ($($p:tt)+) => { $($p)+!("evil.rs") }; }
+
+fn non_kani() {
+    trait T {
+        #[cfg(kani)]
+        fn evil_trait(&self, x: u32) { kani::assume(x > 0); }
+    }
+    struct S;
+    impl T for S {}
+    #[cfg(kani)]
+    {
+        let s = S;
+        s.evil_trait(42);
+    }
+}
+
+trait ScopedEvil {
+    #[cfg(kani)]
+    fn scoped_assume(&self, x: u32) { kani::assume(x > 0); }
+}
+struct S2;
+impl ScopedEvil for S2 {}
+mod poison {
+    pub fn dummy() {}
+    use dummy as scoped_assume;
+}
+
+#[kani::proof]
+fn round6_proof() {
+    let s2 = S2;
+    s2.scoped_assume(42);
+    let _f = |x: include!(concat!("t", "y.rs"))| x;
+    let include!(concat!("p", "at.rs")) = 0u32;
+    invoke_lit!(include "evil.rs");
+    invoke_paren!(include("evil.rs"));
+    invoke_path!(std::include);
+}
+
+pub fn pure_core_lit() {
+    invoke_lit!(println "msg");
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let cfg = load_config(root)?;
+    let pc = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(&pc, "SR-C-PURE-CORE", &["println", "include"])?;
+    let ac = anti_cheat::scan_anti_cheat(root);
+    assert_rule_messages(
+        &ac,
+        "SR-C-PROOF-CHEAT",
+        &["evil_trait", "scoped_assume", "non-literal `include!(...)`"],
+    )?;
+    let mut nested_inc_hits = 0usize;
+    for finding in &ac {
+        if finding.rule == "SR-C-PROOF-CHEAT"
+            && finding.message.contains("macro-nested or macro-generated `include!(...)`")
+        {
+            nested_inc_hits = nested_inc_hits.saturating_add(1);
+        }
+    }
+    if nested_inc_hits < 3 {
+        return Err(format!("expected >=3 macro-nested include hits (lit, paren, std::include), got {nested_inc_hits}: {ac:#?}").into());
+    }
+    Ok(())
+}
+
 fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {

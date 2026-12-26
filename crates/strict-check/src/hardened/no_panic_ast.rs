@@ -176,6 +176,12 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
         self.generic_impl_depth = self.generic_impl_depth.saturating_sub(1);
     }
 
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.fn_body_depth = self.fn_body_depth.saturating_add(1);
+        visit::visit_block(self, node);
+        self.fn_body_depth = self.fn_body_depth.saturating_sub(1);
+    }
+
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         self.check_candidate_fn(&node.attrs, &node.vis, &node.sig, &node.block);
         let is_generic = sig_is_generic(&node.sig);

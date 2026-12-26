@@ -5,6 +5,7 @@ mod anti_cheat_eval;
 mod anti_cheat_helpers;
 mod anti_cheat_macros;
 mod anti_cheat_scope;
+mod anti_cheat_types;
 mod kani;
 pub mod pure_core;
 mod pure_core_deps;

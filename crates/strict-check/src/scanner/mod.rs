@@ -32,6 +32,7 @@ struct ScanCtx<'a> {
 
 pub(super) struct IncludedRef {
     pub rel_path: PathBuf,
+    pub alt_rel_path: Option<PathBuf>,
     pub span: Span,
     pub is_mod_path: bool,
     pub mod_subdir: PathBuf,
@@ -343,6 +344,16 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
                 self.visit_item(item);
             }
             let _ = self.mod_dir_stack.pop();
+        } else if !self.mod_dir_stack.is_empty()
+            && !node.attrs.iter().any(|attr| attr.path().is_ident("path"))
+        {
+            self.included_paths.push(IncludedRef {
+                rel_path: PathBuf::from(format!("{}.rs", node.ident)),
+                alt_rel_path: Some(PathBuf::from(format!("{}/mod.rs", node.ident))),
+                span: node.ident.span(),
+                is_mod_path: true,
+                mod_subdir: self.current_mod_subdir(),
+            });
         }
     }
 

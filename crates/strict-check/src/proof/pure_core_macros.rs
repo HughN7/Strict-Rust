@@ -316,18 +316,19 @@ pub(super) fn is_isolated_macro_arg(trees: &[TokenTree], start: usize, end: usiz
                 | "mut"
                 | "ref"
         ),
-        Some(TokenTree::Group(_) | TokenTree::Literal(_)) => false,
+        Some(TokenTree::Group(_) | TokenTree::Literal(_)) => true,
     };
     let right_ok = match trees.get(end) {
         None => true,
-        Some(TokenTree::Punct(punct)) => {
-            if punct.as_char() == ':' {
-                matches!(trees.get(end.saturating_add(1)), Some(TokenTree::Punct(next_punct)) if next_punct.as_char() == ':')
-            } else {
-                true
-            }
+        Some(TokenTree::Punct(punct)) if punct.as_char() == ':' => {
+            matches!(trees.get(end.saturating_add(1)), Some(TokenTree::Punct(next_punct)) if next_punct.as_char() == ':')
         }
-        Some(TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Literal(_)) => false,
+        Some(
+            TokenTree::Punct(_)
+            | TokenTree::Group(_)
+            | TokenTree::Ident(_)
+            | TokenTree::Literal(_),
+        ) => true,
     };
     left_ok && right_ok
 }

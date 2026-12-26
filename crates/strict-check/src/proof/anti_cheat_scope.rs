@@ -1,19 +1,18 @@
 use std::collections::BTreeSet;
 
-use syn::{Attribute, BinOp, Expr, Stmt};
+use syn::{BinOp, Expr, Stmt};
 
 use crate::output::Finding;
 
 use super::anti_cheat_assume::{
     CallCheckCtx, ScopeState, apply_assign_target, bind_local_pat, check_call_cheat,
-    clear_var_and_fields, collect_kani_any_aliases_from_use,
+    clear_var_and_fields,
 };
 use super::anti_cheat_eval::collect_expr_idents;
-use super::anti_cheat_helpers::{
-    CallCheckInput, HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
-};
-use super::anti_cheat_macros::{MacroScanCtx, check_meta_for_cheat, scan_macro_stream};
-use super::shared::{emit_cheat, ident_unraw};
+use super::anti_cheat_helpers::{CallCheckInput, HelperTable, is_admit_or_assume_path};
+use super::anti_cheat_macros::{MacroScanCtx, scan_macro_stream};
+use super::anti_cheat_types::{check_attrs_for_cheat, check_non_call_path};
+use super::shared::emit_cheat;
 
 pub(super) struct FnBodyChecker<'a, 'ast> {
     pub rel_file: &'a str,
@@ -33,14 +32,16 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         depth: usize,
     ) {
         let saved_aliases = self.kani_any_aliases.clone();
+        let saved_helper_aliases = self.helpers.snapshot_aliases();
         for stmt in &block.stmts {
             if let Stmt::Item(item) = stmt {
-                handle_block_item_stmt(self, item);
+                super::anti_cheat_types::handle_block_item_stmt(self, item);
             }
         }
         for stmt in &block.stmts {
             self.check_stmt(stmt, scope, depth);
         }
+        self.helpers.restore_aliases(saved_helper_aliases);
         self.kani_any_aliases = saved_aliases;
     }
 
@@ -50,24 +51,32 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             Stmt::Expr(expr, _) => self.check_expr(expr, scope, depth),
             Stmt::Local(local) => {
                 check_attrs_for_cheat(self.rel_file, &local.attrs, self.findings);
+                let prev = self.in_kani;
+                if super::anti_cheat_macros::has_kani_context_attr(&local.attrs) {
+                    self.in_kani = true;
+                }
                 self.check_local_init(local, scope, depth);
+                self.in_kani = prev;
             }
             Stmt::Macro(stmt_mac) => {
                 check_attrs_for_cheat(self.rel_file, &stmt_mac.attrs, self.findings);
+                let prev = self.in_kani;
+                if super::anti_cheat_macros::has_kani_context_attr(&stmt_mac.attrs) {
+                    self.in_kani = true;
+                }
                 super::anti_cheat_macros::check_non_literal_include(
                     self.rel_file,
                     &stmt_mac.mac,
                     self.findings,
                 );
                 self.scan_macro_with_scope(&stmt_mac.mac.tokens, scope);
+                self.in_kani = prev;
             }
         }
     }
 
     fn check_local_init(&mut self, local: &'ast syn::Local, scope: &mut ScopeState, depth: usize) {
-        let (macros, exprs) =
-            super::anti_cheat_macros::collect_pat_type_macros_and_exprs(&local.pat);
-        self.check_type_nodes(macros, exprs, scope, depth);
+        self.check_pat_type_nodes(&local.pat, scope, depth);
         let Some(init) = &local.init else {
             bind_local_pat(&local.pat, None, scope, &mut self.kani_any_aliases);
             return;
@@ -90,6 +99,15 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             return;
         }
         let next_depth = depth.saturating_add(1);
+        let prev_kani = self.in_kani;
+        if super::anti_cheat_macros::has_kani_context_attr(crate::hardened::expr_attrs(expr)) {
+            self.in_kani = true;
+        }
+        self.dispatch_expr(expr, scope, next_depth);
+        self.in_kani = prev_kani;
+    }
+
+    fn dispatch_expr(&mut self, expr: &'ast Expr, scope: &mut ScopeState, next_depth: usize) {
         if let Expr::Call(call) = expr {
             self.check_call_expr(call, scope, next_depth);
             return;
@@ -185,7 +203,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
     }
 
     fn check_other_expr(&mut self, expr: &'ast Expr, scope: &mut ScopeState, next_depth: usize) {
-        if self.try_check_assign_or_cast(expr, scope, next_depth) {
+        if try_check_assign_or_cast(self, expr, scope, next_depth) {
             return;
         }
         if let Expr::Macro(mac_expr) = expr {
@@ -208,53 +226,6 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         }
     }
 
-    fn try_check_assign_or_cast(
-        &mut self,
-        expr: &'ast Expr,
-        scope: &mut ScopeState,
-        next_depth: usize,
-    ) -> bool {
-        if let Expr::Assign(assign) = expr {
-            self.check_expr(&assign.right, scope, next_depth);
-            self.check_expr(&assign.left, scope, next_depth);
-            apply_assign_target(
-                &assign.left,
-                Some(&assign.right),
-                scope,
-                &self.kani_any_aliases,
-            );
-            return true;
-        }
-        if let Expr::Binary(bin) = expr
-            && matches!(
-                bin.op,
-                BinOp::AddAssign(_)
-                    | BinOp::SubAssign(_)
-                    | BinOp::MulAssign(_)
-                    | BinOp::DivAssign(_)
-                    | BinOp::RemAssign(_)
-                    | BinOp::BitXorAssign(_)
-                    | BinOp::BitAndAssign(_)
-                    | BinOp::BitOrAssign(_)
-                    | BinOp::ShlAssign(_)
-                    | BinOp::ShrAssign(_)
-            )
-        {
-            self.check_expr(&bin.right, scope, next_depth);
-            self.check_expr(&bin.left, scope, next_depth);
-            apply_assign_target(&bin.left, None, scope, &self.kani_any_aliases);
-            return true;
-        }
-        if let Expr::Cast(cast_expr) = expr {
-            let (macros, exprs) =
-                super::anti_cheat_macros::collect_type_macros_and_exprs(&cast_expr.ty);
-            self.check_type_nodes(macros, exprs, scope, next_depth);
-            self.check_expr(&cast_expr.expr, scope, next_depth);
-            return true;
-        }
-        false
-    }
-
     fn check_method_call_node(
         &mut self,
         mcall: &'ast syn::ExprMethodCall,
@@ -275,6 +246,16 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             self.helpers
                 .record_method_call(&helper_ctx, mcall, self.findings);
         }
+    }
+
+    fn check_pat_type_nodes(
+        &mut self,
+        pat: &'ast syn::Pat,
+        scope: &mut ScopeState,
+        depth: usize,
+    ) {
+        let (macros, exprs) = super::anti_cheat_macros::collect_pat_type_macros_and_exprs(pat);
+        self.check_type_nodes(macros, exprs, scope, depth);
     }
 
     pub(super) fn check_type_nodes(
@@ -346,6 +327,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             return true;
         }
         if let Expr::Let(let_expr) = expr {
+            self.check_pat_type_nodes(&let_expr.pat, scope, depth);
             self.check_expr(&let_expr.expr, scope, depth);
             bind_local_pat(
                 &let_expr.pat,
@@ -380,6 +362,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         for arm in &match_expr.arms {
             let saved_aliases = self.kani_any_aliases.clone();
             let mut arm_child = scope.child_scope();
+            self.check_pat_type_nodes(&arm.pat, &mut arm_child, depth);
             bind_local_pat(
                 &arm.pat,
                 Some(&match_expr.expr),
@@ -404,6 +387,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         self.check_expr(&for_expr.expr, scope, depth);
         let saved_aliases = self.kani_any_aliases.clone();
         let mut child = scope.child_scope();
+        self.check_pat_type_nodes(&for_expr.pat, &mut child, depth);
         bind_local_pat(&for_expr.pat, None, &mut child, &mut self.kani_any_aliases);
         self.check_block_depth(&for_expr.body, &mut child, depth);
         scope.merge_child_reassignments(&child);
@@ -419,7 +403,12 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         let saved_aliases = self.kani_any_aliases.clone();
         let mut child = scope.child_scope();
         for input in &closure.inputs {
+            self.check_pat_type_nodes(input, &mut child, depth);
             bind_local_pat(input, None, &mut child, &mut self.kani_any_aliases);
+        }
+        if let syn::ReturnType::Type(_, out_ty) = &closure.output {
+            let (macros, exprs) = super::anti_cheat_macros::collect_type_macros_and_exprs(out_ty);
+            self.check_type_nodes(macros, exprs, &mut child, depth);
         }
         self.check_expr(&closure.body, &mut child, depth);
         scope.merge_child_reassignments(&child);
@@ -427,93 +416,63 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
     }
 }
 
-fn handle_block_item_stmt<'ast>(
+fn try_check_assign_or_cast<'ast>(
     checker: &mut FnBodyChecker<'_, 'ast>,
-    stmt_item: &'ast syn::Item,
-) {
-    if let syn::Item::Use(use_item) = stmt_item {
-        check_forbidden_use_admit_assume(checker.rel_file, &use_item.tree, checker.findings);
-        checker.helpers.record_use_tree(&use_item.tree);
-        super::anti_cheat_assume::remove_shadowed_use_names(
-            &use_item.tree,
-            &mut checker.kani_any_aliases,
+    expr: &'ast Expr,
+    scope: &mut ScopeState,
+    next_depth: usize,
+) -> bool {
+    if let Expr::Assign(assign) = expr {
+        checker.check_expr(&assign.right, scope, next_depth);
+        checker.check_expr(&assign.left, scope, next_depth);
+        apply_assign_target(
+            &assign.left,
+            Some(&assign.right),
+            scope,
+            &checker.kani_any_aliases,
         );
-        collect_kani_any_aliases_from_use(&use_item.tree, &mut checker.kani_any_aliases);
-    } else if let syn::Item::Fn(inner_fn) = stmt_item {
-        let name = ident_unraw(&inner_fn.sig.ident);
-        checker.kani_any_aliases.remove(&name);
-        let is_proof = inner_fn
-            .attrs
-            .iter()
-            .any(|attr| super::shared::syn_path_normalized(attr.path()) == "kani::proof");
-        if is_proof {
-            checker.helpers.record_proof_root(name);
-        } else if checker.in_kani
-            || super::anti_cheat_macros::has_kani_context_attr(&inner_fn.attrs)
-        {
-            let input = super::anti_cheat_helpers::HelperFnInput {
-                name,
-                vis: &inner_fn.vis,
-                inputs: &inner_fn.sig.inputs,
-                block: &inner_fn.block,
-                is_trait_method: false,
-                rel_file: checker.rel_file,
-                span: inner_fn.sig.ident.span(),
-            };
-            checker.helpers.register_fn(input, checker.findings);
-        }
-    } else if let syn::Item::Trait(item_trait) = stmt_item {
-        let mut reg = super::anti_cheat::HelperRegCtx {
-            parent_in_kani: checker.in_kani,
-            rel_file: checker.rel_file,
-            helpers: checker.helpers,
-            findings: checker.findings,
-        };
-        super::anti_cheat::register_trait_helpers(item_trait, &mut reg);
-    } else if let syn::Item::Const(item_const) = stmt_item {
-        checker.kani_any_aliases.remove(&ident_unraw(&item_const.ident));
-    } else if let syn::Item::Static(item_static) = stmt_item {
-        checker.kani_any_aliases.remove(&ident_unraw(&item_static.ident));
-    } else if let syn::Item::Struct(item_struct) = stmt_item {
-        checker.kani_any_aliases.remove(&ident_unraw(&item_struct.ident));
+        return true;
     }
-}
-
-fn check_non_call_path(
-    rel_file: &str,
-    helpers: &HelperTable,
-    ep: &syn::ExprPath,
-    findings: &mut Vec<Finding>,
-) {
-    if let Some(norm) = is_admit_or_assume_path(ep) {
-        let span = ep
-            .path
-            .segments
-            .first()
-            .map_or_else(proc_macro2::Span::call_site, |seg| seg.ident.span());
-        emit_cheat(
-            findings,
-            rel_file,
-            span,
-            format!("non-call reference to `{norm}` is forbidden"),
+    if let Expr::Binary(bin) = expr
+        && matches!(
+            bin.op,
+            BinOp::AddAssign(_)
+                | BinOp::SubAssign(_)
+                | BinOp::MulAssign(_)
+                | BinOp::DivAssign(_)
+                | BinOp::RemAssign(_)
+                | BinOp::BitXorAssign(_)
+                | BinOp::BitAndAssign(_)
+                | BinOp::BitOrAssign(_)
+                | BinOp::ShlAssign(_)
+                | BinOp::ShrAssign(_)
+        )
+    {
+        checker.check_expr(&bin.right, scope, next_depth);
+        checker.check_expr(&bin.left, scope, next_depth);
+        apply_assign_target(&bin.left, None, scope, &checker.kani_any_aliases);
+        return true;
+    }
+    if let Expr::Cast(cast_expr) = expr {
+        let (macros, exprs) =
+            super::anti_cheat_macros::collect_type_macros_and_exprs(&cast_expr.ty);
+        checker.check_type_nodes(macros, exprs, scope, next_depth);
+        checker.check_expr(&cast_expr.expr, scope, next_depth);
+        return true;
+    }
+    if let Expr::Struct(struct_expr) = expr {
+        let (macros, exprs) = super::anti_cheat_macros::collect_path_type_macros_and_exprs(
+            struct_expr.qself.as_ref(),
+            &struct_expr.path,
         );
-        return;
-    }
-    if let Some(last) = ep.path.segments.last() {
-        let name = ident_unraw(&last.ident);
-        if helpers.is_registered(&name) {
-            emit_cheat(
-                findings,
-                rel_file,
-                last.ident.span(),
-                format!("non-call reference to `#[cfg(kani)]` helper `{name}` is forbidden"),
-            );
+        checker.check_type_nodes(macros, exprs, scope, next_depth);
+        for field in &struct_expr.fields {
+            checker.check_expr(&field.expr, scope, next_depth);
         }
+        if let Some(rest) = &struct_expr.rest {
+            checker.check_expr(rest, scope, next_depth);
+        }
+        return true;
     }
-}
-
-fn check_attrs_for_cheat(rel_file: &str, attrs: &[Attribute], findings: &mut Vec<Finding>) {
-    for attr in attrs {
-        check_meta_for_cheat(rel_file, attr.meta.clone(), findings);
-    }
+    false
 }

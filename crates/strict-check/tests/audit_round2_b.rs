@@ -386,6 +386,55 @@ fn r5_s2_01_to_04_hardened_round5_regressions() -> TestResult {
     )
 }
 
+#[test]
+fn r6_s2_01_to_03_hardened_round6_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let cfg_text = HARDENED_TOML.replace("require_no_panic = false", "require_no_panic = true");
+    write_file(root, "strict-rust.toml", &cfg_text)?;
+    write_file(root, "Cargo.toml", HARDENED_ROOT_CARGO)?;
+    write_file(
+        root,
+        ".cargo/config.toml",
+        "[build]\nrustflags = [\"--cfg=debug_assertions\"]\n",
+    )?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"bolero\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nno-panic = \"0.1\"\n\n[dev-dependencies]\nbolero = \"0.13\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        concat!(
+            "pub enum E { A = { #[no_panic::no_panic] pub fn bypass() -> isize { 1 } 0 } }\n",
+            "pub struct Holder { pub x: i32 }\n",
+            "pub fn field_inc() -> Holder { Holder { #[cfg(feature = \"gated\")] x: include!(\"../extra/gated_b.rs\") } }\n",
+        ),
+    )?;
+    write_file(
+        root,
+        "crates/app/extra/gated_b.rs",
+        "#[test]\nfn gated_prop() { bolero::check!().for_each(|_v| {}); }\n",
+    )?;
+    let cfg = load_config(root)?;
+    let env = scrub_env_pairs(&[], None);
+    let sum = run_hardened_gates(root, &cfg, &env, true);
+    assert_contains_all(
+        &sum.findings,
+        &[
+            "rustflags override weakens",
+            "zero unconditional non-dummy",
+            "#[ignore]` or `#[cfg(...)]",
+        ],
+    )
+}
+
 fn assert_contains_all(
     findings: &[strict_check::output::Finding],
     needles: &[&str],

@@ -77,7 +77,58 @@ fn is_macro_path_attr(meta: &Meta) -> bool {
     if meta.path().is_ident("path") {
         return true;
     }
-    matches!(meta, Meta::List(list) if list.path.is_ident("cfg_attr") && list.tokens.to_string().contains("path"))
+    matches!(meta, Meta::List(list) if list.path.is_ident("cfg_attr") && cfg_attr_has_path_meta(&list.tokens))
+}
+
+pub(super) fn cfg_attr_has_path_meta(root_tokens: &TokenStream) -> bool {
+    let mut stack = vec![root_tokens.clone()];
+    while let Some(tokens) = stack.pop() {
+        let Ok(metas) = syn::parse::Parser::parse2(
+            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+            tokens.clone(),
+        ) else {
+            if raw_cfg_attr_has_path_assign(&tokens) {
+                return true;
+            }
+            continue;
+        };
+        if step_cfg_attr_path_metas(metas, &mut stack) {
+            return true;
+        }
+    }
+    false
+}
+
+fn step_cfg_attr_path_metas(
+    metas: syn::punctuated::Punctuated<Meta, syn::Token![,]>,
+    stack: &mut Vec<TokenStream>,
+) -> bool {
+    for meta in metas.into_iter().skip(1) {
+        if meta.path().is_ident("path") {
+            return true;
+        }
+        if let Meta::List(inner) = meta
+            && inner.path.is_ident("cfg_attr")
+        {
+            stack.push(inner.tokens);
+        }
+    }
+    false
+}
+
+fn raw_cfg_attr_has_path_assign(tokens: &TokenStream) -> bool {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let Some(comma_pos) = trees
+        .iter()
+        .position(|tree| matches!(tree, TokenTree::Punct(punct) if punct.as_char() == ','))
+    else {
+        return false;
+    };
+    let tail = trees.get(comma_pos.saturating_add(1)..).unwrap_or(&[]);
+    tail.windows(2).any(|pair| {
+        matches!(pair.first(), Some(TokenTree::Ident(id)) if id == "path")
+            && matches!(pair.get(1), Some(TokenTree::Punct(punct)) if punct.as_char() == '=')
+    })
 }
 
 pub(super) fn check_forbidden_use_alias(scanner: &mut FileScanner<'_>, root_tree: &syn::UseTree) {
@@ -200,11 +251,21 @@ fn scan_macro_attr_arg(
         scanner.emit("SR-S-MUTANTS-SKIP", ident.span(), "`mutants::skip` passed to macro in src/ is forbidden", "remove mutants::skip from macro arguments");
         return Some(4);
     }
+    let prev_allows_path_attr = idx == 0
+        || matches!(
+            trees.get(idx.saturating_sub(1)),
+            Some(TokenTree::Punct(punct)) if matches!(punct.as_char(), ',' | '(' | '[')
+        );
     if ident == "path"
+        && prev_allows_path_attr
         && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Punct(punct)) if punct.as_char() == '=')
-        && !matches!(trees.get(idx.saturating_add(2)), Some(TokenTree::Literal(_)))
     {
-        scanner.emit("SR-S-PARSE", ident.span(), "dynamic `#[path = ...]` inside macro is forbidden", "replace dynamic path attribute with a static string literal path");
+        scanner.emit(
+            "SR-S-PARSE",
+            ident.span(),
+            "macro-generated or dynamic `path = ...` attribute is forbidden",
+            "declare #[path = \"...\"] modules directly at top level without macros",
+        );
         return Some(2);
     }
     if ident == "doc"
@@ -231,6 +292,7 @@ pub(super) fn check_include_tokens(
     if let Ok(lit) = syn::parse2::<LitStr>(tokens.clone()) {
         scanner.included_paths.push(IncludedRef {
             rel_path: PathBuf::from(lit.value()),
+            alt_rel_path: None,
             span: lit.span(),
             is_mod_path: false,
             mod_subdir: PathBuf::new(),

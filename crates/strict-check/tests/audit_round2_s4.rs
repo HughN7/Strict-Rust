@@ -403,6 +403,49 @@ fn r5_s4_01_and_02_macro_path_rejected_and_inline_dir_clean() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn r6_s4_01_to_03_macro_path_arg_inline_escape_and_fast_path_clean() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("repo");
+    write_file(&tmp.path().join("outside"), "child.rs", "pub fn leak() { unsafe {} }\n")?;
+    write_file(&root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(&root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
+    write_file(
+        &root,
+        "crates/app/src/lib.rs",
+        concat!(
+            "macro_rules! load_mod { ($attr:meta) => { #[$attr] mod evil; }; }\n",
+            "load_mod!(path = \"../../../../outside/evil.rs\");\n",
+            "#[path = \"../../../../outside\"]\nmod wrapper { mod child; }\n",
+        ),
+    )?;
+    let findings = scan_workspace(&root, &[], "2026-12-25");
+    let has_macro_arg_path = findings
+        .iter()
+        .any(|item| item.rule == "SR-S-PARSE" && item.message.contains("path = ..."));
+    let has_inline_escape = findings
+        .iter()
+        .any(|item| item.rule == "SR-S-PARSE" && item.message.contains("escapes"));
+    if !has_macro_arg_path || !has_inline_escape {
+        return Err(format!("R6-S4-01/02 expected macro arg path and inline mod escape errors: {findings:?}").into());
+    }
+
+    let clean_tmp = tempfile::tempdir()?;
+    let clean_root = clean_tmp.path();
+    write_file(clean_root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(clean_root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
+    write_file(
+        clean_root,
+        "crates/app/src/lib.rs",
+        "macro_rules! m { () => { #[cfg_attr(feature = \"fast_path\", inline)] pub fn f() {} }; }\nm!();\n",
+    )?;
+    let clean_findings = scan_workspace(clean_root, &[], "2026-12-25");
+    if !clean_findings.is_empty() {
+        return Err(format!("R6-S4-03 feature = \"fast_path\" must not false-positive: {clean_findings:?}").into());
+    }
+    Ok(())
+}
+
 fn setup_member(root: &Path, lib_src: &str) -> TestResult {
     write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
     write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;

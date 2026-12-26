@@ -176,6 +176,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             self.kani_depth = self.kani_depth.saturating_add(1);
         }
         let saved_aliases = self.kani_any_aliases.clone();
+        let saved_helper_aliases = self.helpers.snapshot_aliases();
         if let Some((_, items)) = &node.content {
             collect_item_use_aliases(items, &mut self.kani_any_aliases);
             let mut reg = HelperRegCtx {
@@ -187,6 +188,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             register_kani_helpers_in_items(items, &mut reg);
         }
         visit::visit_item_mod(self, node);
+        self.helpers.restore_aliases(saved_helper_aliases);
         self.kani_any_aliases = saved_aliases;
         if pushed {
             self.kani_depth = self.kani_depth.saturating_sub(1);
@@ -305,43 +307,11 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     }
 
     fn visit_impl_item_macro(&mut self, node: &'ast syn::ImplItemMacro) {
-        for attr in &node.attrs {
-            check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
-        }
-        super::anti_cheat_macros::check_non_literal_include(
-            self.rel_file,
-            &node.mac,
-            self.findings,
-        );
-        let scope = ScopeState::default();
-        let mut mac_ctx = MacroScanCtx {
-            rel_file: self.rel_file,
-            in_kani: self.kani_depth > 0,
-            scope: &scope,
-            is_macro_def: false,
-            findings: self.findings,
-        };
-        scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
+        self.scan_nested_macro(&node.attrs, &node.mac);
     }
 
     fn visit_trait_item_macro(&mut self, node: &'ast syn::TraitItemMacro) {
-        for attr in &node.attrs {
-            check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
-        }
-        super::anti_cheat_macros::check_non_literal_include(
-            self.rel_file,
-            &node.mac,
-            self.findings,
-        );
-        let scope = ScopeState::default();
-        let mut mac_ctx = MacroScanCtx {
-            rel_file: self.rel_file,
-            in_kani: self.kani_depth > 0,
-            scope: &scope,
-            is_macro_def: false,
-            findings: self.findings,
-        };
-        scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
+        self.scan_nested_macro(&node.attrs, &node.mac);
     }
 
     fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
@@ -394,6 +364,24 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             );
         }
         visit::visit_expr_path(self, node);
+    }
+}
+
+impl AntiCheatCtx<'_> {
+    fn scan_nested_macro(&mut self, attrs: &[Attribute], mac: &syn::Macro) {
+        for attr in attrs {
+            check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
+        }
+        super::anti_cheat_macros::check_non_literal_include(self.rel_file, mac, self.findings);
+        let scope = ScopeState::default();
+        let mut mac_ctx = MacroScanCtx {
+            rel_file: self.rel_file,
+            in_kani: self.kani_depth > 0,
+            scope: &scope,
+            is_macro_def: false,
+            findings: self.findings,
+        };
+        scan_macro_stream(&mut mac_ctx, &mac.tokens);
     }
 }
 
@@ -521,12 +509,14 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
         ctx.kani_depth = ctx.kani_depth.saturating_add(1);
     }
     let saved_aliases = ctx.kani_any_aliases.clone();
+    let saved_helper_aliases = ctx.helpers.snapshot_aliases();
     for item in &nested {
         super::anti_cheat_helpers::apply_single_item_alias(item, &mut ctx.kani_any_aliases);
     }
     for item in nested {
         ctx.visit_item(item);
     }
+    ctx.helpers.restore_aliases(saved_helper_aliases);
     ctx.kani_any_aliases = saved_aliases;
     if pushed_kani {
         ctx.kani_depth = ctx.kani_depth.saturating_sub(1);

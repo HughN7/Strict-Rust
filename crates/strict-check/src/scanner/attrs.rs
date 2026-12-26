@@ -57,6 +57,7 @@ fn check_name_value_meta(scanner: &mut FileScanner<'_>, name_value: &syn::MetaNa
         {
             scanner.included_paths.push(IncludedRef {
                 rel_path: PathBuf::from(lit_str.value()),
+                alt_rel_path: None,
                 span: lit_str.span(),
                 is_mod_path: true,
                 mod_subdir: scanner.current_mod_subdir(),
@@ -229,23 +230,47 @@ pub(super) fn resolve_include_candidate(
     parent: &std::path::Path,
     inc: &super::IncludedRef,
 ) -> std::path::PathBuf {
-    if !inc.is_mod_path {
-        return parent.join(&inc.rel_path);
+    let base_dir = resolve_include_base_dir(source_path, parent, inc);
+    let primary = base_dir.join(&inc.rel_path);
+    if primary.exists() || std::fs::symlink_metadata(&primary).is_ok() {
+        return primary;
     }
-    let stem = source_path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .filter(|name| !matches!(*name, "lib" | "main" | "mod"));
-    if let Some(stem_name) = stem {
-        let stem_candidate = parent
-            .join(stem_name)
-            .join(&inc.mod_subdir)
-            .join(&inc.rel_path);
-        if stem_candidate.exists() || std::fs::symlink_metadata(&stem_candidate).is_ok() {
-            return stem_candidate;
+    if let Some(alt_rel) = &inc.alt_rel_path {
+        let alt_path = base_dir.join(alt_rel);
+        if alt_path.exists() || std::fs::symlink_metadata(&alt_path).is_ok() {
+            return alt_path;
         }
     }
-    parent.join(&inc.mod_subdir).join(&inc.rel_path)
+    primary
+}
+
+fn resolve_include_base_dir(
+    source_path: &std::path::Path,
+    parent: &std::path::Path,
+    inc: &super::IncludedRef,
+) -> std::path::PathBuf {
+    if !inc.is_mod_path {
+        return parent.to_path_buf();
+    }
+    let Some(stem_name) = source_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !matches!(*name, "lib" | "main" | "mod"))
+    else {
+        return parent.join(&inc.mod_subdir);
+    };
+    let stem_dir = parent.join(stem_name).join(&inc.mod_subdir);
+    let primary_probe = stem_dir.join(&inc.rel_path);
+    if primary_probe.exists() || std::fs::symlink_metadata(&primary_probe).is_ok() {
+        return stem_dir;
+    }
+    if let Some(alt_rel) = &inc.alt_rel_path {
+        let alt_probe = stem_dir.join(alt_rel);
+        if alt_probe.exists() || std::fs::symlink_metadata(&alt_probe).is_ok() {
+            return stem_dir;
+        }
+    }
+    parent.join(&inc.mod_subdir)
 }
 
 pub(super) fn check_non_src_include(
@@ -289,7 +314,7 @@ pub(super) fn is_non_src_member_path(member_rel: &str) -> bool {
 pub(super) fn resolve_inline_mod_dir(scanner: &mut FileScanner<'_>, node: &syn::ItemMod) -> String {
     let mut pushed_dir = node.ident.to_string();
     for attr in &node.attrs {
-        let is_cfg_path = matches!(&attr.meta, Meta::List(list) if list.path.is_ident("cfg_attr") && list.tokens.to_string().contains("path"));
+        let is_cfg_path = matches!(&attr.meta, Meta::List(list) if list.path.is_ident("cfg_attr") && super::macros::cfg_attr_has_path_meta(&list.tokens));
         if is_cfg_path {
             scanner.emit(
                 "SR-S-PARSE",

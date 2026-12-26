@@ -52,6 +52,14 @@ impl HelperTable {
         }
     }
 
+    pub(super) fn snapshot_aliases(&self) -> BTreeMap<String, String> {
+        self.aliases.clone()
+    }
+
+    pub(super) fn restore_aliases(&mut self, saved: BTreeMap<String, String>) {
+        self.aliases = saved;
+    }
+
     pub(super) fn record_use_tree(&mut self, root_tree: &UseTree) {
         let mut stack = vec![root_tree];
         while let Some(tree) = stack.pop() {
@@ -156,7 +164,11 @@ impl HelperTable {
     }
 
     fn check_args_against_spec(&mut self, req: &SpecCheckReq<'_>, findings: &mut Vec<Finding>) {
-        let resolved_name = self.resolve_name(req.fn_name).to_owned();
+        let resolved_name = if req.is_method_syntax {
+            req.fn_name.to_owned()
+        } else {
+            self.resolve_name(req.fn_name).to_owned()
+        };
         let Some(spec) = self.entries.get(&resolved_name) else {
             return;
         };
@@ -177,7 +189,8 @@ impl HelperTable {
     }
 
     fn resolve_name<'a>(&'a self, mut name: &'a str) -> &'a str {
-        for _ in 0..16 {
+        let mut seen = BTreeSet::new();
+        while seen.insert(name) {
             let Some(next) = self.aliases.get(name) else {
                 break;
             };

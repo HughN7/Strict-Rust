@@ -16,6 +16,8 @@ use crate::config::{StrictRustConfig, discover_workspace_members, normalize_rel_
 use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 
+pub(crate) use profiles::expr_attrs;
+
 pub(super) const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 #[derive(Debug, Clone)]
@@ -299,6 +301,30 @@ impl<'ast> Visit<'ast> for IncludeCollector {
 
     fn visit_trait_item_const(&mut self, node: &'ast syn::TraitItemConst) {
         self.visit_guarded_node(&node.attrs, |this| visit::visit_trait_item_const(this, node));
+    }
+
+    fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_field_value(this, node));
+    }
+
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_variant(this, node));
+    }
+
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_field(this, node));
+    }
+
+    fn visit_impl_item_type(&mut self, node: &'ast syn::ImplItemType) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_impl_item_type(this, node));
+    }
+
+    fn visit_trait_item_type(&mut self, node: &'ast syn::TraitItemType) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_trait_item_type(this, node));
+    }
+
+    fn visit_foreign_item_type(&mut self, node: &'ast syn::ForeignItemType) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_foreign_item_type(this, node));
     }
 }
 
