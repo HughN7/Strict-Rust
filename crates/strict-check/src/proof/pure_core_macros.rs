@@ -301,7 +301,20 @@ fn is_followed_by_glob(trees: &[TokenTree], pos: usize) -> bool {
 pub(super) fn is_isolated_macro_arg(trees: &[TokenTree], start: usize, end: usize) -> bool {
     let left_ok = match start.checked_sub(1).and_then(|idx| trees.get(idx)) {
         None => true,
-        Some(TokenTree::Punct(punct)) => !matches!(punct.as_char(), '.' | ':'),
+        Some(TokenTree::Punct(punct)) if punct.as_char() == '.' => false,
+        Some(TokenTree::Punct(punct)) if punct.as_char() == ':' => {
+            let is_path_cont = start >= 3
+                && matches!(
+                    trees.get(start.saturating_sub(2)),
+                    Some(TokenTree::Punct(prev)) if prev.as_char() == ':'
+                )
+                && matches!(
+                    trees.get(start.saturating_sub(3)),
+                    Some(TokenTree::Ident(_) | TokenTree::Group(_))
+                );
+            !is_path_cont
+        }
+        Some(TokenTree::Punct(_)) => true,
         Some(TokenTree::Ident(kw)) => !matches!(
             kw.to_string().as_str(),
             "fn" | "let"

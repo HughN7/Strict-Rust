@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use syn::{BinOp, Expr, Stmt};
 
@@ -14,6 +14,13 @@ use super::anti_cheat_macros::{MacroScanCtx, scan_macro_stream};
 use super::anti_cheat_types::{check_attrs_for_cheat, check_non_call_path};
 use super::shared::emit_cheat;
 
+pub(super) struct NestedItem<'ast> {
+    pub item: &'ast syn::Item,
+    pub in_kani: bool,
+    pub helper_aliases: BTreeMap<String, String>,
+    pub kani_any_aliases: BTreeSet<String>,
+}
+
 pub(super) struct FnBodyChecker<'a, 'ast> {
     pub rel_file: &'a str,
     pub caller_name: String,
@@ -21,7 +28,7 @@ pub(super) struct FnBodyChecker<'a, 'ast> {
     pub kani_any_aliases: BTreeSet<String>,
     pub helpers: &'a mut HelperTable,
     pub findings: &'a mut Vec<Finding>,
-    pub nested_items: Vec<&'ast syn::Item>,
+    pub nested_items: Vec<NestedItem<'ast>>,
 }
 
 impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
@@ -47,7 +54,12 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
 
     fn check_stmt(&mut self, stmt: &'ast Stmt, scope: &mut ScopeState, depth: usize) {
         match stmt {
-            Stmt::Item(item) => self.nested_items.push(item),
+            Stmt::Item(item) => self.nested_items.push(NestedItem {
+                item,
+                in_kani: self.in_kani,
+                helper_aliases: self.helpers.snapshot_aliases(),
+                kani_any_aliases: self.kani_any_aliases.clone(),
+            }),
             Stmt::Expr(expr, _) => self.check_expr(expr, scope, depth),
             Stmt::Local(local) => {
                 check_attrs_for_cheat(self.rel_file, &local.attrs, self.findings);

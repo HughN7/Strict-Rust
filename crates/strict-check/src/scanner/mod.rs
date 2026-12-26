@@ -225,32 +225,40 @@ fn queue_included_files(
         Ok(path) => path,
         Err(_) => item.member_dir.clone(),
     };
-    for inc in included {
-        let candidate = attrs::resolve_include_candidate(source_path, parent, &inc);
-        let display_target = inc.rel_path.to_string_lossy().replace('\\', "/");
+    let expanded: Vec<(Span, String, PathBuf)> = included
+        .into_iter()
+        .flat_map(|inc| {
+            let target = inc.rel_path.to_string_lossy().replace('\\', "/");
+            let span = inc.span;
+            attrs::resolve_include_candidates(source_path, parent, &inc)
+                .into_iter()
+                .map(move |cand| (span, target.clone(), cand))
+        })
+        .collect();
+    for (span, display_target, candidate) in expanded {
         if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` is a symlink, which is forbidden"));
+            emit_parse_span(&mut ctx.findings, &source_rel, span, &format!("included path `{display_target}` is a symlink, which is forbidden"));
             continue;
         }
         let canon = match fs::canonicalize(&candidate) {
             Ok(resolved) => resolved,
             Err(err) => {
-                emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` could not be resolved: {err}"));
+                emit_parse_span(&mut ctx.findings, &source_rel, span, &format!("included path `{display_target}` could not be resolved: {err}"));
                 continue;
             }
         };
         if !path_inside_root(&ctx.canonical_root, &canon) {
-            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` escapes the workspace root"));
+            emit_parse_span(&mut ctx.findings, &source_rel, span, &format!("included path `{display_target}` escapes the workspace root"));
             continue;
         }
         if !canon.is_file() {
-            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` is not a regular file"));
+            emit_parse_span(&mut ctx.findings, &source_rel, span, &format!("included path `{display_target}` is not a regular file"));
             continue;
         }
         if !path_inside_root(&canon_member, &canon) {
-            emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` escapes its owning workspace member"));
+            emit_parse_span(&mut ctx.findings, &source_rel, span, &format!("included path `{display_target}` escapes its owning workspace member"));
         }
-        attrs::check_non_src_include(ctx, item, &source_rel, inc.span, &canon);
+        attrs::check_non_src_include(ctx, item, &source_rel, span, &canon);
         if ctx.visited.insert((canon.clone(), item.is_in_src)) {
             ctx.queue.push_back(ScanQueueItem {
                 path: canon,
@@ -363,83 +371,48 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
     }
 
     fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
-        self.emit(
-            "SR-S-UNSAFE",
-            node.unsafe_token.span,
-            "unsafe block is forbidden",
-            "remove the unsafe block; workspace source must be safe Rust",
-        );
+        self.emit("SR-S-UNSAFE", node.unsafe_token.span, "unsafe block is forbidden", "remove the unsafe block; workspace source must be safe Rust");
         visit::visit_expr_unsafe(self, node);
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         if let Some(tok) = node.sig.unsafety {
-            self.emit(
-                "SR-S-UNSAFE",
-                tok.span,
-                "unsafe fn is forbidden",
-                "remove `unsafe` from the function signature",
-            );
+            self.emit("SR-S-UNSAFE", tok.span, "unsafe fn is forbidden", "remove `unsafe` from the function signature");
         }
         visit::visit_item_fn(self, node);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         if let Some(tok) = node.sig.unsafety {
-            self.emit(
-                "SR-S-UNSAFE",
-                tok.span,
-                "unsafe method is forbidden",
-                "remove `unsafe` from the method signature",
-            );
+            self.emit("SR-S-UNSAFE", tok.span, "unsafe method is forbidden", "remove `unsafe` from the method signature");
         }
         visit::visit_impl_item_fn(self, node);
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         if let Some(tok) = node.sig.unsafety {
-            self.emit(
-                "SR-S-UNSAFE",
-                tok.span,
-                "unsafe trait method is forbidden",
-                "remove `unsafe` from the trait method signature",
-            );
+            self.emit("SR-S-UNSAFE", tok.span, "unsafe trait method is forbidden", "remove `unsafe` from the trait method signature");
         }
         visit::visit_trait_item_fn(self, node);
     }
 
     fn visit_type_bare_fn(&mut self, node: &'ast syn::TypeBareFn) {
         if let Some(tok) = node.unsafety {
-            self.emit(
-                "SR-S-UNSAFE",
-                tok.span,
-                "unsafe fn pointer type is forbidden",
-                "use a safe function pointer type instead",
-            );
+            self.emit("SR-S-UNSAFE", tok.span, "unsafe fn pointer type is forbidden", "use a safe function pointer type instead");
         }
         visit::visit_type_bare_fn(self, node);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         if let Some(tok) = node.unsafety {
-            self.emit(
-                "SR-S-UNSAFE",
-                tok.span,
-                "unsafe impl is forbidden",
-                "remove `unsafe impl`; workspace source must be safe Rust",
-            );
+            self.emit("SR-S-UNSAFE", tok.span, "unsafe impl is forbidden", "remove `unsafe impl`; workspace source must be safe Rust");
         }
         visit::visit_item_impl(self, node);
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
         if let Some(tok) = node.unsafety {
-            self.emit(
-                "SR-S-UNSAFE",
-                tok.span,
-                "unsafe trait is forbidden",
-                "remove `unsafe trait`; workspace source must be safe Rust",
-            );
+            self.emit("SR-S-UNSAFE", tok.span, "unsafe trait is forbidden", "remove `unsafe trait`; workspace source must be safe Rust");
         }
         visit::visit_item_trait(self, node);
     }

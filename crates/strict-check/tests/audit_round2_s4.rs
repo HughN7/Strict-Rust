@@ -446,6 +446,26 @@ fn r6_s4_01_to_03_macro_path_arg_inline_escape_and_fast_path_clean() -> TestResu
     Ok(())
 }
 
+#[test]
+fn r7_s4_01_non_lib_crate_root_stem_decoy_cannot_shadow_escape() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("repo");
+    write_file(&tmp.path().join("outside"), "evil.rs", "pub fn boom() { unsafe {} }\n")?;
+    write_file(&root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(&root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
+    write_file(&root, "crates/app/src/lib.rs", "pub fn ok() -> u32 { 1 }\n")?;
+    write_file(&root, "crates/app/tests/it.rs", "#[path = \"../../../../outside/evil.rs\"]\nmod evil;\n#[test]\nfn t() { evil::boom(); }\n")?;
+    write_file(&root, "outside/evil.rs", "pub fn decoy() {}\n")?;
+    let findings = scan_workspace(&root, &[], "2026-12-25");
+    let has_escape = findings
+        .iter()
+        .any(|item| item.rule == "SR-S-PARSE" && item.message.contains("escapes the workspace root"));
+    if !has_escape {
+        return Err(format!("R7-S4-01 expected stem_dir decoy NOT to shadow escaping target: {findings:?}").into());
+    }
+    Ok(())
+}
+
 fn setup_member(root: &Path, lib_src: &str) -> TestResult {
     write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
     write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;

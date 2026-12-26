@@ -79,8 +79,12 @@ impl HelperTable {
         self.proof_roots.insert(name);
     }
 
-    pub(super) fn is_registered(&self, name: &str) -> bool {
-        let resolved = self.resolve_name(name);
+    pub(super) fn is_registered(&self, name: &str, use_aliases: bool) -> bool {
+        let resolved = if use_aliases {
+            self.resolve_name(name)
+        } else {
+            name
+        };
         self.entries.contains_key(resolved)
     }
 
@@ -132,6 +136,8 @@ impl HelperTable {
             return;
         };
         let fn_name = ident_unraw(&seg.ident);
+        let is_qualified =
+            ep.qself.is_some() || ep.path.leading_colon.is_some() || ep.path.segments.len() > 1;
         let collected: Vec<&Expr> = call.args.iter().collect();
         let req = SpecCheckReq {
             ctx,
@@ -139,6 +145,7 @@ impl HelperTable {
             span: seg.ident.span(),
             args: &collected,
             is_method_syntax: false,
+            use_aliases: !is_qualified,
         };
         self.check_args_against_spec(&req, findings);
     }
@@ -159,15 +166,16 @@ impl HelperTable {
             span: mcall.method.span(),
             args: &collected,
             is_method_syntax: true,
+            use_aliases: false,
         };
         self.check_args_against_spec(&req, findings);
     }
 
     fn check_args_against_spec(&mut self, req: &SpecCheckReq<'_>, findings: &mut Vec<Finding>) {
-        let resolved_name = if req.is_method_syntax {
-            req.fn_name.to_owned()
-        } else {
+        let resolved_name = if req.use_aliases {
             self.resolve_name(req.fn_name).to_owned()
+        } else {
+            req.fn_name.to_owned()
         };
         let Some(spec) = self.entries.get(&resolved_name) else {
             return;
@@ -190,11 +198,16 @@ impl HelperTable {
 
     fn resolve_name<'a>(&'a self, mut name: &'a str) -> &'a str {
         let mut seen = BTreeSet::new();
+        let mut stepped = false;
         while seen.insert(name) {
+            if stepped && self.entries.contains_key(name) {
+                break;
+            }
             let Some(next) = self.aliases.get(name) else {
                 break;
             };
             name = next.as_str();
+            stepped = true;
         }
         name
     }
@@ -231,6 +244,7 @@ struct SpecCheckReq<'a> {
     span: Span,
     args: &'a [&'a Expr],
     is_method_syntax: bool,
+    use_aliases: bool,
 }
 
 fn check_single_helper_arg(req: &SpecCheckReq<'_>, arg: &Expr, findings: &mut Vec<Finding>) {

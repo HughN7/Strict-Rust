@@ -336,3 +336,16 @@ All 11 confirmed Round 6 findings (0 Critical, 7 High, 3 Medium, 1 Low) were rem
   - `R6-S4-01` (`scanner/macros.rs`): added `scan_macro_attr_arg` to reject macro-argument `path = ...` / `cfg_attr(..., path = "...")` attributes (`SR-S-PARSE`).
   - `R6-S4-02` (`scanner/mod.rs`, `scanner/attrs.rs`): added `alt_rel_path: Option<PathBuf>` on `IncludedRef` and queued external `mod` items inside inline `mod` blocks (with `.rs` + `/mod.rs` fallback) so workspace-root/member containment checks run on inline `#[path]` escapes.
   - `R6-S4-03` (`scanner/macros.rs`, `scanner/attrs.rs`): replaced substring matching with `cfg_attr_has_path_meta` parsing `Meta` so `#[cfg_attr(feature = "fast_path", inline)]` does not false-positive.
+
+## Round 7 Adversarial Audit & Remediation (7 confirmed findings at `b5cd67a`, Surface 1 CLEAN)
+All 7 confirmed Round 7 findings (0 Critical, 6 High, 1 Medium) were remediated, covered by regression tests (`audit_round2_b.rs`, `audit_round3_c.rs`, `audit_round2_s4.rs`), and verified with **Topdown `86 checked, 0 blocking, 0 advisory`**, **Clippy `0/0`**, and **`190/190` tests passing**.
+- **Surface 1:** `0 confirmed issues` (verified clean at `b79027e`, untouched in `b5cd67a`).
+- **Surface 2 (`R7-S2-01`..`02`, 1 High / 1 Med):**
+  - `R7-S2-01` (`hardened/no_panic_ast.rs`): replaced file-wide `file_imports_no_panic` with module-scoped `items_import_no_panic` (`NoPanicUseScan`) pushed/popped in `visit_item_mod`, and invalidated glob-based `bare_imported` when any non-alias `UseTree::Glob(_)` is present in the module.
+  - `R7-S2-02` (`hardened/no_panic_ast.rs`): updated `visit_item_mod` to reject `mod <alias>` matching `self.aliases` in addition to `mod no_panic`.
+- **Surface 3 (`R7-S3-01`..`04`, 4 High):**
+  - `R7-S3-01` (`proof/anti_cheat_helpers.rs`, `anti_cheat_types.rs`): skipped alias expansion on qualified calls/non-call paths (`qself`, leading `::`, or `segments.len() > 1`), and stopped `resolve_name` chaining once a stepped target is already in `self.entries`.
+  - `R7-S3-02` & `R7-S3-03` (`proof/anti_cheat_scope.rs`, `anti_cheat.rs`): changed `FnBodyChecker::nested_items` to `Vec<NestedItem<'ast>>` capturing `in_kani`, `helper_aliases`, and `kani_any_aliases` at push time (after sibling block items populate aliases), and restored each entry's snapshot and `kani_depth` in `check_fn_body_with_nested`.
+  - `R7-S3-04` (`proof/pure_core_macros.rs`): updated `is_isolated_macro_arg` so left `:` rejects only `::` preceded by an `Ident` or `Group`, catching `invoke!(::std::include)`, `invoke!(::std::println)`, and `invoke2!(a: include)`.
+- **Surface 4 (`R7-S4-01`, 1 High):**
+  - `R7-S4-01` (`scanner/attrs.rs`, `scanner/mod.rs`): replaced `resolve_include_candidate` with `resolve_include_candidates` returning all existing candidates from both `parent` and `stem_dir` (for non-`lib`/`main`/`mod` files) so `stem_dir` decoys cannot shadow escaping `parent` targets on `tests/*.rs`, `src/bin/*.rs`, etc.

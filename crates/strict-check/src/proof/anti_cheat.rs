@@ -504,21 +504,20 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
     checker.check_type_nodes(sig_macros, sig_exprs, &mut scope, 0);
     checker.check_block_depth(req.block, &mut scope, 0);
     let nested = checker.nested_items;
-    let pushed_kani = in_kani && ctx.kani_depth == 0;
-    if pushed_kani {
-        ctx.kani_depth = ctx.kani_depth.saturating_add(1);
-    }
     let saved_aliases = ctx.kani_any_aliases.clone();
     let saved_helper_aliases = ctx.helpers.snapshot_aliases();
-    for item in &nested {
-        super::anti_cheat_helpers::apply_single_item_alias(item, &mut ctx.kani_any_aliases);
-    }
-    for item in nested {
-        ctx.visit_item(item);
+    for entry in nested {
+        ctx.kani_any_aliases = entry.kani_any_aliases;
+        ctx.helpers.restore_aliases(entry.helper_aliases);
+        let pushed_kani = entry.in_kani && ctx.kani_depth == 0;
+        if pushed_kani {
+            ctx.kani_depth = ctx.kani_depth.saturating_add(1);
+        }
+        ctx.visit_item(entry.item);
+        if pushed_kani {
+            ctx.kani_depth = ctx.kani_depth.saturating_sub(1);
+        }
     }
     ctx.helpers.restore_aliases(saved_helper_aliases);
     ctx.kani_any_aliases = saved_aliases;
-    if pushed_kani {
-        ctx.kani_depth = ctx.kani_depth.saturating_sub(1);
-    }
 }

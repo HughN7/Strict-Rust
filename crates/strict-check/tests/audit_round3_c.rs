@@ -549,6 +549,86 @@ pub fn pure_core_lit() {
     Ok(())
 }
 
+#[test]
+fn r7_s3_01_to_04_critical_round7_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "strict-rust.toml", CRIT_TOML)?;
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    )?;
+    let src = r#"
+macro_rules! invoke { ($m:path) => { $m!("evil.rs") }; }
+macro_rules! invoke2 { ($k:ident : $m:ident) => { $m!("evil.rs") }; }
+fn other(_x: i32) {}
+#[cfg(kani)]
+fn helper(x: i32) { kani::assume(x > 0); }
+#[kani::proof]
+fn p_ok() { let x: i32 = kani::any(); helper(x); }
+mod sub {
+    use crate::other as helper;
+    #[kani::proof]
+    fn p_qual() { crate::helper(0); }
+}
+mod chain {
+    use crate::helper as h;
+    use crate::other as helper;
+    #[kani::proof]
+    fn p_chain() { h(0); }
+}
+fn wrapper() {
+    #[cfg(kani)]
+    let _ = {
+        fn sneak() { helper(0); }
+        #[kani::proof]
+        fn p_wrap() { let x: i32 = kani::any(); helper(x); sneak(); }
+    };
+}
+#[kani::proof]
+fn p_block_alias() {
+    use self::helper as bh;
+    fn inner() { bh(0); }
+    let x: i32 = kani::any();
+    bh(x);
+    inner();
+}
+pub fn macro_leading_and_colon() {
+    invoke!(::std::include);
+    invoke!(::std::println);
+    invoke2!(a: include);
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let cfg = load_config(root)?;
+    let pc = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(&pc, "SR-C-PURE-CORE", &["println", "include"])?;
+    let ac = anti_cheat::scan_anti_cheat(root);
+    let helper_hits = count_cheat_msg(&ac, "non-symbolic or composite argument");
+    if helper_hits < 4 {
+        return Err(format!("expected >=4 helper hits (qual, chain, deferred, block alias), got {helper_hits}: {ac:#?}").into());
+    }
+    let inc_hits = count_cheat_msg(&ac, "macro-nested or macro-generated `include!(...)`");
+    if inc_hits < 2 {
+        return Err(format!("expected >=2 include hits (::std::include, a: include), got {inc_hits}: {ac:#?}").into());
+    }
+    Ok(())
+}
+
+fn count_cheat_msg(findings: &[strict_check::output::Finding], needle: &str) -> usize {
+    findings
+        .iter()
+        .filter(|finding| finding.rule == "SR-C-PROOF-CHEAT" && finding.message.contains(needle))
+        .count()
+}
+
 fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {

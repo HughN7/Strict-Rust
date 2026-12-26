@@ -18,7 +18,7 @@ pub(super) fn inspect_no_panic_ast(
     input: &NoPanicAstInput<'_>,
     findings: &mut Vec<Finding>,
 ) -> usize {
-    let bare_imported = file_imports_no_panic(input.syntax, input.aliases);
+    let bare_imported = items_import_no_panic(&input.syntax.items, input.aliases);
     let mut count: usize = 0;
     let mut visitor = NoPanicVisitor {
         rel_file: input.rel_file,
@@ -35,53 +35,63 @@ pub(super) fn inspect_no_panic_ast(
     count
 }
 
-fn file_imports_no_panic(syntax: &syn::File, aliases: &BTreeSet<String>) -> bool {
-    let mut prefixed: Vec<(UseTree, Vec<String>)> = syntax
-        .items
-        .iter()
-        .filter_map(extract_unconditional_use_tree)
-        .map(|tree| (tree, Vec::new()))
-        .collect();
-    while let Some((tree, prefix)) = prefixed.pop() {
-        if step_no_panic_use_tree(tree, prefix, aliases, &mut prefixed) {
-            return true;
-        }
-    }
-    false
+struct NoPanicUseScan<'a> {
+    aliases: &'a BTreeSet<String>,
+    stack: Vec<(UseTree, Vec<String>, bool)>,
+    explicit_import: bool,
+    alias_glob: bool,
+    other_glob: bool,
 }
 
-fn extract_unconditional_use_tree(item: &syn::Item) -> Option<UseTree> {
-    if let syn::Item::Use(use_item) = item
-        && !has_any_cfg_attr(&use_item.attrs)
-    {
-        return Some(use_item.tree.clone());
-    }
-    None
-}
-
-fn step_no_panic_use_tree(
-    tree: UseTree,
-    mut prefix: Vec<String>,
-    aliases: &BTreeSet<String>,
-    prefixed: &mut Vec<(UseTree, Vec<String>)>,
-) -> bool {
-    let is_alias = prefix.len() == 1 && prefix.first().is_some_and(|seg| aliases.contains(seg));
-    match tree {
-        UseTree::Path(path_node) => {
-            prefix.push(path_node.ident.to_string());
-            prefixed.push((*path_node.tree, prefix));
-            false
-        }
-        UseTree::Group(group) => {
-            for item in group.items {
-                prefixed.push((item, prefix.clone()));
+impl NoPanicUseScan<'_> {
+    fn step(&mut self, tree: UseTree, mut prefix: Vec<String>, unconditional: bool) {
+        let is_alias =
+            prefix.len() == 1 && prefix.first().is_some_and(|seg| self.aliases.contains(seg));
+        match tree {
+            UseTree::Path(path_node) => {
+                prefix.push(path_node.ident.to_string());
+                self.stack.push((*path_node.tree, prefix, unconditional));
             }
-            false
+            UseTree::Group(group) => {
+                for item in group.items {
+                    self.stack.push((item, prefix.clone(), unconditional));
+                }
+            }
+            UseTree::Name(name_node) => {
+                self.explicit_import |= unconditional && is_alias && name_node.ident == "no_panic";
+            }
+            UseTree::Glob(_) if is_alias => self.alias_glob |= unconditional,
+            UseTree::Glob(_) => self.other_glob = true,
+            UseTree::Rename(_) => {}
         }
-        UseTree::Name(name_node) => is_alias && name_node.ident == "no_panic",
-        UseTree::Glob(_) => is_alias,
-        UseTree::Rename(_) => false,
     }
+}
+
+fn items_import_no_panic(items: &[syn::Item], aliases: &BTreeSet<String>) -> bool {
+    let stack: Vec<(UseTree, Vec<String>, bool)> = items
+        .iter()
+        .filter_map(|item| {
+            let syn::Item::Use(use_item) = item else {
+                return None;
+            };
+            Some((
+                use_item.tree.clone(),
+                Vec::new(),
+                !has_any_cfg_attr(&use_item.attrs),
+            ))
+        })
+        .collect();
+    let mut scan = NoPanicUseScan {
+        aliases,
+        stack,
+        explicit_import: false,
+        alias_glob: false,
+        other_glob: false,
+    };
+    while let Some((tree, prefix, unconditional)) = scan.stack.pop() {
+        scan.step(tree, prefix, unconditional);
+    }
+    scan.explicit_import || (scan.alias_glob && !scan.other_glob)
 }
 
 struct NoPanicVisitor<'a> {
@@ -146,17 +156,23 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if node.ident == "no_panic" {
+        let mod_name = node.ident.to_string();
+        if mod_name == "no_panic" || self.aliases.contains(&mod_name) {
             self.findings.push(
                 Finding::error(
                     "SR-H-NO-PANIC",
-                    "local `mod no_panic` shadows the `no-panic` crate and is forbidden",
-                    "remove the shadowing `mod no_panic` definition",
+                    format!("local `mod {mod_name}` shadows the `no-panic` crate and is forbidden"),
+                    "remove the shadowing `mod` definition",
                 )
                 .with_file(self.rel_file.to_owned()),
             );
         }
+        let prev_bare = self.bare_imported;
+        if let Some((_, items)) = &node.content {
+            self.bare_imported = items_import_no_panic(items, self.aliases);
+        }
         visit::visit_item_mod(self, node);
+        self.bare_imported = prev_bare;
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {

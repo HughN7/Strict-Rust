@@ -105,7 +105,9 @@ pub(super) fn check_non_call_path(
     }
     if let Some(last) = ep.path.segments.last() {
         let name = ident_unraw(&last.ident);
-        if helpers.is_registered(&name) {
+        let is_qualified =
+            ep.qself.is_some() || ep.path.leading_colon.is_some() || ep.path.segments.len() > 1;
+        if helpers.is_registered(&name, !is_qualified) {
             emit_cheat(
                 findings,
                 rel_file,

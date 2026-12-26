@@ -225,52 +225,53 @@ fn extract_concat_literals(tokens: &TokenStream) -> Result<String, &'static str>
     Ok(out)
 }
 
-pub(super) fn resolve_include_candidate(
+pub(super) fn resolve_include_candidates(
     source_path: &std::path::Path,
     parent: &std::path::Path,
     inc: &super::IncludedRef,
-) -> std::path::PathBuf {
-    let base_dir = resolve_include_base_dir(source_path, parent, inc);
-    let primary = base_dir.join(&inc.rel_path);
-    if primary.exists() || std::fs::symlink_metadata(&primary).is_ok() {
-        return primary;
-    }
-    if let Some(alt_rel) = &inc.alt_rel_path {
-        let alt_path = base_dir.join(alt_rel);
-        if alt_path.exists() || std::fs::symlink_metadata(&alt_path).is_ok() {
-            return alt_path;
-        }
-    }
-    primary
-}
-
-fn resolve_include_base_dir(
-    source_path: &std::path::Path,
-    parent: &std::path::Path,
-    inc: &super::IncludedRef,
-) -> std::path::PathBuf {
+) -> Vec<std::path::PathBuf> {
     if !inc.is_mod_path {
-        return parent.to_path_buf();
+        return vec![parent.join(&inc.rel_path)];
     }
-    let Some(stem_name) = source_path
+    let mut candidates = Vec::new();
+    let parent_base = parent.join(&inc.mod_subdir);
+    probe_dir_candidates(&parent_base, inc, &mut candidates);
+    if let Some(stem_name) = source_path
         .file_stem()
         .and_then(|name| name.to_str())
         .filter(|name| !matches!(*name, "lib" | "main" | "mod"))
-    else {
-        return parent.join(&inc.mod_subdir);
-    };
-    let stem_dir = parent.join(stem_name).join(&inc.mod_subdir);
-    let primary_probe = stem_dir.join(&inc.rel_path);
-    if primary_probe.exists() || std::fs::symlink_metadata(&primary_probe).is_ok() {
-        return stem_dir;
+    {
+        let stem_base = parent.join(stem_name).join(&inc.mod_subdir);
+        probe_dir_candidates(&stem_base, inc, &mut candidates);
+    }
+    if candidates.is_empty() {
+        candidates.push(parent_base.join(&inc.rel_path));
+    }
+    candidates
+}
+
+fn probe_dir_candidates(
+    base_dir: &std::path::Path,
+    inc: &super::IncludedRef,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let primary = base_dir.join(&inc.rel_path);
+    if path_entry_exists(&primary) {
+        if !out.contains(&primary) {
+            out.push(primary);
+        }
+        return;
     }
     if let Some(alt_rel) = &inc.alt_rel_path {
-        let alt_probe = stem_dir.join(alt_rel);
-        if alt_probe.exists() || std::fs::symlink_metadata(&alt_probe).is_ok() {
-            return stem_dir;
+        let alt_path = base_dir.join(alt_rel);
+        if path_entry_exists(&alt_path) && !out.contains(&alt_path) {
+            out.push(alt_path);
         }
     }
-    parent.join(&inc.mod_subdir)
+}
+
+fn path_entry_exists(path: &std::path::Path) -> bool {
+    path.exists() || std::fs::symlink_metadata(path).is_ok()
 }
 
 pub(super) fn check_non_src_include(

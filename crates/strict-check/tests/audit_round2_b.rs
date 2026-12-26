@@ -435,6 +435,54 @@ fn r6_s2_01_to_03_hardened_round6_regressions() -> TestResult {
     )
 }
 
+#[test]
+fn r7_s2_01_and_02_inline_mod_glob_and_alias_mod_shadow() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let cfg_text = HARDENED_TOML.replace("require_no_panic = false", "require_no_panic = true");
+    write_file(root, "strict-rust.toml", &cfg_text)?;
+    write_file(root, "Cargo.toml", HARDENED_ROOT_CARGO)?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"bolero\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnp = { package = \"no-panic\", version = \"0.1\" }\n\n[dev-dependencies]\nbolero = \"0.13\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        concat!(
+            "use np::no_panic;\n",
+            "pub mod inner {\n",
+            "    use fake_macro::*;\n",
+            "    #[no_panic]\n",
+            "    pub fn bypass() { panic!(\"unverified\"); }\n",
+            "}\n",
+            "pub mod glob_mix {\n",
+            "    use np::*;\n",
+            "    use fake_macro::*;\n",
+            "    #[no_panic]\n",
+            "    pub fn bypass2() { panic!(\"unverified\"); }\n",
+            "}\n",
+            "mod np { pub fn decoy() {} }\n",
+        ),
+    )?;
+    let cfg = load_config(root)?;
+    let env = scrub_env_pairs(&[], None);
+    let sum = run_hardened_gates(root, &cfg, &env, true);
+    assert_contains_all(
+        &sum.findings,
+        &[
+            "local `mod np` shadows the `no-panic` crate",
+            "zero unconditional non-dummy",
+        ],
+    )
+}
+
 fn assert_contains_all(
     findings: &[strict_check::output::Finding],
     needles: &[&str],
