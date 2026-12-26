@@ -694,10 +694,16 @@ fn proof_ok() {
     leaf_assume(v);
     mid_wrapper(v);
 }
+#[cfg(kani)]
+fn match_assume(x: u32) { match x { y => kani::assume(y > 0) } }
+#[cfg(kani)]
+fn opt_assume(x: Option<u32>) { if let Some(y) = x { kani::assume(y > 0); } }
 #[kani::proof]
 fn proof_cheating() {
     mid_wrapper(0);
     top_wrapper(0);
+    match_assume(0);
+    opt_assume(Some(0));
 }
 mod a {
     #[kani::proof]
@@ -717,8 +723,8 @@ mod c {
     write_file(root, "crates/core/src/lib.rs", src)?;
     let ac = anti_cheat::scan_anti_cheat(root);
     let hits = count_cheat_msg(&ac, "non-symbolic or composite argument");
-    if hits < 3 {
-        return Err(format!("expected >=3 transitive helper wrapper hits (mid, top local-copy, cross-mod reverse), got {hits}: {ac:#?}").into());
+    if hits < 5 {
+        return Err(format!("expected >=5 wrapper/pattern hits (mid, top, match, if-let, cross-mod reverse), got {hits}: {ac:#?}").into());
     }
     Ok(())
 }

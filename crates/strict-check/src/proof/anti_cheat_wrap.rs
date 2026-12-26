@@ -221,6 +221,30 @@ impl<'ast> Visit<'ast> for AssignEdgeCollector {
         }
         visit::visit_expr_binary(self, node);
     }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        let lhs: BTreeSet<String> = collect_pat_idents(&node.pat).into_iter().collect();
+        let rhs = collect_expr_idents(&node.expr);
+        if !lhs.is_empty() && !rhs.is_empty() {
+            self.edges.push((lhs, rhs));
+        }
+        visit::visit_expr_let(self, node);
+    }
+
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        let rhs = collect_expr_idents(&node.expr);
+        if rhs.is_empty() {
+            visit::visit_expr_match(self, node);
+            return;
+        }
+        for arm in &node.arms {
+            let lhs: BTreeSet<String> = collect_pat_idents(&arm.pat).into_iter().collect();
+            if !lhs.is_empty() {
+                self.edges.push((lhs, rhs.clone()));
+            }
+        }
+        visit::visit_expr_match(self, node);
+    }
 }
 
 fn is_assign_binop(op: &BinOp) -> bool {

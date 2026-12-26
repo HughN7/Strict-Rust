@@ -376,3 +376,11 @@ The single confirmed Round 10 finding (0 Critical, 1 High) was remediated, cover
 - **Surface 4:** `0 confirmed issues` (verified clean at `20fbb55`, untouched since).
 - **Surface 3 (`R10-S3-01`, 1 High):**
   - `R10-S3-01` (`proof/anti_cheat_wrap.rs` [new], `anti_cheat_helpers.rs`, `anti_cheat.rs`, `anti_cheat_scope.rs`, `proof/mod.rs`): added Pass 1 `FileHelperCollector` registering all top-level and inline-module `use` aliases, `#[kani::proof]` roots, `#[cfg(kani)]` free functions, and `#[cfg(kani)]` trait default methods before visiting function bodies; added fixed-point `anti_cheat_wrap::{analyze_helper_body, propagate_wrappers}` propagating parameter taint across local rebindings/assignments and transitive helper wrapper calls (and re-running after block-local `handle_block_item_stmt`).
+
+## Round 11 Adversarial Audit & Remediation (1 confirmed finding at `e65f7f5`, Surfaces 1, 2 & 4 CLEAN)
+The single confirmed Round 11 finding (0 Critical, 1 High) was remediated, added to `r10_s3_01_transitive_kani_helper_wrappers_caught` (`audit_round3_c.rs`), and verified with **Topdown `87 checked, 0 blocking, 0 advisory`**, **Clippy `0/0`**, and **`194/194` tests passing**.
+- **Surface 1:** `0 confirmed issues` (verified clean at `b79027e`, untouched since).
+- **Surface 2:** `0 confirmed issues` (verified clean at `14a991c`, untouched since).
+- **Surface 4:** `0 confirmed issues` (verified clean at `20fbb55`, untouched since).
+- **Surface 3 (`R11-S3-01`, 1 High):**
+  - `R11-S3-01` (`proof/anti_cheat_wrap.rs`): added `visit_expr_let` and `visit_expr_match` to `AssignEdgeCollector` (flattened for Topdown nesting depth <= 2) so `match x { y => kani::assume(y > 0) }` and `if let Some(y) = x { kani::assume(y > 0); }` propagate parameter taint into `HelperTable`.
