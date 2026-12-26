@@ -147,6 +147,21 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
 
 impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
+        struct UseAliasCollector<'a> {
+            helpers: &'a mut HelperTable,
+        }
+
+        impl<'a> Visit<'a> for UseAliasCollector<'_> {
+            fn visit_item_use(&mut self, item_use: &'a syn::ItemUse) {
+                self.helpers.record_use_tree(&item_use.tree);
+                visit::visit_item_use(self, item_use);
+            }
+        }
+
+        let mut use_collector = UseAliasCollector {
+            helpers: &mut self.helpers,
+        };
+        use_collector.visit_file(node);
         collect_item_use_aliases(&node.items, &mut self.kani_any_aliases);
         let mut reg = HelperRegCtx {
             parent_in_kani: self.kani_depth > 0,
@@ -176,7 +191,6 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             self.kani_depth = self.kani_depth.saturating_add(1);
         }
         let saved_aliases = self.kani_any_aliases.clone();
-        let saved_helper_aliases = self.helpers.snapshot_aliases();
         if let Some((_, items)) = &node.content {
             collect_item_use_aliases(items, &mut self.kani_any_aliases);
             let mut reg = HelperRegCtx {
@@ -188,7 +202,6 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             register_kani_helpers_in_items(items, &mut reg);
         }
         visit::visit_item_mod(self, node);
-        self.helpers.restore_aliases(saved_helper_aliases);
         self.kani_any_aliases = saved_aliases;
         if pushed {
             self.kani_depth = self.kani_depth.saturating_sub(1);
@@ -505,10 +518,8 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
     checker.check_block_depth(req.block, &mut scope, 0);
     let nested = checker.nested_items;
     let saved_aliases = ctx.kani_any_aliases.clone();
-    let saved_helper_aliases = ctx.helpers.snapshot_aliases();
     for entry in nested {
         ctx.kani_any_aliases = entry.kani_any_aliases;
-        ctx.helpers.restore_aliases(entry.helper_aliases);
         let pushed_kani = entry.in_kani && ctx.kani_depth == 0;
         if pushed_kani {
             ctx.kani_depth = ctx.kani_depth.saturating_add(1);
@@ -518,6 +529,5 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
             ctx.kani_depth = ctx.kani_depth.saturating_sub(1);
         }
     }
-    ctx.helpers.restore_aliases(saved_helper_aliases);
     ctx.kani_any_aliases = saved_aliases;
 }

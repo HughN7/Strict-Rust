@@ -623,7 +623,7 @@ pub fn macro_leading_and_colon() {
 }
 
 #[test]
-fn r8_s3_01_namespace_split_alias_cannot_shadow_helper() -> TestResult {
+fn r8_s3_01_and_r9_alias_shadow_and_qualified_alias_caught() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
@@ -633,9 +633,11 @@ fn r8_s3_01_namespace_split_alias_cannot_shadow_helper() -> TestResult {
         "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )?;
     let src = r#"
-#[cfg(kani)]
-fn helper(b: bool) { kani::assume(b); }
-
+#[cfg(kani)] fn helper(b: bool) { kani::assume(b); }
+#[cfg(kani)] fn foo(x: u32, _y: u32) { kani::assume(x > 0); }
+#[cfg(kani)] fn bar(_x: u32, y: u32) { kani::assume(y > 0); }
+#[kani::proof]
+fn legit() { let (a, b): (u32, u32) = (kani::any(), kani::any()); bar(a, b); }
 #[kani::proof]
 fn proof_ns_split() {
     use core::fmt as helper;
@@ -643,12 +645,28 @@ fn proof_ns_split() {
     if false { self::helper(s); }
     helper(false);
 }
+#[cfg(kani)]
+mod reexp {
+    pub use super::helper as exported_alias;
+}
+#[cfg(kani)]
+mod inner {
+    use super::bar as foo;
+    use super::helper as my_alias;
+    #[kani::proof]
+    fn cheat_shadow_and_qual_alias() {
+        let a: u32 = kani::any();
+        foo(a, 0);
+        self::my_alias(false);
+        super::reexp::exported_alias(false);
+    }
+}
 "#;
     write_file(root, "crates/core/src/lib.rs", src)?;
     let ac = anti_cheat::scan_anti_cheat(root);
     let hits = count_cheat_msg(&ac, "non-symbolic or composite argument");
-    if hits < 1 {
-        return Err(format!("R8-S3-01 expected namespace-split `helper(false)` to be caught: {ac:#?}").into());
+    if hits < 4 {
+        return Err(format!("expected >=4 helper hits (ns-split, shadow foo->bar, self::my_alias, reexp::exported_alias), got {hits}: {ac:#?}").into());
     }
     Ok(())
 }

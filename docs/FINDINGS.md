@@ -359,3 +359,12 @@ All 3 confirmed Round 8 findings (0 Critical, 2 High, 1 Medium) were remediated,
   - `R8-S2-02` (`hardened/no_panic_ast.rs`): updated `UseTree::Name` in `step_shadow_use_tree` to block non-alias imports of renamed `no-panic` aliases (`!prefix.is_empty() && aliases.contains(&name)`).
 - **Surface 3 (`R8-S3-01`, 1 High):**
   - `R8-S3-01` (`proof/anti_cheat_helpers.rs`): checked `self.entries.contains_key(name)` before alias lookup on every step of `HelperTable::resolve_name` (dropping `stepped &&`) so namespace-split `use core::fmt as helper;` cannot shadow a registered `#[cfg(kani)]` helper function.
+
+## Round 9 Adversarial Audit & Remediation (3 confirmed findings at `7d4848c`, Surfaces 1 & 4 CLEAN)
+All 3 confirmed Round 9 findings (0 Critical, 2 High, 1 Medium) were remediated, covered by regression tests (`audit_round2_b.rs`, `audit_round3_c.rs`), and verified with **Topdown `86 checked, 0 blocking, 0 advisory`**, **Clippy `0/0`**, and **`193/193` tests passing**.
+- **Surface 1:** `0 confirmed issues` (verified clean at `b79027e`, untouched since).
+- **Surface 4:** `0 confirmed issues` (verified clean at `20fbb55`, untouched since).
+- **Surface 2 (`R9-S2-01`, 1 Med):**
+  - `R9-S2-01` (`hardened/no_panic_ast.rs`, `hardened/mod.rs`): normalized `r#` prefixes in `path_segments_string`, used `ident_unraw(&seg.ident) == "cfg"` in `block_has_cfg_or_cfg_macro`, and matched `::cfg` / `::cfg_attr` suffixes in `visit_attribute` and `has_any_cfg_attr`. Moved `ident_unraw` to bottom of `no_panic_ast.rs` for Topdown callers-first order.
+- **Surface 3 (`R9-S3-01`..`02`, 2 High):**
+  - `R9-S3-01` & `R9-S3-02` (`proof/anti_cheat_helpers.rs`, `anti_cheat.rs`, `anti_cheat_scope.rs`, `anti_cheat_types.rs`): replaced single-target `HelperTable::aliases` with a monotone multimap `BTreeMap<String, BTreeSet<String>>`, collected all `ItemUse` aliases in a Pass 1 `UseAliasCollector` over `syn::File` (catching forward & cross-module `pub use ... as ...` re-exports), implemented cycle-guarded BFS `candidate_names` checking every reachable `self.entries` spec regardless of qualification (while keeping `is_method_syntax` unaliased), and removed redundant `snapshot_aliases`/`restore_aliases`/`helper_aliases`.

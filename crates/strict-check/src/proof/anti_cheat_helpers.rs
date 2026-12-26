@@ -23,7 +23,7 @@ pub(super) struct HelperTable {
     pub entries: BTreeMap<String, HelperParamSpec>,
     pub proof_roots: BTreeSet<String>,
     pub call_edges: BTreeMap<String, BTreeSet<String>>,
-    pub aliases: BTreeMap<String, String>,
+    pub aliases: BTreeMap<String, BTreeSet<String>>,
 }
 
 pub(super) struct HelperFnInput<'a> {
@@ -52,14 +52,6 @@ impl HelperTable {
         }
     }
 
-    pub(super) fn snapshot_aliases(&self) -> BTreeMap<String, String> {
-        self.aliases.clone()
-    }
-
-    pub(super) fn restore_aliases(&mut self, saved: BTreeMap<String, String>) {
-        self.aliases = saved;
-    }
-
     pub(super) fn record_use_tree(&mut self, root_tree: &UseTree) {
         let mut stack = vec![root_tree];
         while let Some(tree) = stack.pop() {
@@ -68,7 +60,9 @@ impl HelperTable {
                 UseTree::Group(group) => stack.extend(group.items.iter()),
                 UseTree::Rename(node) if ident_unraw(&node.rename) != "_" => {
                     self.aliases
-                        .insert(ident_unraw(&node.rename), ident_unraw(&node.ident));
+                        .entry(ident_unraw(&node.rename))
+                        .or_default()
+                        .insert(ident_unraw(&node.ident));
                 }
                 UseTree::Rename(_) | UseTree::Name(_) | UseTree::Glob(_) => {}
             }
@@ -79,13 +73,8 @@ impl HelperTable {
         self.proof_roots.insert(name);
     }
 
-    pub(super) fn is_registered(&self, name: &str, use_aliases: bool) -> bool {
-        let resolved = if use_aliases {
-            self.resolve_name(name)
-        } else {
-            name
-        };
-        self.entries.contains_key(resolved)
+    pub(super) fn is_registered(&self, name: &str) -> bool {
+        !self.candidate_names(name, false).is_empty()
     }
 
     pub(super) fn register_fn(&mut self, input: HelperFnInput<'_>, findings: &mut Vec<Finding>) {
@@ -136,8 +125,6 @@ impl HelperTable {
             return;
         };
         let fn_name = ident_unraw(&seg.ident);
-        let is_qualified =
-            ep.qself.is_some() || ep.path.leading_colon.is_some() || ep.path.segments.len() > 1;
         let collected: Vec<&Expr> = call.args.iter().collect();
         let req = SpecCheckReq {
             ctx,
@@ -145,7 +132,6 @@ impl HelperTable {
             span: seg.ident.span(),
             args: &collected,
             is_method_syntax: false,
-            use_aliases: !is_qualified,
         };
         self.check_args_against_spec(&req, findings);
     }
@@ -166,48 +152,60 @@ impl HelperTable {
             span: mcall.method.span(),
             args: &collected,
             is_method_syntax: true,
-            use_aliases: false,
         };
         self.check_args_against_spec(&req, findings);
     }
 
     fn check_args_against_spec(&mut self, req: &SpecCheckReq<'_>, findings: &mut Vec<Finding>) {
-        let resolved_name = if req.use_aliases {
-            self.resolve_name(req.fn_name).to_owned()
-        } else {
-            req.fn_name.to_owned()
-        };
-        let Some(spec) = self.entries.get(&resolved_name) else {
-            return;
-        };
-        self.call_edges
-            .entry(req.ctx.caller_name.to_owned())
-            .or_default()
-            .insert(resolved_name);
-        let shift = usize::from(req.is_method_syntax && !spec.has_receiver);
-        for &idx in &spec.assumed_indices {
-            let Some(adj_idx) = idx.checked_add(shift) else {
+        let candidates = self.candidate_names(req.fn_name, req.is_method_syntax);
+        for resolved_name in candidates {
+            let Some(spec) = self.entries.get(&resolved_name) else {
                 continue;
             };
-            let Some(arg) = req.args.get(adj_idx) else {
-                continue;
-            };
-            check_single_helper_arg(req, arg, findings);
+            self.call_edges
+                .entry(req.ctx.caller_name.to_owned())
+                .or_default()
+                .insert(resolved_name);
+            let shift = usize::from(req.is_method_syntax && !spec.has_receiver);
+            for &idx in &spec.assumed_indices {
+                let Some(adj_idx) = idx.checked_add(shift) else {
+                    continue;
+                };
+                let Some(arg) = req.args.get(adj_idx) else {
+                    continue;
+                };
+                check_single_helper_arg(req, arg, findings);
+            }
         }
     }
 
-    fn resolve_name<'a>(&'a self, mut name: &'a str) -> &'a str {
-        let mut seen = BTreeSet::new();
-        while seen.insert(name) {
-            if self.entries.contains_key(name) {
-                break;
+    fn candidate_names(&self, start: &str, is_method_syntax: bool) -> Vec<String> {
+        let mut matched = Vec::new();
+        if is_method_syntax {
+            if self.entries.contains_key(start) {
+                matched.push(start.to_owned());
             }
-            let Some(next) = self.aliases.get(name) else {
-                break;
-            };
-            name = next.as_str();
+            return matched;
         }
-        name
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        seen.insert(start.to_owned());
+        queue.push_back(start.to_owned());
+        while let Some(name) = queue.pop_front() {
+            if self.entries.contains_key(&name) {
+                matched.push(name.clone());
+            }
+            let Some(targets) = self.aliases.get(&name) else {
+                continue;
+            };
+            queue.extend(
+                targets
+                    .iter()
+                    .filter(|target| seen.insert((*target).clone()))
+                    .cloned(),
+            );
+        }
+        matched
     }
 
     pub(super) fn finalize(&self, rel_file: &str, findings: &mut Vec<Finding>) {
@@ -242,7 +240,6 @@ struct SpecCheckReq<'a> {
     span: Span,
     args: &'a [&'a Expr],
     is_method_syntax: bool,
-    use_aliases: bool,
 }
 
 fn check_single_helper_arg(req: &SpecCheckReq<'_>, arg: &Expr, findings: &mut Vec<Finding>) {

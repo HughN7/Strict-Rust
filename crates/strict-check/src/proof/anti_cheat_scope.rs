@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use syn::{BinOp, Expr, Stmt};
 
@@ -17,7 +17,6 @@ use super::shared::emit_cheat;
 pub(super) struct NestedItem<'ast> {
     pub item: &'ast syn::Item,
     pub in_kani: bool,
-    pub helper_aliases: BTreeMap<String, String>,
     pub kani_any_aliases: BTreeSet<String>,
 }
 
@@ -39,7 +38,6 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         depth: usize,
     ) {
         let saved_aliases = self.kani_any_aliases.clone();
-        let saved_helper_aliases = self.helpers.snapshot_aliases();
         for stmt in &block.stmts {
             if let Stmt::Item(item) = stmt {
                 super::anti_cheat_types::handle_block_item_stmt(self, item);
@@ -48,7 +46,6 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         for stmt in &block.stmts {
             self.check_stmt(stmt, scope, depth);
         }
-        self.helpers.restore_aliases(saved_helper_aliases);
         self.kani_any_aliases = saved_aliases;
     }
 
@@ -57,7 +54,6 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             Stmt::Item(item) => self.nested_items.push(NestedItem {
                 item,
                 in_kani: self.in_kani,
-                helper_aliases: self.helpers.snapshot_aliases(),
                 kani_any_aliases: self.kani_any_aliases.clone(),
             }),
             Stmt::Expr(expr, _) => self.check_expr(expr, scope, depth),

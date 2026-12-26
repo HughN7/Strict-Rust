@@ -529,6 +529,46 @@ fn r8_s2_01_and_02_raw_ident_and_alias_use_name_shadow() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn r9_s2_01_raw_cfg_macro_and_attr_caught() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let cfg_text = HARDENED_TOML.replace("require_no_panic = false", "require_no_panic = true");
+    write_file(root, "strict-rust.toml", &cfg_text)?;
+    write_file(root, "Cargo.toml", HARDENED_ROOT_CARGO)?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"bolero\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nno-panic = \"0.1\"\n\n[dev-dependencies]\nbolero = \"0.13\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        concat!(
+            "#[no_panic::no_panic]\n",
+            "pub fn bypass_raw_cfg() { if r#cfg!(debug_assertions) { panic!(\"boom\"); } }\n",
+            "#[r#cfg(not(test))]\n",
+            "#[no_panic::no_panic]\n",
+            "pub fn gated() -> u32 { 1 }\n",
+        ),
+    )?;
+    let cfg = load_config(root)?;
+    let env = scrub_env_pairs(&[], None);
+    let sum = run_hardened_gates(root, &cfg, &env, true);
+    assert_contains_all(
+        &sum.findings,
+        &[
+            "contains `#[cfg]`/`#[cfg_attr]`/`cfg!(...)`",
+            "zero unconditional non-dummy",
+        ],
+    )
+}
+
 fn assert_contains_all(
     findings: &[strict_check::output::Finding],
     needles: &[&str],

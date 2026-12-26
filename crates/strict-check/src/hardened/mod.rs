@@ -458,7 +458,10 @@ fn parse_test_result_counts(rest: &str) -> (usize, usize) {
 pub(super) fn path_segments_string(path: &syn::Path) -> String {
     path.segments
         .iter()
-        .map(|seg| seg.ident.to_string())
+        .map(|seg| {
+            let raw = seg.ident.to_string();
+            raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+        })
         .collect::<Vec<_>>()
         .join("::")
 }

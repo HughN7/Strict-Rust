@@ -418,11 +418,6 @@ fn step_shadow_use_tree<'a>(
     }
 }
 
-fn ident_unraw(ident: &syn::Ident) -> String {
-    let raw = ident.to_string();
-    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
-}
-
 fn block_has_cfg_or_cfg_macro(block: &syn::Block) -> bool {
     struct CfgFinder {
         found: bool,
@@ -431,7 +426,11 @@ fn block_has_cfg_or_cfg_macro(block: &syn::Block) -> bool {
     impl<'ast> Visit<'ast> for CfgFinder {
         fn visit_attribute(&mut self, node: &'ast Attribute) {
             let path = path_segments_string(node.path());
-            if path == "cfg" || path == "cfg_attr" {
+            if path == "cfg"
+                || path == "cfg_attr"
+                || path.ends_with("::cfg")
+                || path.ends_with("::cfg_attr")
+            {
                 self.found = true;
             }
             visit::visit_attribute(self, node);
@@ -442,7 +441,7 @@ fn block_has_cfg_or_cfg_macro(block: &syn::Block) -> bool {
                 .path
                 .segments
                 .last()
-                .is_some_and(|seg| seg.ident == "cfg")
+                .is_some_and(|seg| ident_unraw(&seg.ident) == "cfg")
             {
                 self.found = true;
             }
@@ -470,7 +469,10 @@ fn is_eligible_no_panic_fn(
 fn has_any_cfg_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let path = path_segments_string(attr.path());
-        path == "cfg" || path == "cfg_attr"
+        path == "cfg"
+            || path == "cfg_attr"
+            || path.ends_with("::cfg")
+            || path.ends_with("::cfg_attr")
     })
 }
 
@@ -488,4 +490,9 @@ fn has_verified_no_panic_attr(
             .iter()
             .any(|alias| path == format!("{alias}::no_panic"))
     })
+}
+
+fn ident_unraw(ident: &syn::Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
 }
