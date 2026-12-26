@@ -43,6 +43,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
                 super::anti_cheat_types::handle_block_item_stmt(self, item);
             }
         }
+        self.helpers.propagate_transitive_helpers();
         for stmt in &block.stmts {
             self.check_stmt(stmt, scope, depth);
         }

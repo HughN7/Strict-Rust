@@ -671,6 +671,58 @@ mod inner {
     Ok(())
 }
 
+#[test]
+fn r10_s3_01_transitive_kani_helper_wrappers_caught() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    let src = r#"
+#[cfg(kani)]
+fn leaf_assume(x: u32) { kani::assume(x > 10); }
+#[cfg(kani)]
+fn mid_wrapper(x: u32) { leaf_assume(x); }
+#[cfg(kani)]
+fn top_wrapper(x: u32) { let y = x; mid_wrapper(y); }
+#[kani::proof]
+fn proof_ok() {
+    let v: u32 = kani::any();
+    leaf_assume(v);
+    mid_wrapper(v);
+}
+#[kani::proof]
+fn proof_cheating() {
+    mid_wrapper(0);
+    top_wrapper(0);
+}
+mod a {
+    #[kani::proof]
+    fn rev_proof() { super::b::wrap(0); }
+}
+mod b {
+    #[cfg(kani)]
+    pub(super) fn wrap(x: u32) { super::c::leaf_c(x); }
+}
+mod c {
+    #[cfg(kani)]
+    pub(super) fn leaf_c(x: u32) { kani::assume(x > 5); }
+    #[kani::proof]
+    fn c_ok() { let z: u32 = kani::any(); leaf_c(z); }
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let ac = anti_cheat::scan_anti_cheat(root);
+    let hits = count_cheat_msg(&ac, "non-symbolic or composite argument");
+    if hits < 3 {
+        return Err(format!("expected >=3 transitive helper wrapper hits (mid, top local-copy, cross-mod reverse), got {hits}: {ac:#?}").into());
+    }
+    Ok(())
+}
+
 fn count_cheat_msg(findings: &[strict_check::output::Finding], needle: &str) -> usize {
     findings
         .iter()

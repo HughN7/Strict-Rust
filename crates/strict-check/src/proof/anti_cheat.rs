@@ -147,29 +147,43 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
 
 impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
-        struct UseAliasCollector<'a> {
+        struct FileHelperCollector<'a> {
+            kani_depth: usize,
+            rel_file: &'a str,
             helpers: &'a mut HelperTable,
+            findings: &'a mut Vec<Finding>,
         }
 
-        impl<'a> Visit<'a> for UseAliasCollector<'_> {
+        impl<'a> Visit<'a> for FileHelperCollector<'_> {
             fn visit_item_use(&mut self, item_use: &'a syn::ItemUse) {
                 self.helpers.record_use_tree(&item_use.tree);
                 visit::visit_item_use(self, item_use);
             }
+            fn visit_item_mod(&mut self, item_mod: &'a syn::ItemMod) {
+                let pushed = has_kani_context_attr(&item_mod.attrs);
+                if pushed { self.kani_depth = self.kani_depth.saturating_add(1); }
+                visit::visit_item_mod(self, item_mod);
+                if pushed { self.kani_depth = self.kani_depth.saturating_sub(1); }
+            }
+            fn visit_item_fn(&mut self, item_fn: &'a syn::ItemFn) {
+                let mut reg = HelperRegCtx { parent_in_kani: self.kani_depth > 0, rel_file: self.rel_file, helpers: self.helpers, findings: self.findings };
+                register_free_fn_or_root(item_fn, &mut reg);
+            }
+            fn visit_item_trait(&mut self, item_trait: &'a syn::ItemTrait) {
+                let mut reg = HelperRegCtx { parent_in_kani: self.kani_depth > 0, rel_file: self.rel_file, helpers: self.helpers, findings: self.findings };
+                register_trait_helpers(item_trait, &mut reg);
+            }
         }
 
-        let mut use_collector = UseAliasCollector {
-            helpers: &mut self.helpers,
-        };
-        use_collector.visit_file(node);
-        collect_item_use_aliases(&node.items, &mut self.kani_any_aliases);
-        let mut reg = HelperRegCtx {
-            parent_in_kani: self.kani_depth > 0,
+        let mut collector = FileHelperCollector {
+            kani_depth: usize::from(self.kani_depth > 0),
             rel_file: self.rel_file,
             helpers: &mut self.helpers,
             findings: self.findings,
         };
-        register_kani_helpers_in_items(&node.items, &mut reg);
+        collector.visit_file(node);
+        self.helpers.propagate_transitive_helpers();
+        collect_item_use_aliases(&node.items, &mut self.kani_any_aliases);
         visit::visit_file(self, node);
     }
 
@@ -193,13 +207,6 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         let saved_aliases = self.kani_any_aliases.clone();
         if let Some((_, items)) = &node.content {
             collect_item_use_aliases(items, &mut self.kani_any_aliases);
-            let mut reg = HelperRegCtx {
-                parent_in_kani: self.kani_depth > 0,
-                rel_file: self.rel_file,
-                helpers: &mut self.helpers,
-                findings: self.findings,
-            };
-            register_kani_helpers_in_items(items, &mut reg);
         }
         visit::visit_item_mod(self, node);
         self.kani_any_aliases = saved_aliases;
@@ -409,18 +416,6 @@ pub(super) struct HelperRegCtx<'a> {
     pub rel_file: &'a str,
     pub helpers: &'a mut HelperTable,
     pub findings: &'a mut Vec<Finding>,
-}
-
-fn register_kani_helpers_in_items(items: &[syn::Item], reg: &mut HelperRegCtx<'_>) {
-    for item in items {
-        if let syn::Item::Use(use_item) = item {
-            reg.helpers.record_use_tree(&use_item.tree);
-        } else if let syn::Item::Fn(item_fn) = item {
-            register_free_fn_or_root(item_fn, reg);
-        } else if let syn::Item::Trait(item_trait) = item {
-            register_trait_helpers(item_trait, reg);
-        }
-    }
 }
 
 fn register_free_fn_or_root(item_fn: &syn::ItemFn, reg: &mut HelperRegCtx<'_>) {

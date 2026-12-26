@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use proc_macro2::Span;
 use syn::punctuated::Punctuated;
-use syn::visit::{self, Visit};
 use syn::{Expr, FnArg, Token, UseTree, Visibility};
 
 use crate::output::Finding;
 
 use super::anti_cheat_assume::collect_pat_idents;
-use super::anti_cheat_eval::{collect_expr_idents, expr_contains_call};
+use super::anti_cheat_eval::expr_contains_call;
 use super::shared::{emit_cheat, ident_unraw, syn_path_normalized};
 
 #[derive(Default)]
@@ -24,6 +23,7 @@ pub(super) struct HelperTable {
     pub proof_roots: BTreeSet<String>,
     pub call_edges: BTreeMap<String, BTreeSet<String>>,
     pub aliases: BTreeMap<String, BTreeSet<String>>,
+    pub pending_wrappers: Vec<super::anti_cheat_wrap::PendingHelper>,
 }
 
 pub(super) struct HelperFnInput<'a> {
@@ -49,6 +49,7 @@ impl HelperTable {
             proof_roots: BTreeSet::new(),
             call_edges: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            pending_wrappers: Vec::new(),
         }
     }
 
@@ -80,7 +81,19 @@ impl HelperTable {
     pub(super) fn register_fn(&mut self, input: HelperFnInput<'_>, findings: &mut Vec<Finding>) {
         let has_receiver = matches!(input.inputs.first(), Some(FnArg::Receiver(_)));
         let param_sets = extract_param_ident_sets(input.inputs);
-        let assumed_indices = find_assumed_param_indices(&param_sets, input.block);
+        let (assumed_indices, forwarded_calls) =
+            super::anti_cheat_wrap::analyze_helper_body(&param_sets, input.block);
+        let is_pub = matches!(input.vis, Visibility::Public(_) | Visibility::Restricted(_));
+        if !forwarded_calls.is_empty() {
+            self.pending_wrappers
+                .push(super::anti_cheat_wrap::PendingHelper {
+                    name: input.name.clone(),
+                    is_pub,
+                    is_trait_method: input.is_trait_method,
+                    has_receiver,
+                    forwarded_calls,
+                });
+        }
         if assumed_indices.is_empty() {
             return;
         }
@@ -96,7 +109,6 @@ impl HelperTable {
             );
             return;
         }
-        let is_pub = matches!(input.vis, Visibility::Public(_) | Visibility::Restricted(_));
         self.entries.insert(
             input.name,
             HelperParamSpec {
@@ -106,6 +118,11 @@ impl HelperTable {
                 assumed_indices,
             },
         );
+    }
+
+    pub(super) fn propagate_transitive_helpers(&mut self) {
+        let pending = self.pending_wrappers.clone();
+        super::anti_cheat_wrap::propagate_wrappers(&pending, self);
     }
 
     pub(super) fn record_call(
@@ -179,7 +196,7 @@ impl HelperTable {
         }
     }
 
-    fn candidate_names(&self, start: &str, is_method_syntax: bool) -> Vec<String> {
+    pub(super) fn candidate_names(&self, start: &str, is_method_syntax: bool) -> Vec<String> {
         let mut matched = Vec::new();
         if is_method_syntax {
             if self.entries.contains_key(start) {
@@ -333,52 +350,6 @@ fn extract_param_ident_sets(inputs: &Punctuated<FnArg, Token![,]>) -> Vec<BTreeS
             FnArg::Receiver(_) => BTreeSet::from([String::from("self")]),
         })
         .collect()
-}
-
-fn find_assumed_param_indices(
-    param_sets: &[BTreeSet<String>],
-    block: &syn::Block,
-) -> BTreeSet<usize> {
-    struct AssumeParamFinder<'a> {
-        param_sets: &'a [BTreeSet<String>],
-        indices: BTreeSet<usize>,
-    }
-
-    impl<'ast> Visit<'ast> for AssumeParamFinder<'_> {
-        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-            record_assume_param_hits(self.param_sets, node, &mut self.indices);
-            visit::visit_expr_call(self, node);
-        }
-    }
-
-    let mut finder = AssumeParamFinder {
-        param_sets,
-        indices: BTreeSet::new(),
-    };
-    finder.visit_block(block);
-    finder.indices
-}
-
-fn record_assume_param_hits(
-    param_sets: &[BTreeSet<String>],
-    node: &syn::ExprCall,
-    indices: &mut BTreeSet<usize>,
-) {
-    let Expr::Path(ep) = &*node.func else {
-        return;
-    };
-    if syn_path_normalized(&ep.path) != "kani::assume" {
-        return;
-    }
-    for ident in node.args.iter().flat_map(collect_expr_idents) {
-        let root = ident.split('.').next().unwrap_or(ident.as_str());
-        let hits = param_sets
-            .iter()
-            .enumerate()
-            .filter(|(_, pset)| pset.contains(&ident) || pset.contains(root))
-            .map(|(pos, _)| pos);
-        indices.extend(hits);
-    }
 }
 
 pub(super) fn check_forbidden_use_admit_assume(
