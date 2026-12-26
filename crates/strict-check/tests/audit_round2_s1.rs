@@ -312,9 +312,20 @@ fn r3_s1_fix_flag_dir_and_symlink_review_isolation() -> TestResult {
     for fix_cmd in [
         "cargo clippy --fix --all-targets --allow-dirty --allow-staged",
         "cargo check --fix --allow-no-vcs",
+        "cargo nextest run --config-file crates/app-core/src/evil.toml",
+        "cargo nextest run --user-config-file crates/app-core/src/evil.toml",
+        "cargo nextest run -P evil",
     ] {
         if evaluate_shell_command(Role::Builder, fix_cmd).is_ok() {
-            return Err(format!("R3-S1-01 `{fix_cmd}` must be blocked").into());
+            return Err(format!("R3/R4-S1 `{fix_cmd}` must be blocked").into());
+        }
+    }
+    for ok_cmd in [
+        "cargo nextest run -p app-core",
+        "cargo nextest list --all-features --message-format json",
+    ] {
+        if evaluate_shell_command(Role::Builder, ok_cmd).is_err() {
+            return Err(format!("safe `{ok_cmd}` must remain allowed").into());
         }
     }
     // R3-S1-02/03: directory and symlink removal + OsString snapshot API

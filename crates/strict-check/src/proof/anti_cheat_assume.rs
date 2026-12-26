@@ -58,6 +58,41 @@ fn is_declared_in_scope(name: &str, local_declared: &BTreeSet<String>) -> bool {
         .is_some_and(|root| local_declared.contains(root))
 }
 
+pub(super) fn check_standalone_call_cheat(
+    rel_file: &str,
+    in_kani: bool,
+    call: &syn::ExprCall,
+    findings: &mut Vec<Finding>,
+) {
+    let empty_scope = ScopeState::default();
+    let mut call_ctx = CallCheckCtx {
+        rel_file,
+        in_kani,
+        scope: &empty_scope,
+        findings,
+    };
+    check_call_cheat(&mut call_ctx, call);
+}
+
+pub(super) fn seed_fn_scope(
+    inputs: &syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]>,
+    in_kani: bool,
+) -> ScopeState {
+    let mut scope = ScopeState::default();
+    if !in_kani {
+        return scope;
+    }
+    for arg in inputs {
+        let syn::FnArg::Typed(pat_type) = arg else {
+            continue;
+        };
+        for name in collect_pat_idents(&pat_type.pat) {
+            scope.symbolic_vars.insert(name);
+        }
+    }
+    scope
+}
+
 pub(super) fn remove_shadowed_use_names(root_tree: &UseTree, aliases: &mut BTreeSet<String>) {
     let mut stack = vec![root_tree];
     while let Some(tree) = stack.pop() {

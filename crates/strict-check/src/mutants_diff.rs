@@ -112,11 +112,8 @@ fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String,
         String::from("**/tests/**"),
         String::from("tests.rs"),
         String::from("tests/**"),
-        String::from("**/benches/**"),
         String::from("benches/**"),
-        String::from("**/examples/**"),
         String::from("examples/**"),
-        String::from("**/build.rs"),
         String::from("build.rs"),
     ])
     .map_err(|err| format!("failed to build test exclude globs: {err}"))?;
@@ -132,7 +129,7 @@ fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String,
     };
     for member in members {
         if member.is_dir() {
-            collect_untracked_rs_in_dir(&member, &mut scan_ctx);
+            collect_untracked_rs_in_dir(&member, &member, &mut scan_ctx);
         }
     }
 
@@ -145,7 +142,7 @@ fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String,
     Ok(out)
 }
 
-fn collect_untracked_rs_in_dir(src_dir: &Path, ctx: &mut UntrackedScanCtx<'_>) {
+fn collect_untracked_rs_in_dir(member_dir: &Path, src_dir: &Path, ctx: &mut UntrackedScanCtx<'_>) {
     let walker = WalkDir::new(src_dir)
         .follow_links(false)
         .into_iter()
@@ -163,7 +160,8 @@ fn collect_untracked_rs_in_dir(src_dir: &Path, ctx: &mut UntrackedScanCtx<'_>) {
         let Some(rel) = normalize_rel_path(ctx.root, entry.path()) else {
             continue;
         };
-        if !ctx.tracked.contains(&rel) && !ctx.test_excludes.is_match(&rel) {
+        let member_rel = normalize_rel_path(member_dir, entry.path()).unwrap_or_else(|| rel.clone());
+        if !ctx.tracked.contains(&rel) && !ctx.test_excludes.is_match(&member_rel) {
             ctx.out.insert(rel);
         }
     }

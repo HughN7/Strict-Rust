@@ -352,7 +352,7 @@ fn step_use_admit_assume<'a>(
         UseTree::Group(group) => stack.extend(group.items.iter()),
         UseTree::Name(name_node) => {
             let name = ident_unraw(&name_node.ident);
-            if matches!(name.as_str(), "admit" | "assume") {
+            if matches!(name.as_str(), "admit" | "assume" | "include") {
                 emit_cheat(
                     findings,
                     rel_file,
@@ -363,7 +363,7 @@ fn step_use_admit_assume<'a>(
         }
         UseTree::Rename(rename_node) => {
             let name = ident_unraw(&rename_node.ident);
-            if matches!(name.as_str(), "admit" | "assume") {
+            if matches!(name.as_str(), "admit" | "assume" | "include") {
                 emit_cheat(
                     findings,
                     rel_file,

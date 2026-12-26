@@ -328,6 +328,83 @@ fn round3_cheats() {
     Ok(())
 }
 
+#[test]
+fn r4_s3_01_to_05_critical_round4_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "strict-rust.toml", CRIT_TOML)?;
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    )?;
+    let src = r#"
+use core::include as inc;
+use kani::any;
+use kani::any as my_any;
+
+fn concrete() -> u32 { 42 }
+struct S;
+#[cfg(kani)]
+impl S {
+    fn cheat(any: fn() -> u32) {
+        let x = any();
+        kani::assume(x == 0);
+    }
+    include!(concat!("cheat", ".txt"));
+}
+
+#[kani::proof]
+fn local_trait_and_sibling_shadow() {
+    trait LocalCheat {
+        fn bad_def(x: u32) { kani::assume(x == 0); }
+    }
+    struct Loc;
+    impl LocalCheat for Loc {}
+    Loc::bad_def(42);
+
+    fn my_any() -> u32 { 42 }
+    fn inner() {
+        let val = my_any();
+        kani::assume(val == 0);
+    }
+    inner();
+
+    let _arr: [u8; include!(concat!("n", ".txt"))] = [0];
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let cfg = load_config(root)?;
+    let pc = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(&pc, "SR-C-PURE-CORE", &["core::include"])?;
+    let ac = anti_cheat::scan_anti_cheat(root);
+    assert_rule_messages(
+        &ac,
+        "SR-C-PROOF-CHEAT",
+        &["aliasing `include`", "bad_def", "non-literal `include!(...)`"],
+    )?;
+    let mut non_sym_hits = 0usize;
+    let mut non_lit_hits = 0usize;
+    for finding in &ac {
+        if finding.rule == "SR-C-PROOF-CHEAT" && finding.message.contains("non-`kani::any` call") {
+            non_sym_hits = non_sym_hits.saturating_add(1);
+        }
+        if finding.rule == "SR-C-PROOF-CHEAT" && finding.message.contains("non-literal `include!(...)`") {
+            non_lit_hits = non_lit_hits.saturating_add(1);
+        }
+    }
+    if non_sym_hits < 2 || non_lit_hits < 2 {
+        return Err(format!("expected >=2 non-`kani::any` and >=2 non-literal include hits (got {non_sym_hits}, {non_lit_hits}): {ac:#?}").into());
+    }
+    Ok(())
+}
+
 fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {

@@ -232,35 +232,39 @@ pub(super) fn resolve_include_candidate(
     if !inc.is_mod_path {
         return parent.join(&inc.rel_path);
     }
-    if !inc.mod_subdir.as_os_str().is_empty() {
-        return parent.join(&inc.mod_subdir).join(&inc.rel_path);
+    let stem = source_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !matches!(*name, "lib" | "main" | "mod"));
+    if let Some(stem_name) = stem {
+        let stem_candidate = parent
+            .join(stem_name)
+            .join(&inc.mod_subdir)
+            .join(&inc.rel_path);
+        if stem_candidate.exists() || std::fs::symlink_metadata(&stem_candidate).is_ok() {
+            return stem_candidate;
+        }
     }
-    let Some(stem) = source_path.file_stem().and_then(|name| name.to_str()) else {
-        return parent.join(&inc.rel_path);
-    };
-    if matches!(stem, "lib" | "main" | "mod") {
-        return parent.join(&inc.rel_path);
-    }
-    let subdir_candidate = parent.join(stem).join(&inc.rel_path);
-    if subdir_candidate.exists() || std::fs::symlink_metadata(&subdir_candidate).is_ok() {
-        subdir_candidate
-    } else {
-        parent.join(&inc.rel_path)
-    }
+    parent.join(&inc.mod_subdir).join(&inc.rel_path)
 }
 
 pub(super) fn check_non_src_include(
     ctx: &mut super::ScanCtx<'_>,
+    item: &super::ScanQueueItem,
     source_rel: &str,
     span: Span,
     canon: &std::path::Path,
-    is_in_src: bool,
 ) {
-    if !is_in_src {
+    if !item.is_in_src {
         return;
     }
-    let target_rel = super::display_rel_path(ctx.root, &ctx.canonical_root, canon);
-    if is_non_src_rs_path(&target_rel) {
+    let canon_member = match std::fs::canonicalize(&item.member_dir) {
+        Ok(canon) => canon,
+        Err(_) => item.member_dir.clone(),
+    };
+    let member_rel = super::display_rel_path(&item.member_dir, &canon_member, canon);
+    if is_non_src_member_path(&member_rel) {
+        let target_rel = super::display_rel_path(ctx.root, &ctx.canonical_root, canon);
         super::emit_parse_span(
             &mut ctx.findings,
             source_rel,
@@ -272,17 +276,14 @@ pub(super) fn check_non_src_include(
     }
 }
 
-pub(super) fn is_non_src_rs_path(rel: &str) -> bool {
-    rel.starts_with("tests/")
-        || rel.contains("/tests/")
-        || rel == "tests.rs"
-        || rel.ends_with("/tests.rs")
-        || rel.starts_with("benches/")
-        || rel.contains("/benches/")
-        || rel.starts_with("examples/")
-        || rel.contains("/examples/")
-        || rel == "build.rs"
-        || rel.ends_with("/build.rs")
+pub(super) fn is_non_src_member_path(member_rel: &str) -> bool {
+    member_rel == "build.rs"
+        || member_rel.starts_with("examples/")
+        || member_rel.starts_with("benches/")
+        || member_rel.starts_with("tests/")
+        || member_rel == "tests.rs"
+        || member_rel.ends_with("/tests.rs")
+        || member_rel.contains("/tests/")
 }
 
 pub(super) fn resolve_inline_mod_dir(scanner: &mut FileScanner<'_>, node: &syn::ItemMod) -> String {

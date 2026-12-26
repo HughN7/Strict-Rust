@@ -203,7 +203,9 @@ fn try_scan_macro_path(
         emit_pure_core_alias_error(ctx.rel_file, span, &joined, ctx.findings);
     }
     check_macro_io_or_directive(ctx, &joined, span, trees, next_pos);
-    if is_isolated_macro_arg(trees, pos, next_pos) && FORBIDDEN_IO_MACROS.contains(&last_seg) {
+    if is_isolated_macro_arg(trees, pos, next_pos)
+        && (last_seg == "include" || FORBIDDEN_IO_MACROS.contains(&last_seg))
+    {
         let (line, col) = span_pos(span);
         ctx.findings.push(
             Finding::error(

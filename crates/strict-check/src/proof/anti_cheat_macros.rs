@@ -100,6 +100,41 @@ pub(super) fn scoped_block_ref(expr: &syn::Expr) -> Option<(&syn::Block, bool)> 
     }
 }
 
+pub(super) fn collect_type_macros_and_exprs(
+    ty: &syn::Type,
+) -> (Vec<&syn::Macro>, Vec<&syn::Expr>) {
+    struct TypeCollector<'ast> {
+        macros: Vec<&'ast syn::Macro>,
+        exprs: Vec<&'ast syn::Expr>,
+    }
+
+    impl<'ast> Visit<'ast> for TypeCollector<'ast> {
+        fn visit_type_macro(&mut self, node: &'ast syn::TypeMacro) {
+            self.macros.push(&node.mac);
+            visit::visit_type_macro(self, node);
+        }
+
+        fn visit_type_array(&mut self, node: &'ast syn::TypeArray) {
+            self.exprs.push(&node.len);
+            visit::visit_type_array(self, node);
+        }
+
+        fn visit_generic_argument(&mut self, node: &'ast syn::GenericArgument) {
+            if let syn::GenericArgument::Const(expr) = node {
+                self.exprs.push(expr);
+            }
+            visit::visit_generic_argument(self, node);
+        }
+    }
+
+    let mut collector = TypeCollector {
+        macros: Vec::new(),
+        exprs: Vec::new(),
+    };
+    collector.visit_type(ty);
+    (collector.macros, collector.exprs)
+}
+
 pub(super) fn scan_sig_attrs(rel_file: &str, sig: &syn::Signature, findings: &mut Vec<Finding>) {
     struct SigAttrScanner<'a> {
         rel_file: &'a str,

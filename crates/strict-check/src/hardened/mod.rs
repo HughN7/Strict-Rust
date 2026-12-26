@@ -2,6 +2,7 @@ mod bolero;
 mod bolero_ast;
 mod no_panic;
 mod no_panic_ast;
+mod profiles;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -44,6 +45,7 @@ pub(super) struct MemberPackage {
 pub(super) struct IncludedTarget {
     pub rel_path: PathBuf,
     pub is_mod_path: bool,
+    pub blocked_by_cfg: bool,
 }
 
 #[must_use]
@@ -204,40 +206,61 @@ pub(super) fn collect_rs_includes(
 ) -> Vec<IncludedTarget> {
     struct IncludeCollector {
         skip_cfg_test: bool,
+        cfg_depth: usize,
         targets: Vec<IncludedTarget>,
     }
 
     impl<'ast> Visit<'ast> for IncludeCollector {
         fn visit_item(&mut self, item: &'ast syn::Item) {
-            if self.skip_cfg_test && has_cfg_test_attr(item_attrs(item)) {
+            let attrs = item_attrs(item);
+            if self.skip_cfg_test && has_cfg_test_attr(attrs) {
                 return;
             }
+            let guarded = has_non_test_cfg_attr(attrs);
+            if guarded {
+                self.cfg_depth = self.cfg_depth.saturating_add(1);
+            }
             visit::visit_item(self, item);
+            if guarded {
+                self.cfg_depth = self.cfg_depth.saturating_sub(1);
+            }
         }
 
         fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
             if self.skip_cfg_test && has_cfg_test_attr(&node.attrs) {
                 return;
             }
-            collect_attr_included_targets(&node.attrs, &mut self.targets);
+            collect_attr_included_targets(&node.attrs, self.cfg_depth > 0, &mut self.targets);
             visit::visit_item_mod(self, node);
         }
 
         fn visit_macro(&mut self, node: &'ast syn::Macro) {
-            collect_macro_include_target(node, &mut self.targets);
+            collect_macro_include_target(node, self.cfg_depth > 0, &mut self.targets);
             visit::visit_macro(self, node);
         }
     }
 
     let mut collector = IncludeCollector {
         skip_cfg_test,
+        cfg_depth: 0,
         targets: Vec::new(),
     };
     collector.visit_file(syntax);
     collector.targets
 }
 
-pub(super) fn collect_attr_included_targets(attrs: &[Attribute], out: &mut Vec<IncludedTarget>) {
+fn has_non_test_cfg_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let path = path_segments_string(attr.path());
+        path == "cfg_attr" || (path == "cfg" && !has_cfg_test_attr(std::slice::from_ref(attr)))
+    })
+}
+
+pub(super) fn collect_attr_included_targets(
+    attrs: &[Attribute],
+    cfg_blocked: bool,
+    out: &mut Vec<IncludedTarget>,
+) {
     for attr in attrs {
         if let syn::Meta::NameValue(nv) = &attr.meta
             && path_segments_string(&nv.path) == "path"
@@ -247,12 +270,21 @@ pub(super) fn collect_attr_included_targets(attrs: &[Attribute], out: &mut Vec<I
             out.push(IncludedTarget {
                 rel_path: PathBuf::from(lit_str.value()),
                 is_mod_path: true,
+                blocked_by_cfg: cfg_blocked,
             });
+        } else if let syn::Meta::List(list) = &attr.meta
+            && path_segments_string(&list.path) == "cfg_attr"
+        {
+            profiles::collect_cfg_attr_mod_paths(&list.tokens, out);
         }
     }
 }
 
-pub(super) fn collect_macro_include_target(mac: &syn::Macro, out: &mut Vec<IncludedTarget>) {
+pub(super) fn collect_macro_include_target(
+    mac: &syn::Macro,
+    cfg_blocked: bool,
+    out: &mut Vec<IncludedTarget>,
+) {
     let Some(last) = mac.path.segments.last().map(|seg| seg.ident.to_string()) else {
         return;
     };
@@ -262,6 +294,7 @@ pub(super) fn collect_macro_include_target(mac: &syn::Macro, out: &mut Vec<Inclu
         out.push(IncludedTarget {
             rel_path: PathBuf::from(lit.value()),
             is_mod_path: false,
+            blocked_by_cfg: cfg_blocked,
         });
     }
 }
@@ -402,51 +435,6 @@ pub(super) fn path_segments_string(path: &syn::Path) -> String {
 }
 
 pub(super) use crate::proof::display_rel_path;
-
-pub(super) fn validate_cargo_config_env(
-    rel_file: &str,
-    parsed: &toml::Value,
-    findings: &mut Vec<Finding>,
-) {
-    let Some(env_tbl) = parsed.get("env").and_then(toml::Value::as_table) else {
-        return;
-    };
-    for key in env_tbl.keys() {
-        let upper = key.to_ascii_uppercase();
-        if is_forbidden_no_panic_env_key(&upper) {
-            findings.push(
-                Finding::error(
-                    "SR-H-NO-PANIC",
-                    format!("{rel_file} [env] sets `{key}`, which can override `no-panic` release flags or profiles"),
-                    "remove rustflags and release/bench profile overrides from cargo config [env]",
-                )
-                .with_file(rel_file.to_owned()),
-            );
-        }
-    }
-}
-
-fn is_forbidden_no_panic_env_key(upper: &str) -> bool {
-    if matches!(
-        upper,
-        "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
-    ) {
-        return true;
-    }
-    if upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUSTFLAGS") {
-        return true;
-    }
-    let rest = upper
-        .strip_prefix("CARGO_PROFILE_RELEASE_")
-        .or_else(|| upper.strip_prefix("CARGO_PROFILE_BENCH_"));
-    rest.is_some_and(|suffix| {
-        matches!(
-            suffix,
-            "OPT_LEVEL" | "DEBUG_ASSERTIONS" | "PANIC" | "INHERITS" | "LTO"
-        ) || suffix.starts_with("PACKAGE_")
-            || suffix.starts_with("BUILD_OVERRIDE_")
-    })
-}
 
 pub(super) fn truncate_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     let out = String::from_utf8_lossy(stdout);

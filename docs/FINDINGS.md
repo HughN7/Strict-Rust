@@ -278,3 +278,24 @@ All 20 confirmed Round 3 findings across all 4 surfaces were remediated, covered
   - `R3-S4-03` (`scanner/mod.rs`, `scanner/attrs.rs`): keyed `ScanCtx.visited` by `(canon_path, is_in_src)` and emitted `SR-S-PARSE` when `src/` includes or `#[path]`-loads a non-`src` file excluded from mutation testing (`examples/`, `benches/`, `tests/`, `build.rs`).
   - `R3-S4-04` (`lock.rs`, `verify_mods.rs`): fixed `symlink_under_protected_glob` via `glob_matches_prefix(..., false)` to return `true` upon encountering `**` regardless of deeper segments.
   - `R3-S4-05` (`verify_mods.rs`): replaced `ends_with("/src")` with `is_crate_src_root` checking `Cargo.toml` so submodules literally named `src` (`src/src/tests.rs`) still verify ancestor `mod src;`.
+
+## Round 4 Adversarial Audit & Remediation (14 confirmed findings at `26d44cd`)
+All 14 confirmed Round 4 findings across all 4 surfaces were remediated, covered by regression tests (`audit_round2_s1.rs`, `audit_round2_b.rs`, `audit_round3_c.rs`, `audit_round2_s4.rs`, `verify_mods.rs`), and verified with **Topdown `85 checked, 0 blocking, 0 advisory`**, **Clippy `0/0`**, and **`181/181` tests passing**.
+- **Surface 1 (`R4-S1-01`, 1 High):**
+  - `R4-S1-01` (`hook_policy/shell.rs`): blocked `cargo nextest` `--config-file`, `--user-config-file`, `--tool-config-file`, `--profile`/`-P`, `--archive-file`, `--cargo-metadata`, `--binaries-metadata`, `--workspace-remap`, `--target-dir-remap`, and `--override-version-check` (preserving lowercase `-p` package selection) so setup scripts cannot bypass the shell allowlist.
+- **Surface 2 (`R4-S2-01`..`04`, 1 Crit / 3 High):**
+  - `R4-S2-01` (`hardened/{mod,bolero,bolero_ast,no_panic,profiles}.rs`): tracked `cfg_depth` and `blocked_by_cfg` across `#[cfg(...)]`/`#[cfg_attr(..., path = "...")]` includes, keyed Bolero `visited` by `(canon_path, blocked_by_cfg)`, initialized `mod_blocked_depth` from `initial_blocked`, and skipped `blocked_by_cfg` includes in `no-panic`.
+  - `R4-S2-02` (`hardened/no_panic_ast.rs`): propagated `cfg_guarded_depth` through `visit_arm`, `visit_impl_item_const`, `visit_trait_item_const`, and `visit_local`.
+  - `R4-S2-03` (`hardened/no_panic_ast.rs`): propagated `generic_impl_depth` inside generic `ItemFn`/`ImplItemFn` bodies so nested `#[no_panic] pub fn` items inside generic functions are not counted.
+  - `R4-S2-04` (`hardened/profiles.rs`): extracted release/bench/`rustflags`/`[env]` profile checks into `hardened/profiles.rs` and stripped `--codegen=` / accepted previous `"--codegen"` in addition to `-C`.
+- **Surface 3 (`R4-S3-01`..`05`, 4 High / 1 Med):**
+  - `R4-S3-01` (`proof/anti_cheat.rs`): unconditionally removed function parameter names from `kani_any_aliases` (including `impl` methods).
+  - `R4-S3-02` (`proof/anti_cheat.rs`, `anti_cheat_scope.rs`): registered local `trait` default methods declared inside `#[kani::proof]`/`#[cfg(kani)]` blocks in `HelperTable`.
+  - `R4-S3-03` (`proof/anti_cheat.rs`): applied sibling block-level `use`/`fn`/`const`/`static`/`struct` alias shadowing before visiting nested items.
+  - `R4-S3-04` (`proof/pure_core.rs`, `pure_core_macros.rs`, `anti_cheat_helpers.rs`): rejected `use ...::include` / `as` aliases and isolated `include` macro args in both `pure_core` and `anti_cheat`.
+  - `R4-S3-05` (`proof/anti_cheat.rs`, `anti_cheat_macros.rs`, `anti_cheat_scope.rs`): called `check_non_literal_include` in `visit_impl_item_macro`/`visit_trait_item_macro` and scanned type-position macros, array lengths, and const-generic args in `local.pat` (`Pat::Type`).
+- **Surface 4 (`R4-S4-01`..`04`, 2 High / 2 Med):**
+  - `R4-S4-01` (`scanner/attrs.rs`): checked `parent/<stem>/<mod_subdir>/<rel_path>` before `parent/<mod_subdir>/<rel_path>` for non-`lib`/`main`/`mod` files even when `mod_subdir` is non-empty.
+  - `R4-S4-02` (`verify_mods.rs`): matched ancestor stop conditions against `discover_workspace_members(root)` `src` roots instead of trusting decoy `Cargo.toml` files inside `src/`.
+  - `R4-S4-03` (`verify_mods.rs`): replaced literal segment checks in `glob_matches_prefix` with `globset::GlobBuilder` (case-insensitive on Windows/macOS, full `?`/`[...]`/`{...}` syntax, fail-closed on invalid segment).
+  - `R4-S4-04` (`scanner/{attrs,mod}.rs`, `mutants_diff.rs`): replaced global `is_non_src_rs_path` with crate-root-relative `is_non_src_member_path` so production `src/examples/**`, `src/benches/**`, and `src/**/build.rs` remain mutation-checked and `#[mutants::skip]`-enforced.

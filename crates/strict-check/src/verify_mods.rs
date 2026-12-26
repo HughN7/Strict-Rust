@@ -13,6 +13,7 @@ pub(crate) fn verify_locked_test_modules(
     lock_doc: &LockFile,
     findings: &mut Vec<Finding>,
 ) {
+    let member_src_roots = collect_member_src_roots(root);
     let module_paths = collect_test_module_paths(root, lock_doc);
     for rel_path in module_paths {
         verify_parent_mod_for_tests(root, &rel_path, findings);
@@ -23,7 +24,7 @@ pub(crate) fn verify_locked_test_modules(
             continue;
         };
         let mut cur_dir = parent_dir;
-        while !is_crate_src_root(root, cur_dir) {
+        while !is_crate_src_root(&member_src_roots, cur_dir) {
             let Some((parent, child_mod)) = cur_dir.rsplit_once('/') else {
                 break;
             };
@@ -39,13 +40,26 @@ pub(crate) fn verify_locked_test_modules(
     }
 }
 
-fn is_crate_src_root(root: &Path, cur_dir: &str) -> bool {
-    if cur_dir == "src" {
-        return root.join("Cargo.toml").is_file();
+fn collect_member_src_roots(root: &Path) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    let Ok(members) = discover_workspace_members(root) else {
+        return roots;
+    };
+    for member in members {
+        if member == root {
+            roots.insert(String::from("src"));
+        } else if let Some(rel) = normalize_rel_path(root, &member) {
+            roots.insert(format!("{rel}/src"));
+        }
     }
-    cur_dir
-        .strip_suffix("/src")
-        .is_some_and(|member_dir| root.join(member_dir).join("Cargo.toml").is_file())
+    roots
+}
+
+fn is_crate_src_root(member_src_roots: &BTreeSet<String>, cur_dir: &str) -> bool {
+    if member_src_roots.is_empty() {
+        return cur_dir == "src";
+    }
+    member_src_roots.contains(cur_dir)
 }
 
 pub(crate) fn glob_matches_prefix(rel: &str, glob: &str, strict_ancestor: bool) -> bool {
@@ -64,7 +78,14 @@ pub(crate) fn glob_matches_prefix(rel: &str, glob: &str, strict_ancestor: bool) 
         if *g_seg == "**" {
             return true;
         }
-        if *g_seg != "*" && !g_seg.contains('*') && g_seg != r_seg {
+        let Ok(compiled) = globset::GlobBuilder::new(g_seg)
+            .case_insensitive(cfg!(any(windows, target_os = "macos")))
+            .literal_separator(true)
+            .build()
+        else {
+            return true;
+        };
+        if !compiled.compile_matcher().is_match(r_seg) {
             return false;
         }
     }
@@ -361,12 +382,19 @@ mod tests {
         assert!(glob_matches_prefix("crates/app/src/a/b", "crates/*/src/**/tests.rs", false));
         assert!(glob_matches_prefix("crates/app/src/a/b/c", "crates/*/src/**/tests/**", false));
         assert!(!glob_matches_prefix("crates/app/src/lib.rs", "crates/*/tests/**", false));
+        // R4-S4-03: ?, [...], {...} glob syntax (and case folding on Windows/macOS)
+        assert!(glob_matches_prefix("crates/app1", "crates/app?/tests/**", false));
+        assert!(glob_matches_prefix("crates", "{crates,spec}/**/tests/**", false));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(glob_matches_prefix("Crates", "crates/*/tests/**", false));
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
         fs::create_dir_all(root.join("crates/app/src/src")).expect("mkdir");
         fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").expect("root");
         fs::write(root.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").expect("app");
+        // R4-S4-02: decoy Cargo.toml inside src/ must NOT stop ancestor verification
+        fs::write(root.join("crates/app/src/Cargo.toml"), "").expect("decoy cargo");
         fs::write(
             root.join("crates/app/src/lib.rs"),
             "#[cfg(test)]\nmod src { pub mod tests { #[test] fn sr_001() {} } }\n",

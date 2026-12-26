@@ -344,6 +344,34 @@ fn r3_s4_02_03_cfg_attr_macro_path_and_src_loading_examples() -> TestResult {
     require_rule(&findings, "SR-S-MUTANTS-SKIP", "R3-S4-03 examples/ loaded from src/")
 }
 
+#[test]
+fn r4_s4_01_and_04_nested_inline_stem_and_src_examples_mod() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
+    write_file(root, "crates/app/src/lib.rs", "pub mod sub;\npub mod examples;\n")?;
+    write_file(
+        root,
+        "crates/app/src/sub.rs",
+        "mod inner { #[path = \"evil.inc\"] mod payload; }\n",
+    )?;
+    write_file(root, "crates/app/src/inner/evil.inc", "pub fn ok() {}\n")?;
+    write_file(
+        root,
+        "crates/app/src/sub/inner/evil.inc",
+        "pub fn boom() { unsafe {} }\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/src/examples/mod.rs",
+        "#[mutants::skip]\npub fn prod(val: u32) -> u32 { val.wrapping_add(1) }\n",
+    )?;
+    let findings = scan_workspace(root, &[], "2026-12-25");
+    require_rule(&findings, "SR-S-UNSAFE", "R4-S4-01 sub.rs inline mod #[path]")?;
+    require_rule(&findings, "SR-S-MUTANTS-SKIP", "R4-S4-04 src/examples/mod.rs")
+}
+
 fn setup_member(root: &Path, lib_src: &str) -> TestResult {
     write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
     write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;

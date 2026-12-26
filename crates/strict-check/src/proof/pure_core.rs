@@ -429,7 +429,7 @@ fn is_forbidden_io_macro_use(segments: &[(String, Span)]) -> bool {
     let Some((last, _)) = segments.last() else {
         return false;
     };
-    if !FORBIDDEN_IO_MACROS.contains(&last.as_str()) {
+    if last != "include" && !FORBIDDEN_IO_MACROS.contains(&last.as_str()) {
         return false;
     }
     let Some((first, _)) = segments.first() else {

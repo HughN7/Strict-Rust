@@ -15,15 +15,15 @@ use super::bolero_ast::{
 };
 use super::{
     HardenedGateReq, MemberPackage, bolero_output_proves_execution, collect_rs_includes,
-    display_rel_path, insert_canon_unique, resolve_include_target, truncate_snippet,
+    display_rel_path, resolve_include_target, truncate_snippet,
     verify_lock_package_is_crates_io,
 };
 
 struct BoleroScanState<'a> {
     root: &'a Path,
     ws_bolero_keys: BTreeSet<String>,
-    visited: BTreeSet<PathBuf>,
-    queue: VecDeque<(&'a MemberPackage, PathBuf)>,
+    visited: BTreeSet<(PathBuf, bool)>,
+    queue: VecDeque<(&'a MemberPackage, PathBuf, bool)>,
     discovery: BoleroDiscovery,
     findings: Vec<Finding>,
 }
@@ -47,8 +47,8 @@ pub(super) fn check_bolero_gate(req: &HardenedGateReq<'_>) -> (&'static str, Vec
         verify_bolero_lock_source(req.root, &mut state.findings);
     }
     enqueue_member_test_files(req.root, req.env, req.members, &mut state);
-    while let Some((member, path)) = state.queue.pop_front() {
-        scan_bolero_file(&mut state, member, &path);
+    while let Some((member, path, blocked_by_cfg)) = state.queue.pop_front() {
+        scan_bolero_file(&mut state, member, &path, blocked_by_cfg);
     }
 
     let explicit_targets = &req.config.hardened.bolero_harnesses;
@@ -194,8 +194,15 @@ fn queue_unique_member_roots<'a>(
     state: &mut BoleroScanState<'a>,
 ) {
     for target_root in roots {
-        if target_root.is_file() && insert_canon_unique(&mut state.visited, target_root) {
-            state.queue.push_back((member, target_root.clone()));
+        if !target_root.is_file() {
+            continue;
+        }
+        let key = match fs::canonicalize(target_root) {
+            Ok(canon) => canon,
+            Err(_) => target_root.clone(),
+        };
+        if state.visited.insert((key, false)) {
+            state.queue.push_back((member, target_root.clone(), false));
         }
     }
 }
@@ -219,6 +226,7 @@ fn scan_bolero_file<'a>(
     state: &mut BoleroScanState<'a>,
     member: &'a MemberPackage,
     path: &Path,
+    blocked_by_cfg: bool,
 ) {
     let rel_file = display_rel_path(state.root, path);
     let Ok(source) = fs::read_to_string(path) else {
@@ -250,10 +258,16 @@ fn scan_bolero_file<'a>(
     };
 
     for inc in collect_rs_includes(&syntax, false) {
-        if let Some(resolved) = resolve_include_target(path, &member.dir, &inc)
-            && insert_canon_unique(&mut state.visited, &resolved)
-        {
-            state.queue.push_back((member, resolved));
+        let Some(resolved) = resolve_include_target(path, &member.dir, &inc) else {
+            continue;
+        };
+        let child_blocked = blocked_by_cfg || inc.blocked_by_cfg;
+        let key = match fs::canonicalize(&resolved) {
+            Ok(canon) => canon,
+            Err(_) => resolved.clone(),
+        };
+        if state.visited.insert((key, child_blocked)) {
+            state.queue.push_back((member, resolved, child_blocked));
         }
     }
 
@@ -263,6 +277,7 @@ fn scan_bolero_file<'a>(
         rel_file: &rel_file,
         has_bolero_dep: has_dep,
         file_mod: file_module_prefix(path),
+        initial_blocked: blocked_by_cfg,
         syntax: &syntax,
     };
     inspect_bolero_ast(input, &mut state.discovery, &mut state.findings);

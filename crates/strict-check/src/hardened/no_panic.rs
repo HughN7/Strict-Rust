@@ -9,7 +9,8 @@ use crate::env_scrub::ScrubbedEnv;
 use crate::output::Finding;
 use crate::scanner::span_pos;
 
-use super::no_panic_ast::{NoPanicAstInput, inspect_no_panic_ast, validate_release_profiles};
+use super::no_panic_ast::{NoPanicAstInput, inspect_no_panic_ast};
+use super::profiles::validate_release_profiles;
 use super::{
     HardenedGateReq, MemberPackage, collect_rs_includes, display_rel_path,
     insert_canon_unique, is_test_rs_path, resolve_include_target, truncate_snippet,
@@ -379,6 +380,9 @@ fn scan_src_file_for_no_panic(
     };
 
     for inc in collect_rs_includes(&syntax, true) {
+        if inc.blocked_by_cfg {
+            continue;
+        }
         if let Some(resolved) = resolve_include_target(path, &target.dir, &inc)
             && !is_test_rs_path(&target.dir, &resolved)
             && insert_canon_unique(&mut state.visited, &resolved)

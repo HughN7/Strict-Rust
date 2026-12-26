@@ -282,19 +282,30 @@ fn check_role_allowlist(role: Role, program: &str, tokens: &[String]) -> Result<
     let is_cargo_check = program == "cargo" && sub1.as_deref() == Some("check");
     let is_cargo_clippy = program == "cargo" && sub1.as_deref() == Some("clippy");
     if program == "cargo" {
-        if has_cargo_config_override(rest) {
-            return Err(String::from("cargo `--config`, `-Z`, `--target-dir`, or `--manifest-path` override is forbidden"));
-        }
-        if (is_cargo_clippy || is_cargo_check) && has_cargo_fix_flag(rest) {
-            return Err(String::from("cargo `--fix` and related dirty-worktree flags are forbidden in hook mode"));
-        }
-        check_cargo_passthrough_args(is_cargo_check || is_cargo_clippy, rest)?;
+        check_cargo_flags(sub1.as_deref(), is_cargo_check || is_cargo_clippy, rest)?;
     }
     let kind = classify_allowlist_cmd(program, sub1.as_deref(), sub2.as_deref());
     if !role_allows_cmd_kind(role, kind) {
         return Err(format!("shell command `{program}` is not on the allowlist for this role"));
     }
     Ok(())
+}
+
+fn check_cargo_flags(
+    sub1: Option<&str>,
+    is_check_or_clippy: bool,
+    rest: &[String],
+) -> Result<(), String> {
+    if has_cargo_config_override(rest) {
+        return Err(String::from("cargo `--config`, `-Z`, `--target-dir`, or `--manifest-path` override is forbidden"));
+    }
+    if sub1 == Some("nextest") && has_nextest_config_override(rest) {
+        return Err(String::from("cargo nextest config/profile/archive/metadata override flags are forbidden in hook mode"));
+    }
+    if is_check_or_clippy && has_cargo_fix_flag(rest) {
+        return Err(String::from("cargo `--fix` and related dirty-worktree flags are forbidden in hook mode"));
+    }
+    check_cargo_passthrough_args(is_check_or_clippy, rest)
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +376,30 @@ fn has_cargo_config_override(args: &[String]) -> bool {
             || lower.starts_with("--target-dir=")
             || lower == "--manifest-path"
             || lower.starts_with("--manifest-path=")
+    })
+}
+
+fn has_nextest_config_override(args: &[String]) -> bool {
+    const FORBIDDEN: &[&str] = &[
+        "--config-file",
+        "--user-config-file",
+        "--tool-config-file",
+        "--profile",
+        "--archive-file",
+        "--cargo-metadata",
+        "--binaries-metadata",
+        "--workspace-remap",
+        "--target-dir-remap",
+        "--override-version-check",
+    ];
+    args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
+        if arg == "-P" || arg.starts_with("-P") {
+            return true;
+        }
+        let lower = arg.to_ascii_lowercase();
+        FORBIDDEN.iter().any(|flag| {
+            lower == *flag || lower.starts_with(&format!("{flag}="))
+        })
     })
 }
 

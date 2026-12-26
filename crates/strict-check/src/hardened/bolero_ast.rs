@@ -36,6 +36,7 @@ pub(super) struct BoleroAstInput<'a> {
     pub rel_file: &'a str,
     pub has_bolero_dep: bool,
     pub file_mod: Option<String>,
+    pub initial_blocked: bool,
     pub syntax: &'a syn::File,
 }
 
@@ -55,7 +56,7 @@ pub(super) fn inspect_bolero_ast(
         current_fn_blocked: false,
         current_fn_has_runner: false,
         current_fn_has_harness: false,
-        mod_blocked_depth: 0,
+        mod_blocked_depth: usize::from(input.initial_blocked),
         discovery,
         findings,
     };

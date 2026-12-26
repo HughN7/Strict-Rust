@@ -72,8 +72,12 @@ pub fn scan_workspace(root: &Path, waivers: &[Waiver], today_ymd: &str) -> Vec<F
             Ok(canon) => canon,
             Err(_) => path.clone(),
         };
-        let rel = display_rel_path(ctx.root, &ctx.canonical_root, &path);
-        let is_in_src = !attrs::is_non_src_rs_path(&rel);
+        let canon_member = match fs::canonicalize(&member_dir) {
+            Ok(canon) => canon,
+            Err(_) => member_dir.clone(),
+        };
+        let member_rel = display_rel_path(&member_dir, &canon_member, &path);
+        let is_in_src = !attrs::is_non_src_member_path(&member_rel);
         if ctx.visited.insert((key, is_in_src)) {
             ctx.queue.push_back(ScanQueueItem {
                 path,
@@ -245,7 +249,7 @@ fn queue_included_files(
         if !path_inside_root(&canon_member, &canon) {
             emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` escapes its owning workspace member"));
         }
-        attrs::check_non_src_include(ctx, &source_rel, inc.span, &canon, item.is_in_src);
+        attrs::check_non_src_include(ctx, item, &source_rel, inc.span, &canon);
         if ctx.visited.insert((canon.clone(), item.is_in_src)) {
             ctx.queue.push_back(ScanQueueItem {
                 path: canon,

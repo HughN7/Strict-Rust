@@ -67,6 +67,16 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
                 };
                 self.helpers.register_fn(input, self.findings);
             }
+        } else if let syn::Item::Trait(item_trait) = stmt_item
+            && self.in_kani
+        {
+            let mut reg = super::anti_cheat::HelperRegCtx {
+                parent_in_kani: true,
+                rel_file: self.rel_file,
+                helpers: self.helpers,
+                findings: self.findings,
+            };
+            super::anti_cheat::register_trait_helpers(item_trait, &mut reg);
         } else if let syn::Item::Const(item_const) = stmt_item {
             self.kani_any_aliases.remove(&ident_unraw(&item_const.ident));
         } else if let syn::Item::Static(item_static) = stmt_item {
@@ -81,11 +91,11 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             Stmt::Item(item) => self.nested_items.push(item),
             Stmt::Expr(expr, _) => self.check_expr(expr, scope, depth),
             Stmt::Local(local) => {
-                self.check_stmt_attrs(&local.attrs);
+                check_attrs_for_cheat(self.rel_file, &local.attrs, self.findings);
                 self.check_local_init(local, scope, depth);
             }
             Stmt::Macro(stmt_mac) => {
-                self.check_stmt_attrs(&stmt_mac.attrs);
+                check_attrs_for_cheat(self.rel_file, &stmt_mac.attrs, self.findings);
                 super::anti_cheat_macros::check_non_literal_include(
                     self.rel_file,
                     &stmt_mac.mac,
@@ -96,13 +106,22 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         }
     }
 
-    fn check_stmt_attrs(&mut self, attrs: &[Attribute]) {
-        for attr in attrs {
-            check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
-        }
-    }
-
     fn check_local_init(&mut self, local: &'ast syn::Local, scope: &mut ScopeState, depth: usize) {
+        if let syn::Pat::Type(pat_type) = &local.pat {
+            let (macros, exprs) =
+                super::anti_cheat_macros::collect_type_macros_and_exprs(&pat_type.ty);
+            for mac in macros {
+                super::anti_cheat_macros::check_non_literal_include(
+                    self.rel_file,
+                    mac,
+                    self.findings,
+                );
+                self.scan_macro_with_scope(&mac.tokens, scope);
+            }
+            for expr in exprs {
+                self.check_expr(expr, scope, depth);
+            }
+        }
         let Some(init) = &local.init else {
             bind_local_pat(&local.pat, None, scope, &mut self.kani_any_aliases);
             return;
@@ -130,7 +149,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             return;
         }
         if let Expr::Path(ep) = expr {
-            self.check_non_call_path(ep);
+            check_non_call_path(self.rel_file, self.helpers, ep, self.findings);
             return;
         }
         if let Expr::Reference(ref_expr) = expr {
@@ -170,34 +189,6 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             }
         }
         self.check_expr(&ref_expr.expr, scope, depth);
-    }
-
-    fn check_non_call_path(&mut self, ep: &syn::ExprPath) {
-        if let Some(norm) = is_admit_or_assume_path(ep) {
-            let span = ep
-                .path
-                .segments
-                .first()
-                .map_or_else(proc_macro2::Span::call_site, |seg| seg.ident.span());
-            emit_cheat(
-                self.findings,
-                self.rel_file,
-                span,
-                format!("non-call reference to `{norm}` is forbidden"),
-            );
-            return;
-        }
-        if let Some(last) = ep.path.segments.last() {
-            let name = ident_unraw(&last.ident);
-            if self.helpers.is_registered(&name) {
-                emit_cheat(
-                    self.findings,
-                    self.rel_file,
-                    last.ident.span(),
-                    format!("non-call reference to `#[cfg(kani)]` helper `{name}` is forbidden"),
-                );
-            }
-        }
     }
 
     fn check_call_expr(&mut self, call: &'ast syn::ExprCall, scope: &mut ScopeState, depth: usize) {
@@ -424,20 +415,43 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
     }
 }
 
-pub(super) fn check_standalone_call_cheat(
+fn check_non_call_path(
     rel_file: &str,
-    in_kani: bool,
-    call: &syn::ExprCall,
+    helpers: &HelperTable,
+    ep: &syn::ExprPath,
     findings: &mut Vec<Finding>,
 ) {
-    let empty_scope = ScopeState::default();
-    let mut call_ctx = CallCheckCtx {
-        rel_file,
-        in_kani,
-        scope: &empty_scope,
-        findings,
-    };
-    check_call_cheat(&mut call_ctx, call);
+    if let Some(norm) = is_admit_or_assume_path(ep) {
+        let span = ep
+            .path
+            .segments
+            .first()
+            .map_or_else(proc_macro2::Span::call_site, |seg| seg.ident.span());
+        emit_cheat(
+            findings,
+            rel_file,
+            span,
+            format!("non-call reference to `{norm}` is forbidden"),
+        );
+        return;
+    }
+    if let Some(last) = ep.path.segments.last() {
+        let name = ident_unraw(&last.ident);
+        if helpers.is_registered(&name) {
+            emit_cheat(
+                findings,
+                rel_file,
+                last.ident.span(),
+                format!("non-call reference to `#[cfg(kani)]` helper `{name}` is forbidden"),
+            );
+        }
+    }
+}
+
+fn check_attrs_for_cheat(rel_file: &str, attrs: &[Attribute], findings: &mut Vec<Finding>) {
+    for attr in attrs {
+        check_meta_for_cheat(rel_file, attr.meta.clone(), findings);
+    }
 }
 
 fn expr_direct_children(expr: &Expr) -> Vec<&Expr> {
