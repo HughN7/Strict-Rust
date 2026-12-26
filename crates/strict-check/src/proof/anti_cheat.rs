@@ -10,13 +10,15 @@ use walkdir::WalkDir;
 use crate::config::discover_workspace_members;
 use crate::output::Finding;
 
-use super::anti_cheat_assume::{ScopeState, collect_kani_any_aliases_from_use, collect_pat_idents};
+use super::anti_cheat_assume::{
+    ScopeState, collect_kani_any_aliases_from_use, collect_pat_idents, remove_shadowed_use_names,
+};
 use super::anti_cheat_helpers::{
     HelperFnInput, HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
 };
 use super::anti_cheat_macros::{
     MacroScanCtx, check_meta_for_cheat, collect_all_includes, has_kani_context_attr,
-    scan_macro_stream,
+    scan_body_attrs, scan_macro_stream, scan_sig_attrs,
 };
 use super::anti_cheat_scope::{FnBodyChecker, check_standalone_call_cheat};
 use super::shared::{
@@ -162,6 +164,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         check_forbidden_use_admit_assume(self.rel_file, &node.tree, self.findings);
+        remove_shadowed_use_names(&node.tree, &mut self.kani_any_aliases);
         collect_kani_any_aliases_from_use(&node.tree, &mut self.kani_any_aliases);
         visit::visit_item_use(self, node);
     }
@@ -208,6 +211,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             let req = FnBodyReq {
                 fn_name: &fn_name,
                 attrs: &node.attrs,
+                sig: &node.sig,
                 inputs: &node.sig.inputs,
                 block: default_block,
                 is_impl_method: false,
@@ -218,6 +222,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         for attr in &node.attrs {
             check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
         }
+        scan_sig_attrs(self.rel_file, &node.sig, self.findings);
         visit::visit_trait_item_fn(self, node);
     }
 
@@ -239,6 +244,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         let req = FnBodyReq {
             fn_name: &fn_name,
             attrs: &node.attrs,
+            sig: &node.sig,
             inputs: &node.sig.inputs,
             block: &node.block,
             is_impl_method: false,
@@ -251,6 +257,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         let req = FnBodyReq {
             fn_name: &fn_name,
             attrs: &node.attrs,
+            sig: &node.sig,
             inputs: &node.sig.inputs,
             block: &node.block,
             is_impl_method: true,
@@ -262,6 +269,11 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
         for attr in &node.attrs {
             check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
         }
+        super::anti_cheat_macros::check_non_literal_include(
+            self.rel_file,
+            &node.mac,
+            self.findings,
+        );
         let in_kani = self.kani_depth > 0 || has_kani_context_attr(&node.attrs);
         let scope = ScopeState::default();
         let mut mac_ctx = MacroScanCtx {
@@ -305,6 +317,11 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     }
 
     fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        super::anti_cheat_macros::check_non_literal_include(
+            self.rel_file,
+            &node.mac,
+            self.findings,
+        );
         let scope = ScopeState::default();
         let mut mac_ctx = MacroScanCtx {
             rel_file: self.rel_file,
@@ -317,6 +334,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        super::anti_cheat_macros::check_non_literal_include(self.rel_file, node, self.findings);
         let scope = ScopeState::default();
         let mut mac_ctx = MacroScanCtx {
             rel_file: self.rel_file,
@@ -354,7 +372,16 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
 fn collect_item_use_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>) {
     for item in items {
         if let syn::Item::Use(use_item) = item {
+            remove_shadowed_use_names(&use_item.tree, aliases);
             collect_kani_any_aliases_from_use(&use_item.tree, aliases);
+        } else if let syn::Item::Fn(item_fn) = item {
+            aliases.remove(&ident_unraw(&item_fn.sig.ident));
+        } else if let syn::Item::Const(item_const) = item {
+            aliases.remove(&ident_unraw(&item_const.ident));
+        } else if let syn::Item::Static(item_static) = item {
+            aliases.remove(&ident_unraw(&item_static.ident));
+        } else if let syn::Item::Struct(item_struct) = item {
+            aliases.remove(&ident_unraw(&item_struct.ident));
         }
     }
 }
@@ -433,6 +460,7 @@ fn register_trait_helpers(item_trait: &syn::ItemTrait, reg: &mut HelperRegCtx<'_
 struct FnBodyReq<'a> {
     fn_name: &'a str,
     attrs: &'a [Attribute],
+    sig: &'a syn::Signature,
     inputs: &'a Punctuated<FnArg, Token![,]>,
     block: &'a syn::Block,
     is_impl_method: bool,
@@ -442,6 +470,7 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
     for attr in req.attrs {
         check_meta_for_cheat(ctx.rel_file, attr.meta.clone(), ctx.findings);
     }
+    scan_sig_attrs(ctx.rel_file, req.sig, ctx.findings);
     scan_body_attrs(ctx.rel_file, req.block, ctx.findings);
     let in_kani = ctx.kani_depth > 0 || has_kani_context_attr(req.attrs);
     let is_proof = req
@@ -481,23 +510,6 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
     if pushed_kani {
         ctx.kani_depth = ctx.kani_depth.saturating_sub(1);
     }
-}
-
-fn scan_body_attrs(rel_file: &str, block: &syn::Block, findings: &mut Vec<Finding>) {
-    struct BodyAttrScanner<'a> {
-        rel_file: &'a str,
-        findings: &'a mut Vec<Finding>,
-    }
-
-    impl<'ast> Visit<'ast> for BodyAttrScanner<'_> {
-        fn visit_attribute(&mut self, node: &'ast Attribute) {
-            check_meta_for_cheat(self.rel_file, node.meta.clone(), self.findings);
-            visit::visit_attribute(self, node);
-        }
-    }
-
-    let mut scanner = BodyAttrScanner { rel_file, findings };
-    scanner.visit_block(block);
 }
 
 fn seed_fn_scope(inputs: &Punctuated<FnArg, Token![,]>, in_kani: bool) -> ScopeState {

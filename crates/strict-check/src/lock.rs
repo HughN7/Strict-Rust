@@ -300,16 +300,9 @@ fn check_protected_symlink(
 }
 
 fn symlink_under_protected_glob(rel: &str, protected_globs: &[String]) -> bool {
-    let rel_segs: Vec<&str> = rel.split('/').filter(|seg| !seg.is_empty()).collect();
-    protected_globs.iter().any(|glob| {
-        let glob_segs: Vec<&str> = glob.split('/').filter(|seg| !seg.is_empty()).collect();
-        if rel_segs.len() > glob_segs.len() {
-            return false;
-        }
-        rel_segs.iter().zip(glob_segs.iter()).all(|(r_seg, g_seg)| {
-            *g_seg == "**" || *g_seg == "*" || g_seg.contains('*') || g_seg == r_seg
-        })
-    })
+    protected_globs
+        .iter()
+        .any(|glob| crate::verify_mods::glob_matches_prefix(rel, glob, false))
 }
 
 pub(crate) fn ensure_no_symlink_components(

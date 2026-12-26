@@ -100,11 +100,7 @@ fn validate_cargo_config_rustflags(root: &Path, rel_file: &str, findings: &mut V
             | toml::Value::Datetime(_)
             | toml::Value::Table(_) => continue,
         };
-        if joined.contains("debug-assertions=yes")
-            || joined.contains("debug-assertions=true")
-            || joined.contains("opt-level=0")
-            || joined.contains("panic=abort")
-        {
+        if rustflags_weakens_no_panic(&joined) {
             findings.push(
                 Finding::error(
                     "SR-H-NO-PANIC",
@@ -115,6 +111,36 @@ fn validate_cargo_config_rustflags(root: &Path, rel_file: &str, findings: &mut V
             );
         }
     }
+    super::validate_cargo_config_env(rel_file, &parsed, findings);
+}
+
+fn rustflags_weakens_no_panic(joined: &str) -> bool {
+    let tokens: Vec<&str> = joined.split_whitespace().collect();
+    for (idx, raw) in tokens.iter().enumerate() {
+        let flag = raw
+            .strip_prefix("-C")
+            .filter(|rest| !rest.is_empty())
+            .or_else(|| {
+                let prev = idx.checked_sub(1).and_then(|pos| tokens.get(pos))?;
+                (*prev == "-C").then_some(*raw)
+            })
+            .unwrap_or(*raw);
+        let lower = flag.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "opt-level=0"
+                | "panic=abort"
+                | "debug-assertions"
+                | "debug-assertions=yes"
+                | "debug-assertions=true"
+                | "debug-assertions=y"
+                | "debug-assertions=1"
+                | "debug-assertions=on"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn check_single_release_profile(
@@ -179,6 +205,7 @@ pub(super) fn inspect_no_panic_ast(
         bare_imported,
         is_bin_only: input.is_bin_only,
         cfg_guarded_depth: 0,
+        generic_impl_depth: 0,
         count: &mut count,
         findings,
     };
@@ -241,6 +268,7 @@ struct NoPanicVisitor<'a> {
     bare_imported: bool,
     is_bin_only: bool,
     cfg_guarded_depth: usize,
+    generic_impl_depth: usize,
     count: &'a mut usize,
     findings: &'a mut Vec<Finding>,
 }
@@ -250,7 +278,34 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
         if has_cfg_test_attr(item_attrs(item)) {
             return;
         }
+        let guarded = has_any_cfg_attr(item_attrs(item));
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
+        }
         visit::visit_item(self, item);
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
+        }
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if let Some((_, alias)) = &node.rename {
+            let alias_str = alias.to_string();
+            let orig_str = node.ident.to_string();
+            if (alias_str == "no_panic" || self.aliases.contains(&alias_str))
+                && !self.aliases.contains(&orig_str)
+            {
+                self.findings.push(
+                    Finding::error(
+                        "SR-H-NO-PANIC",
+                        "shadowing `no_panic` via `extern crate ... as ...` is forbidden",
+                        "remove the shadowing `extern crate` alias",
+                    )
+                    .with_file(self.rel_file.to_owned()),
+                );
+            }
+        }
+        visit::visit_item_extern_crate(self, node);
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
@@ -278,25 +333,24 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
                 .with_file(self.rel_file.to_owned()),
             );
         }
-        let guarded = has_any_cfg_attr(&node.attrs);
-        if guarded {
-            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
-        }
         visit::visit_item_mod(self, node);
-        if guarded {
-            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
-        }
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let guarded = has_any_cfg_attr(&node.attrs);
-        if guarded {
-            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
+        let is_generic = !node.generics.params.is_empty();
+        if is_generic {
+            self.generic_impl_depth = self.generic_impl_depth.saturating_add(1);
         }
         visit::visit_item_impl(self, node);
-        if guarded {
-            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
+        if is_generic {
+            self.generic_impl_depth = self.generic_impl_depth.saturating_sub(1);
         }
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        self.generic_impl_depth = self.generic_impl_depth.saturating_add(1);
+        visit::visit_item_trait(self, node);
+        self.generic_impl_depth = self.generic_impl_depth.saturating_sub(1);
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
@@ -305,8 +359,26 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let guarded = has_any_cfg_attr(&node.attrs);
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
+        }
         self.check_candidate_fn(&node.attrs, &node.vis, &node.sig, &node.block);
         visit::visit_impl_item_fn(self, node);
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
+        }
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        let guarded = has_any_cfg_attr(&node.attrs);
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
+        }
+        visit::visit_trait_item_fn(self, node);
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
+        }
     }
 }
 
@@ -319,6 +391,7 @@ impl NoPanicVisitor<'_> {
         block: &syn::Block,
     ) {
         if self.cfg_guarded_depth > 0
+            || self.generic_impl_depth > 0
             || has_any_cfg_attr(attrs)
             || !has_verified_no_panic_attr(attrs, self.aliases, self.bare_imported)
         {

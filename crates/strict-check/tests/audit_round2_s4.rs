@@ -315,6 +315,35 @@ fn r2_s4_02_03_05_macro_path_custom_mutants_skip_and_inline_mod_path() -> TestRe
     require_rule(&findings, "SR-S-UNSAFE", "R2-S4-05 inline mod #[path]")
 }
 
+#[test]
+fn r3_s4_02_03_cfg_attr_macro_path_and_src_loading_examples() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        "#[path = \"../examples/hidden.rs\"]\nmod hidden;\nmacro_rules! load_outside { ($p:literal) => { #[cfg_attr(all(), path = $p)] mod evil; }; }\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/examples/hidden.rs",
+        "#[mutants::skip]\npub fn critical(val: u32) -> u32 { val.wrapping_add(1) }\n",
+    )?;
+    let findings = scan_workspace(root, &[], "2026-12-25");
+    let has_cfg_attr_path = findings
+        .iter()
+        .any(|item| item.rule == "SR-S-PARSE" && item.message.contains("cfg_attr"));
+    let has_non_src_include = findings
+        .iter()
+        .any(|item| item.rule == "SR-S-PARSE" && item.message.contains("non-src file"));
+    if !has_cfg_attr_path || !has_non_src_include {
+        return Err(format!("expected cfg_attr path and non-src include errors: {findings:?}").into());
+    }
+    require_rule(&findings, "SR-S-MUTANTS-SKIP", "R3-S4-03 examples/ loaded from src/")
+}
+
 fn setup_member(root: &Path, lib_src: &str) -> TestResult {
     write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
     write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;

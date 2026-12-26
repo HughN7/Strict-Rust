@@ -251,3 +251,30 @@ All 32 confirmed Round 2 findings across all 4 surfaces (at `3e3f4e3`) were reme
   - `R2-S4-03` (`mutants_diff.rs`, `scanner/mod.rs`): stopped hardcoding `src/**`/`src/`, supporting custom `[lib]`/`[[bin]]`/`#[path]` outside `src/`.
   - `R2-S4-04` (`config.rs`, `lock.rs`, `verify_lock.rs`, `policy/mod.rs`): caught symlinked workspace member dirs and added multi-level `ensure_no_symlink_components` checks.
   - `R2-S4-05` (`scanner/mod.rs`, `scanner/attrs.rs`): respected `#[path = "..."]` on inline `mod`.
+
+## Round 3 Adversarial Audit & Remediation (20 confirmed findings at `3f94d26`)
+All 20 confirmed Round 3 findings across all 4 surfaces were remediated, covered by regression tests (`audit_round2_s1.rs`, `audit_round2_b.rs`, `audit_round3_c.rs`, `audit_round2_s4.rs`, `verify_mods.rs`), and verified with **Topdown `0 blocking, 0 advisory`**, **Clippy `0/0`**, and **all tests passing**.
+- **Surface 1 (`R3-S1-01`..`03`, 1 Med / 2 Low):**
+  - `R3-S1-01` (`hook_policy/shell.rs`): blocked `--fix`, `--allow-dirty`, `--allow-staged`, `--allow-no-vcs`, and `--broken-code` on `cargo check`/`cargo clippy` in hook mode so `Role::Builder` cannot rewrite protected test files.
+  - `R3-S1-02` (`container.rs`): checked `fs::symlink_metadata` in `remove_review_entry` so directory symlinks are unlinked via `remove_file` (with Windows `remove_dir` fallback) instead of failing `remove_dir_all`.
+  - `R3-S1-03` (`container.rs`): changed `snapshot_review_entries` / `enforce_review_isolation` to `BTreeSet<OsString>` so non-UTF8 filenames in `review/` are caught and removed as violations.
+- **Surface 2 (`R3-S2-01`..`05`, 3 High / 2 Med):**
+  - `R3-S2-01` (`hardened/no_panic_ast.rs`): propagated `cfg_guarded_depth` in `visit_item`, `visit_impl_item_fn`, and `visit_trait_item_fn` so `#[cfg(...)]` on non-`mod`/`impl` items guards nested `#[no_panic]` functions.
+  - `R3-S2-02` (`hardened/no_panic_ast.rs`): tracked `generic_impl_depth` across generic `impl<T>` and `trait` blocks so unmonomorphized methods do not count toward `no-panic` coverage.
+  - `R3-S2-03` (`hardened/bolero_ast.rs`, `no_panic_ast.rs`): rejected `use <path>::bolero;` (`UseTree::Name` with non-empty prefix) and added `visit_item_extern_crate` shadowing checks for both `bolero` and `no_panic`.
+  - `R3-S2-04` (`hardened/bolero_ast.rs`): propagated `mod_blocked_depth` in `visit_item` and preserved `prev_blocked` in `visit_item_fn`.
+  - `R3-S2-05` (`hardened/no_panic_ast.rs`, `hardened/mod.rs`): rejected bare `-C debug-assertions` (plus `=y`/`=1`/`=on`) and `.cargo/config*` `[env]` overrides for `RUSTFLAGS` and `CARGO_PROFILE_RELEASE_*`/`CARGO_PROFILE_BENCH_*`.
+- **Surface 3 (`R3-S3-01`..`07`, 5 High / 2 Med):**
+  - `R3-S3-01` (`proof/pure_core.rs`, `anti_cheat.rs`, `anti_cheat_macros.rs`, `anti_cheat_scope.rs`): rejected non-literal `include!(...)` (e.g., `concat!`) in both `pure_core` and `anti_cheat`.
+  - `R3-S3-02` (`proof/pure_core_macros.rs`): checked `last_seg` (not full qualified path) for `FORBIDDEN_IO_MACROS` and `include!` inside macro invocations / `#[cfg_attr(...)]` (catching `core::include_str!`, `core::option_env!`, `std::println!`, etc.).
+  - `R3-S3-03` (`proof/pure_core_deps.rs`): failed closed when `Cargo.lock` lacks `[[package]]` or omits a declared/transitive dependency (or matching version).
+  - `R3-S3-04` (`proof/anti_cheat_helpers.rs`): tightened `check_single_helper_arg` to `is_direct_symbolic_arg` (allowing only bare symbolic vars, tracked field chains, parens/groups, and immutable refs — rejecting tuples/structs/binary ops like `(1, y)`).
+  - `R3-S3-05` (`proof/anti_cheat_scope.rs`): passed `Some(&match_expr.expr)` to `bind_local_pat` in `check_match_expr` so `ref mut` match patterns invalidate the scrutinee.
+  - `R3-S3-06` (`proof/anti_cheat_assume.rs`, `anti_cheat_scope.rs`, `anti_cheat.rs`): added `remove_shadowed_use_names` and removed local `fn`/`const`/`static`/`struct` shadowing names from `kani_any_aliases`.
+  - `R3-S3-07` (`proof/anti_cheat.rs`, `anti_cheat_macros.rs`): added `scan_sig_attrs` so function parameter, generic, and `where`-clause attributes (e.g. `#[cfg(not(kani))]`) are scanned.
+- **Surface 4 (`R3-S4-01`..`05`, 1 Crit / 2 High / 1 Med / 1 Low):**
+  - `R3-S4-01` (`config.rs`, `verify_mods.rs`): rejected symlinked ancestor directories of workspace member patterns via shared `glob_matches_prefix(..., true)`.
+  - `R3-S4-02` (`scanner/attrs.rs`): added `"path"` and `"doc"` to `queue_or_scan_cfg_attr` `fallback_checks` so `#[cfg_attr(..., path = $p)]` inside macros is rejected.
+  - `R3-S4-03` (`scanner/mod.rs`, `scanner/attrs.rs`): keyed `ScanCtx.visited` by `(canon_path, is_in_src)` and emitted `SR-S-PARSE` when `src/` includes or `#[path]`-loads a non-`src` file excluded from mutation testing (`examples/`, `benches/`, `tests/`, `build.rs`).
+  - `R3-S4-04` (`lock.rs`, `verify_mods.rs`): fixed `symlink_under_protected_glob` via `glob_matches_prefix(..., false)` to return `true` upon encountering `**` regardless of deeper segments.
+  - `R3-S4-05` (`verify_mods.rs`): replaced `ends_with("/src")` with `is_crate_src_root` checking `Cargo.toml` so submodules literally named `src` (`src/src/tests.rs`) still verify ancestor `mod src;`.

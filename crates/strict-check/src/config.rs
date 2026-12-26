@@ -507,11 +507,15 @@ fn classify_member_entry(
     if entry.file_type().is_symlink() {
         let rel = normalize_rel_path(root, path);
         if let Some(rel_str) = rel
-            && is_member_rel(&rel_str)
             && path.is_dir()
+            && (is_member_rel(&rel_str)
+                || globs
+                    .member_patterns
+                    .iter()
+                    .any(|pat| crate::verify_mods::glob_matches_prefix(&rel_str, pat, true)))
         {
             return Err(StrictCheckError::Config(format!(
-                "symlinked workspace member directory `{rel_str}` is forbidden"
+                "symlinked workspace member directory or ancestor `{rel_str}` is forbidden"
             )));
         }
         return Ok(None);

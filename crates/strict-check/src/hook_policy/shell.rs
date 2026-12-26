@@ -285,6 +285,9 @@ fn check_role_allowlist(role: Role, program: &str, tokens: &[String]) -> Result<
         if has_cargo_config_override(rest) {
             return Err(String::from("cargo `--config`, `-Z`, `--target-dir`, or `--manifest-path` override is forbidden"));
         }
+        if (is_cargo_clippy || is_cargo_check) && has_cargo_fix_flag(rest) {
+            return Err(String::from("cargo `--fix` and related dirty-worktree flags are forbidden in hook mode"));
+        }
         check_cargo_passthrough_args(is_cargo_check || is_cargo_clippy, rest)?;
     }
     let kind = classify_allowlist_cmd(program, sub1.as_deref(), sub2.as_deref());
@@ -362,6 +365,20 @@ fn has_cargo_config_override(args: &[String]) -> bool {
             || lower.starts_with("--target-dir=")
             || lower == "--manifest-path"
             || lower.starts_with("--manifest-path=")
+    })
+}
+
+fn has_cargo_fix_flag(args: &[String]) -> bool {
+    args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "--fix" | "--allow-dirty" | "--allow-staged" | "--allow-no-vcs" | "--broken-code"
+        ) || lower.starts_with("--fix=")
+            || lower.starts_with("--allow-dirty=")
+            || lower.starts_with("--allow-staged=")
+            || lower.starts_with("--allow-no-vcs=")
+            || lower.starts_with("--broken-code=")
     })
 }
 

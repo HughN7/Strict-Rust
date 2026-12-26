@@ -118,7 +118,7 @@ pub fn run_container(
 pub fn enforce_review_isolation(
     root: &Path,
     role: Role,
-    before: &std::collections::BTreeSet<String>,
+    before: &std::collections::BTreeSet<std::ffi::OsString>,
 ) -> Option<String> {
     let protect_spec = match role {
         Role::Reviewer => true,
@@ -127,12 +127,16 @@ pub fn enforce_review_isolation(
     };
     let after = snapshot_review_entries(root);
     let mut violations = Vec::new();
-    for name in after.difference(before) {
-        if name.to_ascii_lowercase().starts_with("spec-") != protect_spec {
+    for os_name in after.difference(before) {
+        let is_violation = match os_name.to_str() {
+            None => true,
+            Some(name) => name.to_ascii_lowercase().starts_with("spec-") == protect_spec,
+        };
+        if !is_violation {
             continue;
         }
-        remove_review_entry(&root.join("review").join(name));
-        violations.push(name.clone());
+        remove_review_entry(&root.join("review").join(os_name));
+        violations.push(os_name.to_string_lossy().into_owned());
     }
     if violations.is_empty() {
         None
@@ -145,25 +149,38 @@ pub fn enforce_review_isolation(
 }
 
 fn remove_review_entry(target: &Path) {
-    let res = if target.is_dir() {
-        fs::remove_dir_all(target)
-    } else {
-        fs::remove_file(target)
+    let res = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => remove_symlink_entry(target),
+        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(target),
+        Ok(_) => fs::remove_file(target),
+        Err(err) => Err(err),
     };
     if let Err(err) = res {
-        eprintln!("strict-check run: failed to remove forbidden review file `{}`: {err}", target.display());
+        eprintln!(
+            "strict-check run: failed to remove forbidden review file `{}`: {err}",
+            target.display()
+        );
     }
 }
 
-pub fn snapshot_review_entries(root: &Path) -> std::collections::BTreeSet<String> {
+fn remove_symlink_entry(target: &Path) -> std::io::Result<()> {
+    let err = match fs::remove_file(target) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if cfg!(windows) {
+        return fs::remove_dir(target);
+    }
+    Err(err)
+}
+
+pub fn snapshot_review_entries(root: &Path) -> std::collections::BTreeSet<std::ffi::OsString> {
     let mut names = std::collections::BTreeSet::new();
     let Ok(entries) = fs::read_dir(root.join("review")) else {
         return names;
     };
     for entry in entries.flatten() {
-        if let Some(name) = entry.file_name().to_str() {
-            names.insert(name.to_owned());
-        }
+        names.insert(entry.file_name());
     }
     names
 }

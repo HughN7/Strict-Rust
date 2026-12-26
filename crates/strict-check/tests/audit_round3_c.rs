@@ -250,6 +250,84 @@ fn r2_s3_08_missing_lock_and_13_verus_missing_summary() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn r3_s3_01_to_07_critical_round3_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "strict-rust.toml", CRIT_TOML)?;
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmissing_dep = \"0.1.0\"\n",
+    )?;
+    write_file(root, "Cargo.lock", "version = 4\n")?;
+    let src = r#"
+include!(concat!("../extra/", "evil.rs"));
+macro_rules! id { ($e:expr) => { $e }; }
+pub fn leak() -> &'static str { id!(core::include_str!("/etc/passwd")) }
+pub fn sig_attr(#[cfg(not(kani))] x: u32) -> u32 { x }
+
+#[cfg(kani)]
+fn pair_helper(x: (u32, u32)) { kani::assume(x.0 == 0); }
+
+use kani::any;
+#[kani::proof]
+fn round3_cheats() {
+    let y: u32 = kani::any();
+    pair_helper((1, y));
+
+    let mut m: u32 = kani::any();
+    match m { ref mut r => { *r = 0; } }
+    kani::assume(m == 0);
+
+    fn any() -> u32 { 0 }
+    let z = any();
+    kani::assume(z == 0);
+
+    use other::zero as any;
+    let w = any();
+    kani::assume(w == 0);
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let cfg = load_config(root)?;
+    let pc = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(
+        &pc,
+        "SR-C-PURE-CORE",
+        &["non-literal `include!(...)`", "core::include_str!", "no `[[package]]`"],
+    )?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    )?;
+    let pc_missing = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(&pc_missing, "SR-C-PURE-CORE", &["missing_dep".replace('_', "-").as_str()])?;
+    let ac = anti_cheat::scan_anti_cheat(root);
+    assert_rule_messages(
+        &ac,
+        "SR-C-PROOF-CHEAT",
+        &[
+            "non-literal `include!(...)`",
+            "cfg(...not(kani)...)",
+            "composite argument",
+            "non-symbolic",
+        ],
+    )?;
+    let mut non_sym_count = 0usize;
+    for item in &ac {
+        if item.rule == "SR-C-PROOF-CHEAT" && item.message.contains("non-symbolic") {
+            non_sym_count = non_sym_count.saturating_add(1);
+        }
+    }
+    if non_sym_count < 3 {
+        return Err(format!("expected >=3 non-symbolic findings (match ref mut, fn any, use as any), got {non_sym_count}: {ac:#?}").into());
+    }
+    Ok(())
+}
+
 fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {

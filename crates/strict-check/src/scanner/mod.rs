@@ -25,7 +25,7 @@ struct ScanCtx<'a> {
     canonical_root: PathBuf,
     waivers: &'a [Waiver],
     today_ymd: &'a str,
-    visited: BTreeSet<PathBuf>,
+    visited: BTreeSet<(PathBuf, bool)>,
     queue: VecDeque<ScanQueueItem>,
     findings: Vec<Finding>,
 }
@@ -74,7 +74,7 @@ pub fn scan_workspace(root: &Path, waivers: &[Waiver], today_ymd: &str) -> Vec<F
         };
         let rel = display_rel_path(ctx.root, &ctx.canonical_root, &path);
         let is_in_src = !attrs::is_non_src_rs_path(&rel);
-        if ctx.visited.insert(key) {
+        if ctx.visited.insert((key, is_in_src)) {
             ctx.queue.push_back(ScanQueueItem {
                 path,
                 member_dir,
@@ -221,7 +221,7 @@ fn queue_included_files(
         Err(_) => item.member_dir.clone(),
     };
     for inc in included {
-        let candidate = resolve_include_candidate(source_path, parent, &inc);
+        let candidate = attrs::resolve_include_candidate(source_path, parent, &inc);
         let display_target = inc.rel_path.to_string_lossy().replace('\\', "/");
         if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
             emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` is a symlink, which is forbidden"));
@@ -245,34 +245,14 @@ fn queue_included_files(
         if !path_inside_root(&canon_member, &canon) {
             emit_parse_span(&mut ctx.findings, &source_rel, inc.span, &format!("included path `{display_target}` escapes its owning workspace member"));
         }
-        if ctx.visited.insert(canon.clone()) {
+        attrs::check_non_src_include(ctx, &source_rel, inc.span, &canon, item.is_in_src);
+        if ctx.visited.insert((canon.clone(), item.is_in_src)) {
             ctx.queue.push_back(ScanQueueItem {
                 path: canon,
                 member_dir: item.member_dir.clone(),
                 is_in_src: item.is_in_src,
             });
         }
-    }
-}
-
-fn resolve_include_candidate(source_path: &Path, parent: &Path, inc: &IncludedRef) -> PathBuf {
-    if !inc.is_mod_path {
-        return parent.join(&inc.rel_path);
-    }
-    if !inc.mod_subdir.as_os_str().is_empty() {
-        return parent.join(&inc.mod_subdir).join(&inc.rel_path);
-    }
-    let Some(stem) = source_path.file_stem().and_then(|name| name.to_str()) else {
-        return parent.join(&inc.rel_path);
-    };
-    if matches!(stem, "lib" | "main" | "mod") {
-        return parent.join(&inc.rel_path);
-    }
-    let subdir_candidate = parent.join(stem).join(&inc.rel_path);
-    if subdir_candidate.exists() || fs::symlink_metadata(&subdir_candidate).is_ok() {
-        subdir_candidate
-    } else {
-        parent.join(&inc.rel_path)
     }
 }
 

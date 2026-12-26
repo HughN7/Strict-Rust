@@ -34,14 +34,30 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
     ) {
         let saved_aliases = self.kani_any_aliases.clone();
         for stmt in &block.stmts {
-            if let Stmt::Item(syn::Item::Use(use_item)) = stmt {
-                check_forbidden_use_admit_assume(self.rel_file, &use_item.tree, self.findings);
-                collect_kani_any_aliases_from_use(&use_item.tree, &mut self.kani_any_aliases);
-            } else if let Stmt::Item(syn::Item::Fn(inner_fn)) = stmt
-                && self.in_kani
-            {
+            if let Stmt::Item(item) = stmt {
+                self.handle_block_item_stmt(item);
+            }
+        }
+        for stmt in &block.stmts {
+            self.check_stmt(stmt, scope, depth);
+        }
+        self.kani_any_aliases = saved_aliases;
+    }
+
+    fn handle_block_item_stmt(&mut self, stmt_item: &'ast syn::Item) {
+        if let syn::Item::Use(use_item) = stmt_item {
+            check_forbidden_use_admit_assume(self.rel_file, &use_item.tree, self.findings);
+            super::anti_cheat_assume::remove_shadowed_use_names(
+                &use_item.tree,
+                &mut self.kani_any_aliases,
+            );
+            collect_kani_any_aliases_from_use(&use_item.tree, &mut self.kani_any_aliases);
+        } else if let syn::Item::Fn(inner_fn) = stmt_item {
+            let name = ident_unraw(&inner_fn.sig.ident);
+            self.kani_any_aliases.remove(&name);
+            if self.in_kani {
                 let input = super::anti_cheat_helpers::HelperFnInput {
-                    name: ident_unraw(&inner_fn.sig.ident),
+                    name,
                     vis: &inner_fn.vis,
                     inputs: &inner_fn.sig.inputs,
                     block: &inner_fn.block,
@@ -51,11 +67,13 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
                 };
                 self.helpers.register_fn(input, self.findings);
             }
+        } else if let syn::Item::Const(item_const) = stmt_item {
+            self.kani_any_aliases.remove(&ident_unraw(&item_const.ident));
+        } else if let syn::Item::Static(item_static) = stmt_item {
+            self.kani_any_aliases.remove(&ident_unraw(&item_static.ident));
+        } else if let syn::Item::Struct(item_struct) = stmt_item {
+            self.kani_any_aliases.remove(&ident_unraw(&item_struct.ident));
         }
-        for stmt in &block.stmts {
-            self.check_stmt(stmt, scope, depth);
-        }
-        self.kani_any_aliases = saved_aliases;
     }
 
     fn check_stmt(&mut self, stmt: &'ast Stmt, scope: &mut ScopeState, depth: usize) {
@@ -68,6 +86,11 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             }
             Stmt::Macro(stmt_mac) => {
                 self.check_stmt_attrs(&stmt_mac.attrs);
+                super::anti_cheat_macros::check_non_literal_include(
+                    self.rel_file,
+                    &stmt_mac.mac,
+                    self.findings,
+                );
                 self.scan_macro_with_scope(&stmt_mac.mac.tokens, scope);
             }
         }
@@ -224,7 +247,19 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             return;
         }
         if let Expr::Binary(bin) = expr
-            && is_compound_assign(bin.op)
+            && matches!(
+                bin.op,
+                BinOp::AddAssign(_)
+                    | BinOp::SubAssign(_)
+                    | BinOp::MulAssign(_)
+                    | BinOp::DivAssign(_)
+                    | BinOp::RemAssign(_)
+                    | BinOp::BitXorAssign(_)
+                    | BinOp::BitAndAssign(_)
+                    | BinOp::BitOrAssign(_)
+                    | BinOp::ShlAssign(_)
+                    | BinOp::ShrAssign(_)
+            )
         {
             self.check_expr(&bin.right, scope, next_depth);
             self.check_expr(&bin.left, scope, next_depth);
@@ -232,6 +267,11 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             return;
         }
         if let Expr::Macro(mac_expr) = expr {
+            super::anti_cheat_macros::check_non_literal_include(
+                self.rel_file,
+                &mac_expr.mac,
+                self.findings,
+            );
             self.scan_macro_with_scope(&mac_expr.mac.tokens, scope);
             return;
         }
@@ -271,7 +311,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         scope: &mut ScopeState,
         depth: usize,
     ) -> bool {
-        if let Some((block, merge)) = scoped_block_ref(expr) {
+        if let Some((block, merge)) = super::anti_cheat_macros::scoped_block_ref(expr) {
             let mut child = scope.child_scope();
             self.check_block_depth(block, &mut child, depth);
             if merge {
@@ -337,7 +377,12 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
         for arm in &match_expr.arms {
             let saved_aliases = self.kani_any_aliases.clone();
             let mut arm_child = scope.child_scope();
-            bind_local_pat(&arm.pat, None, &mut arm_child, &mut self.kani_any_aliases);
+            bind_local_pat(
+                &arm.pat,
+                Some(&match_expr.expr),
+                &mut arm_child,
+                &mut self.kani_any_aliases,
+            );
             if let Some((_, guard)) = &arm.guard {
                 self.check_expr(guard, &mut arm_child, depth);
             }
@@ -393,24 +438,6 @@ pub(super) fn check_standalone_call_cheat(
         findings,
     };
     check_call_cheat(&mut call_ctx, call);
-}
-
-fn scoped_block_ref(expr: &Expr) -> Option<(&syn::Block, bool)> {
-    if let Expr::Block(node) = expr {
-        Some((&node.block, true))
-    } else if let Expr::Unsafe(node) = expr {
-        Some((&node.block, true))
-    } else if let Expr::Loop(node) = expr {
-        Some((&node.body, true))
-    } else if let Expr::Async(node) = expr {
-        Some((&node.block, false))
-    } else if let Expr::TryBlock(node) = expr {
-        Some((&node.block, false))
-    } else if let Expr::Const(node) = expr {
-        Some((&node.block, false))
-    } else {
-        None
-    }
 }
 
 fn expr_direct_children(expr: &Expr) -> Vec<&Expr> {
@@ -474,20 +501,4 @@ fn collect_compound_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         out.extend(node.start.as_deref());
         out.extend(node.end.as_deref());
     }
-}
-
-fn is_compound_assign(op: BinOp) -> bool {
-    matches!(
-        op,
-        BinOp::AddAssign(_)
-            | BinOp::SubAssign(_)
-            | BinOp::MulAssign(_)
-            | BinOp::DivAssign(_)
-            | BinOp::RemAssign(_)
-            | BinOp::BitXorAssign(_)
-            | BinOp::BitAndAssign(_)
-            | BinOp::BitOrAssign(_)
-            | BinOp::ShlAssign(_)
-            | BinOp::ShrAssign(_)
-    )
 }

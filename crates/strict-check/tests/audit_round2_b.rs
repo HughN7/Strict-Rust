@@ -242,6 +242,53 @@ fn r2_s2_01_to_07_hardened_round2_regressions() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn r3_s2_01_to_05_hardened_round3_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let cfg_text = HARDENED_TOML.replace("require_no_panic = false", "require_no_panic = true");
+    write_file(root, "strict-rust.toml", &cfg_text)?;
+    write_file(root, "Cargo.toml", HARDENED_ROOT_CARGO)?;
+    write_file(
+        root,
+        ".cargo/config.toml",
+        "[build]\nrustflags = [\"-C\", \"debug-assertions\"]\n[env]\nCARGO_PROFILE_RELEASE_OPT_LEVEL = \"0\"\n",
+    )?;
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"bolero\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nno-panic = \"0.1\"\n\n[dev-dependencies]\nbolero = \"0.13\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        "extern crate other as no_panic;\n#[cfg(any())]\npub fn dead_wrap() { #[no_panic::no_panic] pub fn never() -> i32 { 1 } }\npub struct Boxed<T>(pub T);\nimpl<T> Boxed<T> { #[no_panic::no_panic] pub fn uninst() -> i32 { 1 } }\n",
+    )?;
+    write_file(
+        root,
+        "crates/app/tests/behaviour.rs",
+        "use my_crate::fake::bolero;\nextern crate fake as bolero;\n#[cfg(any())]\nfn dead_wrap() { #[test] fn skipped() { bolero::check!().for_each(|_v| {}); } }\n",
+    )?;
+    let cfg = load_config(root)?;
+    let env = scrub_env_pairs(&[], None);
+    let sum = run_hardened_gates(root, &cfg, &env, true);
+    let required = [
+        "rustflags override weakens",
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL",
+        "extern crate ... as ...",
+        "zero unconditional non-dummy",
+        "aliasing `bolero`",
+        "extern crate ... as bolero",
+        "#[ignore]` or `#[cfg(...)]",
+    ];
+    assert_contains_all(&sum.findings, &required)
+}
+
 fn assert_contains_all(
     findings: &[strict_check::output::Finding],
     needles: &[&str],

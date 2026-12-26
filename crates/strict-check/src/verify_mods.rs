@@ -23,7 +23,7 @@ pub(crate) fn verify_locked_test_modules(
             continue;
         };
         let mut cur_dir = parent_dir;
-        while !cur_dir.ends_with("/src") && cur_dir != "src" {
+        while !is_crate_src_root(root, cur_dir) {
             let Some((parent, child_mod)) = cur_dir.rsplit_once('/') else {
                 break;
             };
@@ -37,6 +37,38 @@ pub(crate) fn verify_locked_test_modules(
             cur_dir = parent;
         }
     }
+}
+
+fn is_crate_src_root(root: &Path, cur_dir: &str) -> bool {
+    if cur_dir == "src" {
+        return root.join("Cargo.toml").is_file();
+    }
+    cur_dir
+        .strip_suffix("/src")
+        .is_some_and(|member_dir| root.join(member_dir).join("Cargo.toml").is_file())
+}
+
+pub(crate) fn glob_matches_prefix(rel: &str, glob: &str, strict_ancestor: bool) -> bool {
+    let rel_segs: Vec<&str> = rel.split('/').filter(|seg| !seg.is_empty()).collect();
+    let glob_segs: Vec<&str> = glob.split('/').filter(|seg| !seg.is_empty()).collect();
+    if strict_ancestor
+        && (rel_segs.is_empty()
+            || (rel_segs.len() >= glob_segs.len() && !glob_segs.contains(&"**")))
+    {
+        return false;
+    }
+    for (idx, r_seg) in rel_segs.iter().enumerate() {
+        let Some(g_seg) = glob_segs.get(idx) else {
+            return false;
+        };
+        if *g_seg == "**" {
+            return true;
+        }
+        if *g_seg != "*" && !g_seg.contains('*') && g_seg != r_seg {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_test_module_paths(root: &Path, lock_doc: &LockFile) -> BTreeSet<String> {
@@ -309,6 +341,40 @@ mod tests {
         fs::write(root.join("crates/app/src/sub/tests.rs"), "#[test]\nfn sr_001() {}\n").expect("tests");
         let mut files = BTreeMap::new();
         files.insert(String::from("crates/app/src/sub/tests.rs"), String::from("00"));
+        let lock_doc = LockFile {
+            schema: 1,
+            strict_check_version: String::from("0.1.0"),
+            locked_at: String::from("2026-12-25"),
+            review: String::from("review/2026-12-25-001.json"),
+            files,
+            tests: crate::config::LockedTests::default(),
+            scenarios: crate::config::LockedScenarios::default(),
+        };
+        let mut findings = Vec::new();
+        verify_locked_test_modules(root, &lock_doc, &mut findings);
+        assert!(findings.iter().any(|finding| finding.rule == "SR-T-NAMES"));
+    }
+
+    #[test]
+    fn r3_s4_01_04_05_glob_prefix_and_src_named_submod() {
+        assert!(glob_matches_prefix("crates", "crates/*", true));
+        assert!(glob_matches_prefix("crates/app/src/a/b", "crates/*/src/**/tests.rs", false));
+        assert!(glob_matches_prefix("crates/app/src/a/b/c", "crates/*/src/**/tests/**", false));
+        assert!(!glob_matches_prefix("crates/app/src/lib.rs", "crates/*/tests/**", false));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/app/src/src")).expect("mkdir");
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").expect("root");
+        fs::write(root.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").expect("app");
+        fs::write(
+            root.join("crates/app/src/lib.rs"),
+            "#[cfg(test)]\nmod src { pub mod tests { #[test] fn sr_001() {} } }\n",
+        )
+        .expect("lib");
+        fs::write(root.join("crates/app/src/src/tests.rs"), "#[test]\nfn sr_001() {}\n").expect("tests");
+        let mut files = BTreeMap::new();
+        files.insert(String::from("crates/app/src/src/tests.rs"), String::from("00"));
         let lock_doc = LockFile {
             schema: 1,
             strict_check_version: String::from("0.1.0"),

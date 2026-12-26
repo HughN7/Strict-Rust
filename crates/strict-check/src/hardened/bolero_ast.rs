@@ -62,52 +62,6 @@ pub(super) fn inspect_bolero_ast(
     visitor.visit_file(input.syntax);
 }
 
-pub(super) fn member_has_bolero_dep(
-    manifest: &toml::Value,
-    ws_bolero_keys: &BTreeSet<String>,
-) -> bool {
-    let mut tables = Vec::new();
-    push_dep_tables(manifest, &mut tables);
-    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
-        for cfg in targets.values() {
-            push_dep_tables(cfg, &mut tables);
-        }
-    }
-    tables
-        .into_iter()
-        .flatten()
-        .any(|(dep_key, spec)| is_bolero_dep_spec(dep_key, spec, ws_bolero_keys))
-}
-
-fn push_dep_tables<'a>(
-    root: &'a toml::Value,
-    tables: &mut Vec<&'a toml::map::Map<String, toml::Value>>,
-) {
-    for section in ["dependencies", "dev-dependencies"] {
-        if let Some(table) = root.get(section).and_then(toml::Value::as_table) {
-            tables.push(table);
-        }
-    }
-}
-
-fn is_bolero_dep_spec(
-    dep_key: &str,
-    spec: &toml::Value,
-    ws_bolero_keys: &BTreeSet<String>,
-) -> bool {
-    let Some(table) = spec.as_table() else {
-        return dep_key == "bolero";
-    };
-    if table.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-        return ws_bolero_keys.contains(dep_key);
-    }
-    table
-        .get("package")
-        .and_then(toml::Value::as_str)
-        .unwrap_or(dep_key)
-        == "bolero"
-}
-
 fn collect_bolero_imported_macros(syntax: &syn::File) -> BTreeSet<String> {
     struct UseCollector {
         trees: Vec<UseTree>,
@@ -191,6 +145,34 @@ struct BoleroAstVisitor<'a> {
 }
 
 impl<'ast> Visit<'ast> for BoleroAstVisitor<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        let blocked = has_ignore_or_cfg(super::item_attrs(item));
+        if blocked {
+            self.mod_blocked_depth = self.mod_blocked_depth.saturating_add(1);
+        }
+        visit::visit_item(self, item);
+        if blocked {
+            self.mod_blocked_depth = self.mod_blocked_depth.saturating_sub(1);
+        }
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if let Some((_, alias)) = &node.rename
+            && alias == "bolero"
+            && node.ident != "bolero"
+        {
+            self.findings.push(
+                Finding::error(
+                    "SR-H-BOLERO",
+                    "aliasing a crate via `extern crate ... as bolero` shadows `bolero` and is forbidden",
+                    "remove the shadowing `extern crate ... as bolero` declaration",
+                )
+                .with_file(self.rel_file.to_owned()),
+            );
+        }
+        visit::visit_item_extern_crate(self, node);
+    }
+
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if node.ident == "bolero" {
             self.findings.push(
@@ -202,16 +184,9 @@ impl<'ast> Visit<'ast> for BoleroAstVisitor<'_> {
                 .with_file(self.rel_file.to_owned()),
             );
         }
-        let blocked = has_ignore_or_cfg(&node.attrs);
-        if blocked {
-            self.mod_blocked_depth = self.mod_blocked_depth.saturating_add(1);
-        }
         self.mod_stack.push(node.ident.to_string());
         visit::visit_item_mod(self, node);
         let _ = self.mod_stack.pop();
-        if blocked {
-            self.mod_blocked_depth = self.mod_blocked_depth.saturating_sub(1);
-        }
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
@@ -253,7 +228,8 @@ impl<'ast> Visit<'ast> for BoleroAstVisitor<'_> {
         let prev_runner = self.current_fn_has_runner;
         let prev_harness = self.current_fn_has_harness;
 
-        self.current_fn_blocked = self.mod_blocked_depth > 0 || has_ignore_or_cfg(&node.attrs);
+        self.current_fn_blocked =
+            prev_blocked || self.mod_blocked_depth > 0 || has_ignore_or_cfg(&node.attrs);
         self.current_fn_has_runner = block_has_bolero_runner(&node.block, self.imported_macros);
         self.current_fn_has_harness = false;
         if has_test_attr(&node.attrs) {
@@ -338,16 +314,36 @@ fn validate_finished_harness_fn(visitor: &mut BoleroAstVisitor<'_>, block: &syn:
 }
 
 fn use_tree_aliases_bolero(root: &UseTree) -> bool {
-    let mut stack = vec![root];
-    while let Some(tree) = stack.pop() {
-        match tree {
-            UseTree::Path(node) => stack.push(&node.tree),
-            UseTree::Group(group) => stack.extend(group.items.iter()),
-            UseTree::Rename(node) if node.rename == "bolero" => return true,
-            UseTree::Rename(_) | UseTree::Name(_) | UseTree::Glob(_) => {}
+    let mut stack: Vec<(&UseTree, Vec<String>)> = vec![(root, Vec::new())];
+    while let Some((tree, prefix)) = stack.pop() {
+        if step_alias_bolero_tree(tree, prefix, &mut stack) {
+            return true;
         }
     }
     false
+}
+
+fn step_alias_bolero_tree<'a>(
+    tree: &'a UseTree,
+    mut prefix: Vec<String>,
+    stack: &mut Vec<(&'a UseTree, Vec<String>)>,
+) -> bool {
+    match tree {
+        UseTree::Path(node) => {
+            prefix.push(node.ident.to_string());
+            stack.push((&node.tree, prefix));
+            false
+        }
+        UseTree::Group(group) => {
+            stack.extend(group.items.iter().map(|item| (item, prefix.clone())));
+            false
+        }
+        UseTree::Rename(node) => {
+            node.rename == "bolero" && !(prefix.is_empty() && node.ident == "bolero")
+        }
+        UseTree::Name(node) => node.ident == "bolero" && !prefix.is_empty(),
+        UseTree::Glob(_) => false,
+    }
 }
 
 fn block_has_inner_cfg(block: &syn::Block) -> bool {

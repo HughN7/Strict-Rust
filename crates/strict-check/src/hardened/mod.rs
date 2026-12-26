@@ -403,6 +403,51 @@ pub(super) fn path_segments_string(path: &syn::Path) -> String {
 
 pub(super) use crate::proof::display_rel_path;
 
+pub(super) fn validate_cargo_config_env(
+    rel_file: &str,
+    parsed: &toml::Value,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(env_tbl) = parsed.get("env").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for key in env_tbl.keys() {
+        let upper = key.to_ascii_uppercase();
+        if is_forbidden_no_panic_env_key(&upper) {
+            findings.push(
+                Finding::error(
+                    "SR-H-NO-PANIC",
+                    format!("{rel_file} [env] sets `{key}`, which can override `no-panic` release flags or profiles"),
+                    "remove rustflags and release/bench profile overrides from cargo config [env]",
+                )
+                .with_file(rel_file.to_owned()),
+            );
+        }
+    }
+}
+
+fn is_forbidden_no_panic_env_key(upper: &str) -> bool {
+    if matches!(
+        upper,
+        "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+    ) {
+        return true;
+    }
+    if upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUSTFLAGS") {
+        return true;
+    }
+    let rest = upper
+        .strip_prefix("CARGO_PROFILE_RELEASE_")
+        .or_else(|| upper.strip_prefix("CARGO_PROFILE_BENCH_"));
+    rest.is_some_and(|suffix| {
+        matches!(
+            suffix,
+            "OPT_LEVEL" | "DEBUG_ASSERTIONS" | "PANIC" | "INHERITS" | "LTO"
+        ) || suffix.starts_with("PACKAGE_")
+            || suffix.starts_with("BUILD_OVERRIDE_")
+    })
+}
+
 pub(super) fn truncate_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     let out = String::from_utf8_lossy(stdout);
     let err = String::from_utf8_lossy(stderr);

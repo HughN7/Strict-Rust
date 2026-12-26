@@ -82,6 +82,83 @@ fn check_macro_cheat_ident(ctx: &mut MacroScanCtx<'_>, ident: &proc_macro2::Iden
     }
 }
 
+pub(super) fn scoped_block_ref(expr: &syn::Expr) -> Option<(&syn::Block, bool)> {
+    if let syn::Expr::Block(node) = expr {
+        Some((&node.block, true))
+    } else if let syn::Expr::Unsafe(node) = expr {
+        Some((&node.block, true))
+    } else if let syn::Expr::Loop(node) = expr {
+        Some((&node.body, true))
+    } else if let syn::Expr::TryBlock(node) = expr {
+        Some((&node.block, false))
+    } else if let syn::Expr::Async(node) = expr {
+        Some((&node.block, false))
+    } else if let syn::Expr::Const(node) = expr {
+        Some((&node.block, false))
+    } else {
+        None
+    }
+}
+
+pub(super) fn scan_sig_attrs(rel_file: &str, sig: &syn::Signature, findings: &mut Vec<Finding>) {
+    struct SigAttrScanner<'a> {
+        rel_file: &'a str,
+        findings: &'a mut Vec<Finding>,
+    }
+
+    impl<'ast> Visit<'ast> for SigAttrScanner<'_> {
+        fn visit_attribute(&mut self, node: &'ast Attribute) {
+            check_meta_for_cheat(self.rel_file, node.meta.clone(), self.findings);
+            visit::visit_attribute(self, node);
+        }
+    }
+
+    let mut scanner = SigAttrScanner { rel_file, findings };
+    scanner.visit_signature(sig);
+}
+
+pub(super) fn scan_body_attrs(rel_file: &str, block: &syn::Block, findings: &mut Vec<Finding>) {
+    struct BodyAttrScanner<'a> {
+        rel_file: &'a str,
+        findings: &'a mut Vec<Finding>,
+    }
+
+    impl<'ast> Visit<'ast> for BodyAttrScanner<'_> {
+        fn visit_attribute(&mut self, node: &'ast Attribute) {
+            check_meta_for_cheat(self.rel_file, node.meta.clone(), self.findings);
+            visit::visit_attribute(self, node);
+        }
+    }
+
+    let mut scanner = BodyAttrScanner { rel_file, findings };
+    scanner.visit_block(block);
+}
+
+pub(super) fn check_non_literal_include(
+    rel_file: &str,
+    mac: &syn::Macro,
+    findings: &mut Vec<Finding>,
+) {
+    let is_include = mac
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| ident_unraw(&seg.ident) == "include");
+    if is_include && syn::parse2::<syn::LitStr>(mac.tokens.clone()).is_err() {
+        let span = mac
+            .path
+            .segments
+            .first()
+            .map_or_else(Span::call_site, |seg| seg.ident.span());
+        emit_cheat(
+            findings,
+            rel_file,
+            span,
+            "non-literal `include!(...)` cannot be verified by anti-cheat scanner",
+        );
+    }
+}
+
 pub(super) fn has_kani_context_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let norm = syn_path_normalized(attr.path());

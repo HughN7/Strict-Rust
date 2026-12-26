@@ -58,6 +58,23 @@ fn is_declared_in_scope(name: &str, local_declared: &BTreeSet<String>) -> bool {
         .is_some_and(|root| local_declared.contains(root))
 }
 
+pub(super) fn remove_shadowed_use_names(root_tree: &UseTree, aliases: &mut BTreeSet<String>) {
+    let mut stack = vec![root_tree];
+    while let Some(tree) = stack.pop() {
+        match tree {
+            UseTree::Path(path_node) => stack.push(&path_node.tree),
+            UseTree::Group(group) => stack.extend(group.items.iter()),
+            UseTree::Name(name_node) => {
+                aliases.remove(&ident_unraw(&name_node.ident));
+            }
+            UseTree::Rename(rename_node) if ident_unraw(&rename_node.rename) != "_" => {
+                aliases.remove(&ident_unraw(&rename_node.rename));
+            }
+            UseTree::Rename(_) | UseTree::Glob(_) => {}
+        }
+    }
+}
+
 pub(super) fn collect_kani_any_aliases_from_use(
     root_tree: &UseTree,
     aliases: &mut BTreeSet<String>,

@@ -187,6 +187,8 @@ fn queue_or_scan_cfg_attr(
         ("expect", "SR-S-EXPECT", "cfg_attr contains `expect` suppression", "remove `expect` from cfg_attr and fix the underlying lint violation", false),
         ("unsafe", "SR-S-UNSAFE", "cfg_attr contains `unsafe` attribute", "remove `unsafe` from cfg_attr", false),
         ("naked", "SR-S-NAKED", "cfg_attr contains `naked` attribute", "remove `naked` from cfg_attr", false),
+        ("path", "SR-S-PARSE", "cfg_attr contains dynamic or unparseable `path` attribute", "use a static literal #[path = \"...\"] outside macros", false),
+        ("doc", "SR-S-DOCTEST", "cfg_attr contains dynamic or unparseable `doc` attribute", "use static literal doc comments outside macros", false),
         ("skip", "SR-S-MUTANTS-SKIP", "cfg_attr contains `skip` attribute in src/", "remove mutants::skip from cfg_attr", true),
     ];
 
@@ -220,6 +222,54 @@ fn extract_concat_literals(tokens: &TokenStream) -> Result<String, &'static str>
         append_lit_to_string(&expr_lit.lit, &mut out)?;
     }
     Ok(out)
+}
+
+pub(super) fn resolve_include_candidate(
+    source_path: &std::path::Path,
+    parent: &std::path::Path,
+    inc: &super::IncludedRef,
+) -> std::path::PathBuf {
+    if !inc.is_mod_path {
+        return parent.join(&inc.rel_path);
+    }
+    if !inc.mod_subdir.as_os_str().is_empty() {
+        return parent.join(&inc.mod_subdir).join(&inc.rel_path);
+    }
+    let Some(stem) = source_path.file_stem().and_then(|name| name.to_str()) else {
+        return parent.join(&inc.rel_path);
+    };
+    if matches!(stem, "lib" | "main" | "mod") {
+        return parent.join(&inc.rel_path);
+    }
+    let subdir_candidate = parent.join(stem).join(&inc.rel_path);
+    if subdir_candidate.exists() || std::fs::symlink_metadata(&subdir_candidate).is_ok() {
+        subdir_candidate
+    } else {
+        parent.join(&inc.rel_path)
+    }
+}
+
+pub(super) fn check_non_src_include(
+    ctx: &mut super::ScanCtx<'_>,
+    source_rel: &str,
+    span: Span,
+    canon: &std::path::Path,
+    is_in_src: bool,
+) {
+    if !is_in_src {
+        return;
+    }
+    let target_rel = super::display_rel_path(ctx.root, &ctx.canonical_root, canon);
+    if is_non_src_rs_path(&target_rel) {
+        super::emit_parse_span(
+            &mut ctx.findings,
+            source_rel,
+            span,
+            &format!(
+                "source file includes or #[path]-loads non-src file `{target_rel}` excluded from mutation testing"
+            ),
+        );
+    }
 }
 
 pub(super) fn is_non_src_rs_path(rel: &str) -> bool {

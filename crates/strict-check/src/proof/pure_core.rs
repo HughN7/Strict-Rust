@@ -258,19 +258,35 @@ impl<'ast> Visit<'ast> for PureCoreAstVisitor<'_> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if let Some(last) = node.path.segments.last().map(|seg| ident_unraw(&seg.ident))
-            && FORBIDDEN_IO_MACROS.contains(&last.as_str())
-        {
-            let (line, col) = span_pos(node.path.segments.first().map_or_else(Span::call_site, |seg| seg.ident.span()));
-            self.findings.push(
-                Finding::error(
-                    "SR-C-PURE-CORE",
-                    format!("forbidden I/O or file-embedding macro `{last}!` in pure-core crate"),
-                    "remove stdio/embed macros from pure-core crates",
-                )
-                .with_file(self.rel_file.to_owned())
-                .with_span(line, col),
-            );
+        if let Some(last) = node.path.segments.last().map(|seg| ident_unraw(&seg.ident)) {
+            let span = node
+                .path
+                .segments
+                .first()
+                .map_or_else(Span::call_site, |seg| seg.ident.span());
+            if last == "include" && syn::parse2::<syn::LitStr>(node.tokens.clone()).is_err() {
+                let (line, col) = span_pos(span);
+                self.findings.push(
+                    Finding::error(
+                        "SR-C-PURE-CORE",
+                        "non-literal `include!(...)` is forbidden in pure-core crate",
+                        "pass a string literal path to `include!(\"...\")` so it can be scanned",
+                    )
+                    .with_file(self.rel_file.to_owned())
+                    .with_span(line, col),
+                );
+            } else if FORBIDDEN_IO_MACROS.contains(&last.as_str()) {
+                let (line, col) = span_pos(span);
+                self.findings.push(
+                    Finding::error(
+                        "SR-C-PURE-CORE",
+                        format!("forbidden I/O or file-embedding macro `{last}!` in pure-core crate"),
+                        "remove stdio/embed macros from pure-core crates",
+                    )
+                    .with_file(self.rel_file.to_owned())
+                    .with_span(line, col),
+                );
+            }
         }
         scan_macro_tokens(self.rel_file, &node.tokens, self.findings);
         visit::visit_macro(self, node);

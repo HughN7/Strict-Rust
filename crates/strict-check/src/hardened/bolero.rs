@@ -11,7 +11,7 @@ use crate::output::Finding;
 use crate::scanner::span_pos;
 
 use super::bolero_ast::{
-    BoleroAstInput, BoleroDiscovery, DiscoveredHarness, inspect_bolero_ast, member_has_bolero_dep,
+    BoleroAstInput, BoleroDiscovery, DiscoveredHarness, inspect_bolero_ast,
 };
 use super::{
     HardenedGateReq, MemberPackage, bolero_output_proves_execution, collect_rs_includes,
@@ -266,6 +266,52 @@ fn scan_bolero_file<'a>(
         syntax: &syntax,
     };
     inspect_bolero_ast(input, &mut state.discovery, &mut state.findings);
+}
+
+fn member_has_bolero_dep(
+    manifest: &toml::Value,
+    ws_bolero_keys: &BTreeSet<String>,
+) -> bool {
+    let mut tables = Vec::new();
+    push_dep_tables(manifest, &mut tables);
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for cfg in targets.values() {
+            push_dep_tables(cfg, &mut tables);
+        }
+    }
+    tables
+        .into_iter()
+        .flatten()
+        .any(|(dep_key, spec)| is_bolero_dep_spec(dep_key, spec, ws_bolero_keys))
+}
+
+fn push_dep_tables<'a>(
+    root: &'a toml::Value,
+    tables: &mut Vec<&'a toml::map::Map<String, toml::Value>>,
+) {
+    for section in ["dependencies", "dev-dependencies"] {
+        if let Some(table) = root.get(section).and_then(toml::Value::as_table) {
+            tables.push(table);
+        }
+    }
+}
+
+fn is_bolero_dep_spec(
+    dep_key: &str,
+    spec: &toml::Value,
+    ws_bolero_keys: &BTreeSet<String>,
+) -> bool {
+    let Some(table) = spec.as_table() else {
+        return dep_key == "bolero";
+    };
+    if table.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        return ws_bolero_keys.contains(dep_key);
+    }
+    table
+        .get("package")
+        .and_then(toml::Value::as_str)
+        .unwrap_or(dep_key)
+        == "bolero"
 }
 
 fn file_module_prefix(path: &Path) -> Option<String> {

@@ -204,20 +204,49 @@ fn check_single_helper_arg(req: &SpecCheckReq<'_>, arg: &Expr, findings: &mut Ve
         );
         return;
     }
-    let refs = collect_expr_idents(arg);
-    let is_symbolic =
-        !refs.is_empty() && refs.iter().all(|name| req.ctx.symbolic_vars.contains(name));
-    if !is_symbolic {
+    if !is_direct_symbolic_arg(arg, req.ctx.symbolic_vars) {
         emit_cheat(
             findings,
             req.ctx.rel_file,
             req.span,
             format!(
-                "call to `#[cfg(kani)]` helper `{}` passes non-symbolic argument to parameter used in `kani::assume`",
+                "call to `#[cfg(kani)]` helper `{}` passes non-symbolic or composite argument to parameter used in `kani::assume`",
                 req.fn_name
             ),
         );
     }
+}
+
+fn is_direct_symbolic_arg(arg: &Expr, symbolic_vars: &BTreeSet<String>) -> bool {
+    let mut inner = arg;
+    loop {
+        if let Expr::Paren(paren) = inner {
+            inner = &paren.expr;
+        } else if let Expr::Group(group) = inner {
+            inner = &group.expr;
+        } else if let Expr::Reference(ref_expr) = inner
+            && ref_expr.mutability.is_none()
+        {
+            inner = &ref_expr.expr;
+        } else {
+            break;
+        }
+    }
+    if let Expr::Path(ep) = inner {
+        return ep.qself.is_none()
+            && ep.path.leading_colon.is_none()
+            && ep.path.segments.len() == 1
+            && ep
+                .path
+                .segments
+                .first()
+                .is_some_and(|seg| symbolic_vars.contains(&ident_unraw(&seg.ident)));
+    }
+    if let Expr::Field(field_expr) = inner {
+        return super::anti_cheat_eval::collect_expr_field_chain(field_expr)
+            .is_some_and(|chain| symbolic_vars.contains(&chain));
+    }
+    false
 }
 
 fn compute_reachable_helpers(

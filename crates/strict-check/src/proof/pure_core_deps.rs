@@ -192,8 +192,15 @@ pub(super) fn check_transitive_non_dev_deps(ctx: &mut ManifestScanCtx<'_>) {
 
     while let Some((pkg_norm, opt_ver)) = queue.pop_front() {
         let Some(nodes) = lock_graph.get(&pkg_norm) else {
+            emit_missing_lock_dep(ctx, &pkg_norm, None);
             continue;
         };
+        if let Some(ver) = opt_ver.as_deref()
+            && !nodes.iter().any(|node| node.version == ver)
+        {
+            emit_missing_lock_dep(ctx, &pkg_norm, Some(ver));
+            continue;
+        }
         let mut req = BfsStepCtx {
             ctx,
             norm_core: &norm_core,
@@ -205,6 +212,24 @@ pub(super) fn check_transitive_non_dev_deps(ctx: &mut ManifestScanCtx<'_>) {
             step_bfs_node(&mut req, node, opt_ver.as_deref());
         }
     }
+}
+
+fn emit_missing_lock_dep(ctx: &mut ManifestScanCtx<'_>, pkg_norm: &str, ver: Option<&str>) {
+    let label = match ver {
+        Some(ver_str) => format!("{pkg_norm} {ver_str}"),
+        None => pkg_norm.to_owned(),
+    };
+    ctx.findings.push(
+        Finding::error(
+            "SR-C-PURE-CORE",
+            format!(
+                "pure-core crate `{}` dependency `{label}` is missing from Cargo.lock",
+                ctx.member.pkg_name
+            ),
+            "regenerate Cargo.lock so every transitive dependency can be verified",
+        )
+        .with_file("Cargo.lock"),
+    );
 }
 
 struct BfsStepCtx<'a, 'b> {
@@ -269,7 +294,18 @@ fn parse_cargo_lock_graph(
         }
     };
     let Some(packages) = parsed.get("package").and_then(toml::Value::as_array) else {
-        return Some(BTreeMap::new());
+        ctx.findings.push(
+            Finding::error(
+                "SR-C-PURE-CORE",
+                format!(
+                    "Cargo.lock has no `[[package]]` entries for pure-core crate `{}` transitive check",
+                    ctx.member.pkg_name
+                ),
+                "regenerate Cargo.lock with valid `[[package]]` entries before running pure-core checks",
+            )
+            .with_file("Cargo.lock"),
+        );
+        return None;
     };
     Some(build_lock_graph_from_packages(packages))
 }

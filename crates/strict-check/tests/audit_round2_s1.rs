@@ -306,6 +306,45 @@ fn r2_s1_quote_desync_bash_matchers_passthrough_and_review_isolation() -> TestRe
     Ok(())
 }
 
+#[test]
+fn r3_s1_fix_flag_dir_and_symlink_review_isolation() -> TestResult {
+    // R3-S1-01: cargo clippy --fix and dirty flags must be blocked in hook mode
+    for fix_cmd in [
+        "cargo clippy --fix --all-targets --allow-dirty --allow-staged",
+        "cargo check --fix --allow-no-vcs",
+    ] {
+        if evaluate_shell_command(Role::Builder, fix_cmd).is_ok() {
+            return Err(format!("R3-S1-01 `{fix_cmd}` must be blocked").into());
+        }
+    }
+    // R3-S1-02/03: directory and symlink removal + OsString snapshot API
+    let tmp = tempfile::tempdir()?;
+    let before2 = strict_check::container::snapshot_review_entries(tmp.path());
+    write_file(tmp.path(), "review/spec-dir/nested.json", "{}")?;
+    if strict_check::container::enforce_review_isolation(tmp.path(), Role::Reviewer, &before2)
+        .is_none()
+    {
+        return Err("R3-S1-02 Reviewer creating review/spec-dir must fail".into());
+    }
+    if tmp.path().join("review/spec-dir").exists() {
+        return Err("R3-S1-02 forbidden review/spec-dir must be removed".into());
+    }
+    #[cfg(unix)]
+    {
+        let before3 = strict_check::container::snapshot_review_entries(tmp.path());
+        let link_target = tmp.path().join("review/001.json");
+        let _ = fs::remove_file(&link_target);
+        std::os::unix::fs::symlink("/tmp", &link_target)?;
+        if strict_check::container::enforce_review_isolation(tmp.path(), Role::SpecReviewer, &before3).is_none() {
+            return Err("R3-S1-02 symlink dir in review/ must fail".into());
+        }
+        if fs::symlink_metadata(&link_target).is_ok() {
+            return Err("R3-S1-02 symlink dir in review/ must be deleted".into());
+        }
+    }
+    Ok(())
+}
+
 fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {

@@ -191,6 +191,7 @@ fn try_scan_macro_path(
         full.append(&mut segs);
     }
     let joined = full.join("::");
+    let last_seg = full.last().map_or("", String::as_str);
     if matches_forbidden_path(&joined).is_some() {
         check_normalized_path(ctx.rel_file, &joined, span, ctx.findings);
     } else if FORBIDDEN_RENAME_NAMESPACES.contains(&joined.as_str())
@@ -202,8 +203,7 @@ fn try_scan_macro_path(
         emit_pure_core_alias_error(ctx.rel_file, span, &joined, ctx.findings);
     }
     check_macro_io_or_directive(ctx, &joined, span, trees, next_pos);
-    if is_isolated_macro_arg(trees, pos, next_pos) && FORBIDDEN_IO_MACROS.contains(&joined.as_str())
-    {
+    if is_isolated_macro_arg(trees, pos, next_pos) && FORBIDDEN_IO_MACROS.contains(&last_seg) {
         let (line, col) = span_pos(span);
         ctx.findings.push(
             Finding::error(
@@ -229,7 +229,8 @@ fn check_macro_io_or_directive(
     trees: &[TokenTree],
     next_pos: usize,
 ) {
-    if FORBIDDEN_IO_MACROS.contains(&joined)
+    let last_seg = joined.rsplit("::").next().unwrap_or(joined);
+    if FORBIDDEN_IO_MACROS.contains(&last_seg)
         && matches!(trees.get(next_pos), Some(TokenTree::Punct(bang)) if bang.as_char() == '!')
     {
         let (line, col) = span_pos(span);
@@ -243,9 +244,11 @@ fn check_macro_io_or_directive(
             .with_span(line, col),
         );
     }
-    if (joined == "include" || joined == "path")
-        && matches!(trees.get(next_pos), Some(TokenTree::Punct(punct)) if punct.as_char() == '!' || punct.as_char() == '=')
-    {
+    let is_include_call = last_seg == "include"
+        && matches!(trees.get(next_pos), Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
+    let is_path_assign = joined == "path"
+        && matches!(trees.get(next_pos), Some(TokenTree::Punct(eq)) if eq.as_char() == '=');
+    if is_include_call || is_path_assign {
         let (line, col) = span_pos(span);
         ctx.findings.push(
             Finding::error(
