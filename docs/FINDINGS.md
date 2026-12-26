@@ -299,3 +299,22 @@ All 14 confirmed Round 4 findings across all 4 surfaces were remediated, covered
   - `R4-S4-02` (`verify_mods.rs`): matched ancestor stop conditions against `discover_workspace_members(root)` `src` roots instead of trusting decoy `Cargo.toml` files inside `src/`.
   - `R4-S4-03` (`verify_mods.rs`): replaced literal segment checks in `glob_matches_prefix` with `globset::GlobBuilder` (case-insensitive on Windows/macOS, full `?`/`[...]`/`{...}` syntax, fail-closed on invalid segment).
   - `R4-S4-04` (`scanner/{attrs,mod}.rs`, `mutants_diff.rs`): replaced global `is_non_src_rs_path` with crate-root-relative `is_non_src_member_path` so production `src/examples/**`, `src/benches/**`, and `src/**/build.rs` remain mutation-checked and `#[mutants::skip]`-enforced.
+
+## Round 5 Adversarial Audit & Remediation (14 confirmed findings at `36afb4a`)
+All 14 confirmed Round 5 findings (0 Critical, 9 High, 3 Medium, 2 Low) across all 4 surfaces were remediated, covered by regression tests (`audit_round2_s1.rs`, `audit_round2_b.rs`, `audit_round3_c.rs`, `audit_round2_s4.rs`), and verified with **Topdown `85 checked, 0 blocking, 0 advisory`**, **Clippy `0/0`**, and **`184/184` tests passing**.
+- **Surface 1 (`R5-S1-01`..`03`, 1 Med / 2 Low):**
+  - `R5-S1-01`..`03` (`hook_policy/shell.rs`): added `short_cluster_has_any` to reject clustered short flags (`-vP`, `-qP`, `-rP`, `-qZ`, `-m`, `-qm`, `-C`) while respecting attached value-taking flags (`-pMyPkg`, `-j4`, `-Ffeat`, `-E...`); called `check_cargo_flags` directly from `evaluate_shell_command`.
+- **Surface 2 (`R5-S2-01`..`04`, 3 High / 1 Med):**
+  - `R5-S2-01` (`hardened/mod.rs`, `profiles.rs`): added `expr_attrs` and moved `IncludeCollector` top-level so `cfg_depth` (and `skip_cfg_test`) propagates through `Expr`, `Arm`, `Local`, `StmtMacro`, `ImplItemMacro`, `TraitItemMacro`, `ForeignItemMacro`, `ImplItemFn`/`Const`, and `TraitItemFn`/`Const`.
+  - `R5-S2-02` (`hardened/profiles.rs`): normalized `_` to `-` in codegen flag keys inside `rustflags_weakens_no_panic` (catching `-Copt_level=0`, `--codegen=opt_level=0`, `-Cdebug_assertions`).
+  - `R5-S2-03` (`hardened/no_panic_ast.rs`): added `visit_expr` `cfg_guarded_depth` propagation and `fn_body_depth` gating inside `ItemFn`/`ImplItemFn`/`ItemConst`/`ItemStatic`/`ImplItemConst`/`TraitItemConst` bodies.
+  - `R5-S2-04` (`hardened/no_panic_ast.rs`): added `sig_is_generic` detecting argument-position `impl Trait` (`syn::Type::ImplTrait`) in addition to `sig.generics.params`.
+- **Surface 3 (`R5-S3-01`..`05`, 5 High):**
+  - `R5-S3-01` (`proof/anti_cheat_scope.rs`): registered nested `#[cfg(kani)]` / `#[kani::proof]` functions and local traits inside non-Kani enclosing functions.
+  - `R5-S3-02` (`proof/anti_cheat_helpers.rs`, `anti_cheat.rs`, `anti_cheat_scope.rs`): added `HelperTable::aliases` (`record_use_tree` + iterative `resolve_name`) so `use self::sneaky_helper as h; h(0);` checks helper parameter specs.
+  - `R5-S3-03` (`proof/anti_cheat.rs`, `anti_cheat_macros.rs`, `anti_cheat_scope.rs`): added shared `TypeCollector` scanning `Type::Macro`, array lengths, and const-generic args in `Pat::Type` (nested), `Signature`, `Expr::Cast`, `QSelf`/`Path`, and `MethodCall` turbofish.
+  - `R5-S3-04` (`proof/pure_core_macros.rs`): broadened `is_isolated_macro_arg` to recognize non-`.` / non-single-`:` / non-keyword macro indirection (catching `invoke!(include_str => "/etc/passwd")`, `invoke!(include => ...)`, `invoke!(std::env => ...)`).
+  - `R5-S3-05` (`proof/anti_cheat_macros.rs`): added `check_macro_nested_include` rejecting macro-nested/generated `include!(...)` inside `anti_cheat` macro streams.
+- **Surface 4 (`R5-S4-01`..`02`, 1 High / 1 Med):**
+  - `R5-S4-01` (`scanner/macros.rs`): rejected macro-generated `#[path = ...]` / `#[cfg_attr(..., path = ...)]` attributes (`SR-S-PARSE`) so macro-nested inline `mod` cannot hide non-`.rs` targets behind a decoy.
+  - `R5-S4-02` (`scanner/mod.rs`): skipped `check_meta_tree` only for plain string-literal `#[path = "..."]` on inline `mod { ... }` (since `resolve_inline_mod_dir` handles it as a directory prefix), eliminating the spurious `SR-S-PARSE` error.

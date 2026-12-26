@@ -298,11 +298,37 @@ fn is_followed_by_glob(trees: &[TokenTree], pos: usize) -> bool {
     }
 }
 
-fn is_isolated_macro_arg(trees: &[TokenTree], start: usize, end: usize) -> bool {
-    let left_ok = start == 0
-        || matches!(trees.get(start.saturating_sub(1)), Some(TokenTree::Punct(p)) if p.as_char() == ',');
-    let right_ok = end >= trees.len()
-        || matches!(trees.get(end), Some(TokenTree::Punct(p)) if p.as_char() == ',');
+pub(super) fn is_isolated_macro_arg(trees: &[TokenTree], start: usize, end: usize) -> bool {
+    let left_ok = match start.checked_sub(1).and_then(|idx| trees.get(idx)) {
+        None => true,
+        Some(TokenTree::Punct(punct)) => !matches!(punct.as_char(), '.' | ':'),
+        Some(TokenTree::Ident(kw)) => !matches!(
+            kw.to_string().as_str(),
+            "fn" | "let"
+                | "struct"
+                | "enum"
+                | "mod"
+                | "const"
+                | "static"
+                | "type"
+                | "trait"
+                | "pub"
+                | "mut"
+                | "ref"
+        ),
+        Some(TokenTree::Group(_) | TokenTree::Literal(_)) => false,
+    };
+    let right_ok = match trees.get(end) {
+        None => true,
+        Some(TokenTree::Punct(punct)) => {
+            if punct.as_char() == ':' {
+                matches!(trees.get(end.saturating_add(1)), Some(TokenTree::Punct(next_punct)) if next_punct.as_char() == ':')
+            } else {
+                true
+            }
+        }
+        Some(TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Literal(_)) => false,
+    };
     left_ok && right_ok
 }
 

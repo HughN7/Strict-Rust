@@ -11,7 +11,7 @@ use crate::config::discover_workspace_members;
 use crate::output::Finding;
 
 use super::anti_cheat_assume::{
-    ScopeState, check_standalone_call_cheat, collect_kani_any_aliases_from_use, collect_pat_idents,
+    ScopeState, check_standalone_call_cheat, collect_kani_any_aliases_from_use,
     remove_shadowed_use_names, seed_fn_scope,
 };
 use super::anti_cheat_helpers::{
@@ -224,6 +224,23 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             check_meta_for_cheat(self.rel_file, attr.meta.clone(), self.findings);
         }
         scan_sig_attrs(self.rel_file, &node.sig, self.findings);
+        let (sig_macros, sig_exprs) =
+            super::anti_cheat_macros::collect_sig_type_macros_and_exprs(&node.sig);
+        let empty_scope = ScopeState::default();
+        for mac in sig_macros {
+            super::anti_cheat_macros::check_non_literal_include(self.rel_file, mac, self.findings);
+            let mut mac_ctx = MacroScanCtx {
+                rel_file: self.rel_file,
+                in_kani: self.kani_depth > 0,
+                scope: &empty_scope,
+                is_macro_def: false,
+                findings: self.findings,
+            };
+            scan_macro_stream(&mut mac_ctx, &mac.tokens);
+        }
+        for expr in sig_exprs {
+            self.visit_expr(expr);
+        }
         visit::visit_trait_item_fn(self, node);
     }
 
@@ -382,7 +399,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
 
 fn collect_item_use_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>) {
     for item in items {
-        apply_single_item_alias(item, aliases);
+        super::anti_cheat_helpers::apply_single_item_alias(item, aliases);
     }
 }
 
@@ -395,7 +412,9 @@ pub(super) struct HelperRegCtx<'a> {
 
 fn register_kani_helpers_in_items(items: &[syn::Item], reg: &mut HelperRegCtx<'_>) {
     for item in items {
-        if let syn::Item::Fn(item_fn) = item {
+        if let syn::Item::Use(use_item) = item {
+            reg.helpers.record_use_tree(&use_item.tree);
+        } else if let syn::Item::Fn(item_fn) = item {
             register_free_fn_or_root(item_fn, reg);
         } else if let syn::Item::Trait(item_trait) = item {
             register_trait_helpers(item_trait, reg);
@@ -482,7 +501,7 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
     }
     let mut scope = seed_fn_scope(req.inputs, in_kani && !req.is_impl_method);
     let mut aliases = ctx.kani_any_aliases.clone();
-    remove_param_aliases(req.inputs, &mut aliases);
+    super::anti_cheat_helpers::remove_param_aliases(req.inputs, &mut aliases);
     let mut checker = FnBodyChecker {
         rel_file: ctx.rel_file,
         caller_name: req.fn_name.to_owned(),
@@ -492,6 +511,9 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
         findings: ctx.findings,
         nested_items: Vec::new(),
     };
+    let (sig_macros, sig_exprs) =
+        super::anti_cheat_macros::collect_sig_type_macros_and_exprs(req.sig);
+    checker.check_type_nodes(sig_macros, sig_exprs, &mut scope, 0);
     checker.check_block_depth(req.block, &mut scope, 0);
     let nested = checker.nested_items;
     let pushed_kani = in_kani && ctx.kani_depth == 0;
@@ -500,7 +522,7 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
     }
     let saved_aliases = ctx.kani_any_aliases.clone();
     for item in &nested {
-        apply_single_item_alias(item, &mut ctx.kani_any_aliases);
+        super::anti_cheat_helpers::apply_single_item_alias(item, &mut ctx.kani_any_aliases);
     }
     for item in nested {
         ctx.visit_item(item);
@@ -508,31 +530,5 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
     ctx.kani_any_aliases = saved_aliases;
     if pushed_kani {
         ctx.kani_depth = ctx.kani_depth.saturating_sub(1);
-    }
-}
-
-fn apply_single_item_alias(item: &syn::Item, aliases: &mut BTreeSet<String>) {
-    if let syn::Item::Use(use_item) = item {
-        remove_shadowed_use_names(&use_item.tree, aliases);
-        collect_kani_any_aliases_from_use(&use_item.tree, aliases);
-    } else if let syn::Item::Fn(item_fn) = item {
-        aliases.remove(&ident_unraw(&item_fn.sig.ident));
-    } else if let syn::Item::Const(item_const) = item {
-        aliases.remove(&ident_unraw(&item_const.ident));
-    } else if let syn::Item::Static(item_static) = item {
-        aliases.remove(&ident_unraw(&item_static.ident));
-    } else if let syn::Item::Struct(item_struct) = item {
-        aliases.remove(&ident_unraw(&item_struct.ident));
-    }
-}
-
-fn remove_param_aliases(inputs: &Punctuated<FnArg, Token![,]>, aliases: &mut BTreeSet<String>) {
-    for arg in inputs {
-        let FnArg::Typed(pat_type) = arg else {
-            continue;
-        };
-        for name in collect_pat_idents(&pat_type.pat) {
-            aliases.remove(&name);
-        }
     }
 }

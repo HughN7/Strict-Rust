@@ -23,6 +23,7 @@ pub(super) struct HelperTable {
     pub entries: BTreeMap<String, HelperParamSpec>,
     pub proof_roots: BTreeSet<String>,
     pub call_edges: BTreeMap<String, BTreeSet<String>>,
+    pub aliases: BTreeMap<String, String>,
 }
 
 pub(super) struct HelperFnInput<'a> {
@@ -47,6 +48,22 @@ impl HelperTable {
             entries: BTreeMap::new(),
             proof_roots: BTreeSet::new(),
             call_edges: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn record_use_tree(&mut self, root_tree: &UseTree) {
+        let mut stack = vec![root_tree];
+        while let Some(tree) = stack.pop() {
+            match tree {
+                UseTree::Path(node) => stack.push(&node.tree),
+                UseTree::Group(group) => stack.extend(group.items.iter()),
+                UseTree::Rename(node) if ident_unraw(&node.rename) != "_" => {
+                    self.aliases
+                        .insert(ident_unraw(&node.rename), ident_unraw(&node.ident));
+                }
+                UseTree::Rename(_) | UseTree::Name(_) | UseTree::Glob(_) => {}
+            }
         }
     }
 
@@ -55,7 +72,8 @@ impl HelperTable {
     }
 
     pub(super) fn is_registered(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
+        let resolved = self.resolve_name(name);
+        self.entries.contains_key(resolved)
     }
 
     pub(super) fn register_fn(&mut self, input: HelperFnInput<'_>, findings: &mut Vec<Finding>) {
@@ -138,13 +156,14 @@ impl HelperTable {
     }
 
     fn check_args_against_spec(&mut self, req: &SpecCheckReq<'_>, findings: &mut Vec<Finding>) {
-        let Some(spec) = self.entries.get(req.fn_name) else {
+        let resolved_name = self.resolve_name(req.fn_name).to_owned();
+        let Some(spec) = self.entries.get(&resolved_name) else {
             return;
         };
         self.call_edges
             .entry(req.ctx.caller_name.to_owned())
             .or_default()
-            .insert(req.fn_name.to_owned());
+            .insert(resolved_name);
         let shift = usize::from(req.is_method_syntax && !spec.has_receiver);
         for &idx in &spec.assumed_indices {
             let Some(adj_idx) = idx.checked_add(shift) else {
@@ -155,6 +174,16 @@ impl HelperTable {
             };
             check_single_helper_arg(req, arg, findings);
         }
+    }
+
+    fn resolve_name<'a>(&'a self, mut name: &'a str) -> &'a str {
+        for _ in 0..16 {
+            let Some(next) = self.aliases.get(name) else {
+                break;
+            };
+            name = next.as_str();
+        }
+        name
     }
 
     pub(super) fn finalize(&self, rel_file: &str, findings: &mut Vec<Finding>) {
@@ -376,11 +405,103 @@ fn step_use_admit_assume<'a>(
     }
 }
 
+pub(super) fn apply_single_item_alias(item: &syn::Item, aliases: &mut BTreeSet<String>) {
+    if let syn::Item::Use(use_item) = item {
+        super::anti_cheat_assume::remove_shadowed_use_names(&use_item.tree, aliases);
+        super::anti_cheat_assume::collect_kani_any_aliases_from_use(&use_item.tree, aliases);
+    } else if let syn::Item::Fn(item_fn) = item {
+        aliases.remove(&ident_unraw(&item_fn.sig.ident));
+    } else if let syn::Item::Const(item_const) = item {
+        aliases.remove(&ident_unraw(&item_const.ident));
+    } else if let syn::Item::Static(item_static) = item {
+        aliases.remove(&ident_unraw(&item_static.ident));
+    } else if let syn::Item::Struct(item_struct) = item {
+        aliases.remove(&ident_unraw(&item_struct.ident));
+    }
+}
+
+pub(super) fn remove_param_aliases(
+    inputs: &Punctuated<FnArg, Token![,]>,
+    aliases: &mut BTreeSet<String>,
+) {
+    for arg in inputs {
+        let FnArg::Typed(pat_type) = arg else {
+            continue;
+        };
+        for name in collect_pat_idents(&pat_type.pat) {
+            aliases.remove(&name);
+        }
+    }
+}
+
 pub(super) fn is_admit_or_assume_path(ep: &syn::ExprPath) -> Option<String> {
     let last = ident_unraw(&ep.path.segments.last()?.ident);
     if last == "admit" || last == "assume" {
         Some(syn_path_normalized(&ep.path))
     } else {
         None
+    }
+}
+
+pub(super) fn expr_direct_children(expr: &Expr) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    collect_unary_or_wrapper_children(expr, &mut out);
+    collect_compound_children(expr, &mut out);
+    out
+}
+
+fn collect_unary_or_wrapper_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Unary(node) = expr {
+        out.push(&node.expr);
+    } else if let Expr::Paren(node) = expr {
+        out.push(&node.expr);
+    } else if let Expr::Group(node) = expr {
+        out.push(&node.expr);
+    } else if let Expr::Cast(node) = expr {
+        out.push(&node.expr);
+    } else if let Expr::Field(node) = expr {
+        out.push(&node.base);
+    } else if let Expr::Try(node) = expr {
+        out.push(&node.expr);
+    } else if let Expr::Await(node) = expr {
+        out.push(&node.base);
+    } else if let Expr::Return(node) = expr
+        && let Some(val) = &node.expr
+    {
+        out.push(val);
+    } else if let Expr::Break(node) = expr
+        && let Some(val) = &node.expr
+    {
+        out.push(val);
+    } else if let Expr::Yield(node) = expr
+        && let Some(val) = &node.expr
+    {
+        out.push(val);
+    }
+}
+
+fn collect_compound_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary(node) = expr {
+        out.push(&node.left);
+        out.push(&node.right);
+    } else if let Expr::Index(node) = expr {
+        out.push(&node.expr);
+        out.push(&node.index);
+    } else if let Expr::MethodCall(node) = expr {
+        out.push(&node.receiver);
+        out.extend(node.args.iter());
+    } else if let Expr::Tuple(node) = expr {
+        out.extend(node.elems.iter());
+    } else if let Expr::Array(node) = expr {
+        out.extend(node.elems.iter());
+    } else if let Expr::Struct(node) = expr {
+        out.extend(node.fields.iter().map(|field| &field.expr));
+        out.extend(node.rest.as_deref());
+    } else if let Expr::Repeat(node) = expr {
+        out.push(&node.expr);
+        out.push(&node.len);
+    } else if let Expr::Range(node) = expr {
+        out.extend(node.start.as_deref());
+        out.extend(node.end.as_deref());
     }
 }

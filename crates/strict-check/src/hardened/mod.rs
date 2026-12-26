@@ -204,42 +204,6 @@ pub(super) fn collect_rs_includes(
     syntax: &syn::File,
     skip_cfg_test: bool,
 ) -> Vec<IncludedTarget> {
-    struct IncludeCollector {
-        skip_cfg_test: bool,
-        cfg_depth: usize,
-        targets: Vec<IncludedTarget>,
-    }
-
-    impl<'ast> Visit<'ast> for IncludeCollector {
-        fn visit_item(&mut self, item: &'ast syn::Item) {
-            let attrs = item_attrs(item);
-            if self.skip_cfg_test && has_cfg_test_attr(attrs) {
-                return;
-            }
-            let guarded = has_non_test_cfg_attr(attrs);
-            if guarded {
-                self.cfg_depth = self.cfg_depth.saturating_add(1);
-            }
-            visit::visit_item(self, item);
-            if guarded {
-                self.cfg_depth = self.cfg_depth.saturating_sub(1);
-            }
-        }
-
-        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-            if self.skip_cfg_test && has_cfg_test_attr(&node.attrs) {
-                return;
-            }
-            collect_attr_included_targets(&node.attrs, self.cfg_depth > 0, &mut self.targets);
-            visit::visit_item_mod(self, node);
-        }
-
-        fn visit_macro(&mut self, node: &'ast syn::Macro) {
-            collect_macro_include_target(node, self.cfg_depth > 0, &mut self.targets);
-            visit::visit_macro(self, node);
-        }
-    }
-
     let mut collector = IncludeCollector {
         skip_cfg_test,
         cfg_depth: 0,
@@ -249,53 +213,92 @@ pub(super) fn collect_rs_includes(
     collector.targets
 }
 
-fn has_non_test_cfg_attr(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        let path = path_segments_string(attr.path());
-        path == "cfg_attr" || (path == "cfg" && !has_cfg_test_attr(std::slice::from_ref(attr)))
-    })
+struct IncludeCollector {
+    skip_cfg_test: bool,
+    cfg_depth: usize,
+    targets: Vec<IncludedTarget>,
 }
 
-pub(super) fn collect_attr_included_targets(
-    attrs: &[Attribute],
-    cfg_blocked: bool,
-    out: &mut Vec<IncludedTarget>,
-) {
-    for attr in attrs {
-        if let syn::Meta::NameValue(nv) = &attr.meta
-            && path_segments_string(&nv.path) == "path"
-            && let Expr::Lit(expr_lit) = &nv.value
-            && let Lit::Str(lit_str) = &expr_lit.lit
-        {
-            out.push(IncludedTarget {
-                rel_path: PathBuf::from(lit_str.value()),
-                is_mod_path: true,
-                blocked_by_cfg: cfg_blocked,
-            });
-        } else if let syn::Meta::List(list) = &attr.meta
-            && path_segments_string(&list.path) == "cfg_attr"
-        {
-            profiles::collect_cfg_attr_mod_paths(&list.tokens, out);
+impl IncludeCollector {
+    fn visit_guarded_node(&mut self, attrs: &[Attribute], inner: impl FnOnce(&mut Self)) {
+        if self.skip_cfg_test && has_cfg_test_attr(attrs) {
+            return;
+        }
+        let guarded = profiles::has_non_test_cfg_attr(attrs);
+        if guarded {
+            self.cfg_depth = self.cfg_depth.saturating_add(1);
+        }
+        inner(self);
+        if guarded {
+            self.cfg_depth = self.cfg_depth.saturating_sub(1);
         }
     }
 }
 
-pub(super) fn collect_macro_include_target(
-    mac: &syn::Macro,
-    cfg_blocked: bool,
-    out: &mut Vec<IncludedTarget>,
-) {
-    let Some(last) = mac.path.segments.last().map(|seg| seg.ident.to_string()) else {
-        return;
-    };
-    if last == "include"
-        && let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone())
-    {
-        out.push(IncludedTarget {
-            rel_path: PathBuf::from(lit.value()),
-            is_mod_path: false,
-            blocked_by_cfg: cfg_blocked,
+impl<'ast> Visit<'ast> for IncludeCollector {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        self.visit_guarded_node(item_attrs(item), |this| visit::visit_item(this, item));
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if self.skip_cfg_test && has_cfg_test_attr(&node.attrs) {
+            return;
+        }
+        profiles::collect_attr_included_targets(&node.attrs, self.cfg_depth > 0, &mut self.targets);
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        profiles::collect_macro_include_target(node, self.cfg_depth > 0, &mut self.targets);
+        visit::visit_macro(self, node);
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        self.visit_guarded_node(profiles::expr_attrs(node), |this| {
+            visit::visit_expr(this, node);
         });
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_arm(this, node));
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_local(this, node));
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_stmt_macro(this, node));
+    }
+
+    fn visit_impl_item_macro(&mut self, node: &'ast syn::ImplItemMacro) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_impl_item_macro(this, node));
+    }
+
+    fn visit_trait_item_macro(&mut self, node: &'ast syn::TraitItemMacro) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_trait_item_macro(this, node));
+    }
+
+    fn visit_foreign_item_macro(&mut self, node: &'ast syn::ForeignItemMacro) {
+        self.visit_guarded_node(&node.attrs, |this| {
+            visit::visit_foreign_item_macro(this, node);
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_impl_item_fn(this, node));
+    }
+
+    fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_impl_item_const(this, node));
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_trait_item_fn(this, node));
+    }
+
+    fn visit_trait_item_const(&mut self, node: &'ast syn::TraitItemConst) {
+        self.visit_guarded_node(&node.attrs, |this| visit::visit_trait_item_const(this, node));
     }
 }
 

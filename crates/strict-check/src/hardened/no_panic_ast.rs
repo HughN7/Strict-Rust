@@ -27,6 +27,7 @@ pub(super) fn inspect_no_panic_ast(
         is_bin_only: input.is_bin_only,
         cfg_guarded_depth: 0,
         generic_impl_depth: 0,
+        fn_body_depth: 0,
         count: &mut count,
         findings,
     };
@@ -90,6 +91,7 @@ struct NoPanicVisitor<'a> {
     is_bin_only: bool,
     cfg_guarded_depth: usize,
     generic_impl_depth: usize,
+    fn_body_depth: usize,
     count: &'a mut usize,
     findings: &'a mut Vec<Finding>,
 }
@@ -176,19 +178,33 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         self.check_candidate_fn(&node.attrs, &node.vis, &node.sig, &node.block);
-        let is_generic = !node.sig.generics.params.is_empty();
+        let is_generic = sig_is_generic(&node.sig);
         if is_generic {
             self.generic_impl_depth = self.generic_impl_depth.saturating_add(1);
         }
+        self.fn_body_depth = self.fn_body_depth.saturating_add(1);
         visit::visit_item_fn(self, node);
+        self.fn_body_depth = self.fn_body_depth.saturating_sub(1);
         if is_generic {
             self.generic_impl_depth = self.generic_impl_depth.saturating_sub(1);
         }
     }
 
+    fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+        self.fn_body_depth = self.fn_body_depth.saturating_add(1);
+        visit::visit_item_const(self, node);
+        self.fn_body_depth = self.fn_body_depth.saturating_sub(1);
+    }
+
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        self.fn_body_depth = self.fn_body_depth.saturating_add(1);
+        visit::visit_item_static(self, node);
+        self.fn_body_depth = self.fn_body_depth.saturating_sub(1);
+    }
+
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         let guarded = has_any_cfg_attr(&node.attrs);
-        let is_generic = !node.sig.generics.params.is_empty();
+        let is_generic = sig_is_generic(&node.sig);
         if guarded {
             self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
         }
@@ -196,10 +212,23 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
         if is_generic {
             self.generic_impl_depth = self.generic_impl_depth.saturating_add(1);
         }
+        self.fn_body_depth = self.fn_body_depth.saturating_add(1);
         visit::visit_impl_item_fn(self, node);
+        self.fn_body_depth = self.fn_body_depth.saturating_sub(1);
         if is_generic {
             self.generic_impl_depth = self.generic_impl_depth.saturating_sub(1);
         }
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
+        }
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        let guarded = has_any_cfg_attr(super::profiles::expr_attrs(node));
+        if guarded {
+            self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
+        }
+        visit::visit_expr(self, node);
         if guarded {
             self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
         }
@@ -221,7 +250,9 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
         if guarded {
             self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
         }
+        self.fn_body_depth = self.fn_body_depth.saturating_add(1);
         visit::visit_impl_item_const(self, node);
+        self.fn_body_depth = self.fn_body_depth.saturating_sub(1);
         if guarded {
             self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
         }
@@ -232,7 +263,9 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
         if guarded {
             self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_add(1);
         }
+        self.fn_body_depth = self.fn_body_depth.saturating_add(1);
         visit::visit_trait_item_const(self, node);
+        self.fn_body_depth = self.fn_body_depth.saturating_sub(1);
         if guarded {
             self.cfg_guarded_depth = self.cfg_guarded_depth.saturating_sub(1);
         }
@@ -271,12 +304,13 @@ impl NoPanicVisitor<'_> {
     ) {
         if self.cfg_guarded_depth > 0
             || self.generic_impl_depth > 0
+            || self.fn_body_depth > 0
             || has_any_cfg_attr(attrs)
             || !has_verified_no_panic_attr(attrs, self.aliases, self.bare_imported)
         {
             return;
         }
-        if !sig.generics.params.is_empty() {
+        if sig_is_generic(sig) {
             return;
         }
         if block_has_cfg_or_cfg_macro(block) {
@@ -294,6 +328,29 @@ impl NoPanicVisitor<'_> {
             *self.count = self.count.saturating_add(1);
         }
     }
+}
+
+fn sig_is_generic(sig: &syn::Signature) -> bool {
+    if !sig.generics.params.is_empty() {
+        return true;
+    }
+    struct ImplTraitFinder {
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for ImplTraitFinder {
+        fn visit_type_impl_trait(&mut self, _node: &'ast syn::TypeImplTrait) {
+            self.found = true;
+        }
+    }
+
+    let mut finder = ImplTraitFinder { found: false };
+    for arg in &sig.inputs {
+        if let syn::FnArg::Typed(pat_type) = arg {
+            finder.visit_type(&pat_type.ty);
+        }
+    }
+    finder.found
 }
 
 fn use_tree_shadows_no_panic(root: &UseTree, aliases: &BTreeSet<String>) -> bool {

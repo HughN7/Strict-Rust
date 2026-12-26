@@ -60,9 +60,24 @@ fn try_step_macro_attr(
     if is_inner {
         super::attrs::check_meta_tree(scanner, meta, true);
     } else {
+        if is_macro_path_attr(&meta) {
+            scanner.emit(
+                "SR-S-PARSE",
+                trees.get(idx).map_or_else(Span::call_site, TokenTree::span),
+                "macro-generated #[path] attribute is forbidden",
+                "declare #[path] modules directly at top level without macros",
+            );
+        }
         state.metas.push(meta);
     }
     Some(advance)
+}
+
+fn is_macro_path_attr(meta: &Meta) -> bool {
+    if meta.path().is_ident("path") {
+        return true;
+    }
+    matches!(meta, Meta::List(list) if list.path.is_ident("cfg_attr") && list.tokens.to_string().contains("path"))
 }
 
 pub(super) fn check_forbidden_use_alias(scanner: &mut FileScanner<'_>, root_tree: &syn::UseTree) {

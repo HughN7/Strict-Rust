@@ -315,13 +315,19 @@ fn r3_s1_fix_flag_dir_and_symlink_review_isolation() -> TestResult {
         "cargo nextest run --config-file crates/app-core/src/evil.toml",
         "cargo nextest run --user-config-file crates/app-core/src/evil.toml",
         "cargo nextest run -P evil",
+        "cargo nextest run -vP evil",
+        "cargo nextest run -qP evil",
+        "cargo check -qZ build-plan",
+        "cargo check -m some_path",
+        "cargo check -qm some_path",
     ] {
         if evaluate_shell_command(Role::Builder, fix_cmd).is_ok() {
-            return Err(format!("R3/R4-S1 `{fix_cmd}` must be blocked").into());
+            return Err(format!("R3/R4/R5-S1 `{fix_cmd}` must be blocked").into());
         }
     }
     for ok_cmd in [
         "cargo nextest run -p app-core",
+        "cargo nextest run -pMyPkg",
         "cargo nextest list --all-features --message-format json",
     ] {
         if evaluate_shell_command(Role::Builder, ok_cmd).is_err() {

@@ -73,6 +73,11 @@ pub fn evaluate_shell_command(role: Role, command: &str) -> Result<(), String> {
         validate_shell_redirect(role, &program, target)?;
     }
 
+    if program == "cargo" {
+        let sub1 = tokens.get(1).map(|tok| tok.to_ascii_lowercase());
+        let is_check_or_clippy = matches!(sub1.as_deref(), Some("check" | "clippy"));
+        check_cargo_flags(sub1.as_deref(), is_check_or_clippy, tokens.get(1..).unwrap_or(&[]))?;
+    }
     check_role_allowlist(role, &program, &tokens)?;
     check_role_forbidden_tokens(role, command)
 }
@@ -279,11 +284,6 @@ fn check_role_allowlist(role: Role, program: &str, tokens: &[String]) -> Result<
     if program == "git" && matches!(sub1.as_deref(), Some("status" | "diff")) {
         return reject_dangerous_git_args(rest);
     }
-    let is_cargo_check = program == "cargo" && sub1.as_deref() == Some("check");
-    let is_cargo_clippy = program == "cargo" && sub1.as_deref() == Some("clippy");
-    if program == "cargo" {
-        check_cargo_flags(sub1.as_deref(), is_cargo_check || is_cargo_clippy, rest)?;
-    }
     let kind = classify_allowlist_cmd(program, sub1.as_deref(), sub2.as_deref());
     if !role_allows_cmd_kind(role, kind) {
         return Err(format!("shell command `{program}` is not on the allowlist for this role"));
@@ -367,11 +367,12 @@ fn reject_dangerous_git_args(args: &[String]) -> Result<(), String> {
 
 fn has_cargo_config_override(args: &[String]) -> bool {
     args.iter().any(|arg| {
+        if short_cluster_has_any(arg, &['Z', 'z', 'm', 'C'], &['p', 'j', 'F', 'E']) {
+            return true;
+        }
         let lower = arg.to_ascii_lowercase();
         lower == "--config"
             || lower.starts_with("--config=")
-            || lower == "-z"
-            || lower.starts_with("-z")
             || lower == "--target-dir"
             || lower.starts_with("--target-dir=")
             || lower == "--manifest-path"
@@ -393,7 +394,7 @@ fn has_nextest_config_override(args: &[String]) -> bool {
         "--override-version-check",
     ];
     args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
-        if arg == "-P" || arg.starts_with("-P") {
+        if short_cluster_has_any(arg, &['P'], &['p', 'j', 'F', 'E', 'n']) {
             return true;
         }
         let lower = arg.to_ascii_lowercase();
@@ -401,6 +402,24 @@ fn has_nextest_config_override(args: &[String]) -> bool {
             lower == *flag || lower.starts_with(&format!("{flag}="))
         })
     })
+}
+
+fn short_cluster_has_any(arg: &str, forbidden: &[char], value_flags: &[char]) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    for ch in rest.chars() {
+        if forbidden.contains(&ch) {
+            return true;
+        }
+        if value_flags.contains(&ch) {
+            return false;
+        }
+    }
+    false
 }
 
 fn has_cargo_fix_flag(args: &[String]) -> bool {

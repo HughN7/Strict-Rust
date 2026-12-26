@@ -321,7 +321,18 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        let is_inline = node.content.is_some();
         for attr in &node.attrs {
+            let is_plain_inline_path = is_inline
+                && matches!(
+                    &attr.meta,
+                    syn::Meta::NameValue(nv)
+                        if nv.path.is_ident("path")
+                            && matches!(&nv.value, syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_)))
+                );
+            if is_plain_inline_path {
+                continue;
+            }
             let is_inner = matches!(attr.style, syn::AttrStyle::Inner(_));
             attrs::check_meta_tree(self, attr.meta.clone(), is_inner);
         }

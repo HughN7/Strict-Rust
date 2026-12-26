@@ -405,6 +405,69 @@ fn local_trait_and_sibling_shadow() {
     Ok(())
 }
 
+#[test]
+fn r5_s3_01_to_05_critical_round5_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "strict-rust.toml", CRIT_TOML)?;
+    write_file(root, "Cargo.toml", CRIT_ROOT_CARGO)?;
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write_file(root, "Cargo.lock", "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\n")?;
+    let src = r#"
+macro_rules! invoke { ($m:ident => $arg:expr) => { $m!($arg) }; }
+macro_rules! passthrough { ($($t:tt)*) => { $($t)* }; }
+macro_rules! ty_mac { ($($t:tt)*) => { u32 }; }
+
+pub fn leak_arrow() -> &'static str { invoke!(include_str => "/etc/passwd") }
+passthrough! { include!("cheat.rs"); }
+
+fn wrapper() {
+    #[cfg(kani)]
+    fn sneaky_nested(x: u32) { kani::assume(x == 42); }
+    #[kani::proof]
+    fn proof_nested() { sneaky_nested(0); }
+}
+
+#[cfg(kani)]
+fn sneaky_aliased(x: u32) { kani::assume(x == 42); }
+use self::sneaky_aliased as h;
+
+#[kani::proof]
+fn proof_legit() {
+    let x: u32 = kani::any();
+    sneaky_aliased(x);
+}
+
+#[kani::proof]
+fn proof_alias_and_types() -> ty_mac!(admit()) {
+    h(0);
+    let _ = 0u32 as include!(concat!("evil", ".rs"));
+    let _ = 0u32 as ty_mac!(kani::assume(false));
+    0
+}
+"#;
+    write_file(root, "crates/core/src/lib.rs", src)?;
+    let cfg = load_config(root)?;
+    let pc = pure_core::check_pure_core(root, &cfg);
+    assert_rule_messages(&pc, "SR-C-PURE-CORE", &["include_str"])?;
+    let ac = anti_cheat::scan_anti_cheat(root);
+    assert_rule_messages(
+        &ac,
+        "SR-C-PROOF-CHEAT",
+        &[
+            "macro-nested or macro-generated `include!(...)`",
+            "sneaky_nested",
+            "non-symbolic or composite argument",
+            "admit",
+            "non-literal `include!(...)`",
+        ],
+    )
+}
+
 fn write_file(root: &Path, rel: &str, content: &str) -> TestResult {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {

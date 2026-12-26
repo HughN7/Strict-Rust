@@ -372,6 +372,37 @@ fn r4_s4_01_and_04_nested_inline_stem_and_src_examples_mod() -> TestResult {
     require_rule(&findings, "SR-S-MUTANTS-SKIP", "R4-S4-04 src/examples/mod.rs")
 }
 
+#[test]
+fn r5_s4_01_and_02_macro_path_rejected_and_inline_dir_clean() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
+    write_file(
+        root,
+        "crates/app/src/lib.rs",
+        "macro_rules! ld { () => { pub mod sub { #[path = \"evil.inc\"] pub mod x; } }; }\nld!();\n",
+    )?;
+    write_file(root, "crates/app/src/evil.inc", "pub fn decoy() {}\n")?;
+    write_file(root, "crates/app/src/sub/evil.inc", "#[mutants::skip]\npub fn hidden() {}\n")?;
+    let findings = scan_workspace(root, &[], "2026-12-25");
+    if !findings.iter().any(|item| item.rule == "SR-S-PARSE" && item.message.contains("macro-generated #[path]")) {
+        return Err(format!("R5-S4-01 expected macro-generated #[path] error: {findings:?}").into());
+    }
+
+    let clean_tmp = tempfile::tempdir()?;
+    let clean_root = clean_tmp.path();
+    write_file(clean_root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
+    write_file(clean_root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
+    write_file(clean_root, "crates/app/src/lib.rs", "#[path = \"custom_dir\"]\npub mod sub { pub mod inner; }\n")?;
+    write_file(clean_root, "crates/app/src/custom_dir/inner.rs", "pub fn ok() {}\n")?;
+    let clean_findings = scan_workspace(clean_root, &[], "2026-12-25");
+    if !clean_findings.is_empty() {
+        return Err(format!("R5-S4-02 clean inline #[path = \"custom_dir\"] should have 0 findings: {clean_findings:?}").into());
+    }
+    Ok(())
+}
+
 fn setup_member(root: &Path, lib_src: &str) -> TestResult {
     write_file(root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
     write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
