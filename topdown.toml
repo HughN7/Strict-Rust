@@ -1,0 +1,32 @@
+# topdown.toml - AST rules default ON (LLM-09 is opt-in, off). Human-owned levels.
+# A level takes effect in hooks after you commit and push (or commit locally).
+# Use bare directory prefixes relative to this file (do not append /** globs).
+
+exclude_dirs = []
+# CANON-01/order direction: set once here (not inherited, not per path)
+order = "callers-first"
+
+[workspace]
+packages = ["crates/strict-check", "crates/strict-hook-fuzz"]
+inherit = true
+
+[rules]
+"CANON-01/order" = "warn"
+# "LLM-03" = "block"               # level of a whole rule family (a human sets it)
+# "CANON-03/escape-bag" = "block"   # level of one category (a human sets it)
+# "LLM-09" = "warn"                # opt-in slop checks (default: off)
+# Rule families: CANON-01 CANON-02 CANON-03 CANON-05 CANON-07 CANON-08 LLM-01
+#                LLM-02 LLM-03 LLM-05 LLM-06 LLM-07 LLM-08 LLM-09  (levels: block | warn | off; `topdown rules --table` lists keys)
+
+[thresholds]
+allow_loop_index_names = false
+max_function_lines = 80
+max_complexity = 15
+complexity_mode = "advisory"
+
+[boundaries]
+# pure_dirs = ["src/domain"]      # example, not detected; set your pure directory
+# shell_dirs = ["src/adapters"]
+# exhaustive_dirs = true  # defaults to true once pure_dirs or shell_dirs is set
+use_default_io_imports = true
+extra_io_imports = []

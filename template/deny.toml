@@ -1,0 +1,28 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[bans]
+wildcards = "deny"
+multiple-versions = "warn"
+
+[bans.build]
+allow-build-scripts = [
+  { name = "cpufeatures" },
+  { name = "getrandom" },
+  { name = "libc" },
+  { name = "num-traits" },
+  { name = "proc-macro2" },
+  { name = "quote" },
+  { name = "rustix" },
+  { name = "thiserror" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause"]

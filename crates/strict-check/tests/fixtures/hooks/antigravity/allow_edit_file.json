@@ -1,0 +1,11 @@
+{
+  "toolCall": {
+    "id": "toolu_allow_01",
+    "name": "edit_file",
+    "args": {
+      "Path": "crates/app-core/src/lib.rs"
+    }
+  },
+  "stepIdx": 13,
+  "hookEventName": "PreToolUse"
+}

@@ -1,0 +1,285 @@
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::RunOutput;
+use crate::cli::{AgentTool, Role};
+use crate::config::load_config;
+use crate::hook_parse::{
+    parse_antigravity_action_from_obj, parse_claude_action, parse_codex_action_with_root,
+};
+use crate::hook_policy::role_label;
+
+pub use crate::hook_parse::{
+    CodexAction, parse_antigravity_paths, parse_apply_patch_paths, parse_claude_paths,
+    parse_codex_action,
+};
+pub use crate::hook_policy::{evaluate_path_for_role, evaluate_shell_command, resolve_project_root};
+
+#[must_use]
+pub fn run_hook(root: &Path, role: Role, tool: AgentTool, record_dir: Option<&Path>) -> RunOutput {
+    let mut payload = Vec::new();
+    if let Err(err) = io::stdin().read_to_end(&mut payload) {
+        return deny_output(
+            tool,
+            role,
+            &format!("failed to read hook payload from stdin: {err}"),
+        );
+    }
+
+    if let Some(dir) = record_dir {
+        let record_msg = record_payload(dir, tool, &payload);
+        return deny_output(tool, role, &record_msg);
+    }
+
+    match tool {
+        AgentTool::Claude => evaluate_claude_hook(root, role, &payload),
+        AgentTool::Codex => evaluate_codex_hook(root, role, &payload),
+        AgentTool::Antigravity => evaluate_antigravity_hook(root, role, &payload),
+    }
+}
+
+fn record_payload(dir: &Path, tool: AgentTool, payload: &[u8]) -> String {
+    let tool_name = match tool {
+        AgentTool::Claude => "claude",
+        AgentTool::Codex => "codex",
+        AgentTool::Antigravity => "antigravity",
+    };
+    let epoch_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis(),
+        Err(err) => return format!("system clock error: {err}; denied write"),
+    };
+    if let Err(err) = fs::create_dir_all(dir) {
+        return format!(
+            "failed to create record dir `{}`: {err}; denied write",
+            dir.display()
+        );
+    }
+    let out_path = dir.join(format!("{tool_name}-{epoch_ms}.json"));
+    match fs::write(&out_path, payload) {
+        Ok(()) => format!("recorded payload to `{}` and denied write", out_path.display()),
+        Err(err) => format!("failed to write recorded payload: {err}; denied write"),
+    }
+}
+
+struct HookCtx<'a> {
+    root: &'a Path,
+    config: &'a crate::config::StrictRustConfig,
+    role: Role,
+    tool: AgentTool,
+}
+
+#[must_use]
+pub fn evaluate_claude_hook(root: &Path, role: Role, payload: &[u8]) -> RunOutput {
+    let config = match load_config(root) {
+        Ok(loaded) => loaded,
+        Err(err) => return deny_output(AgentTool::Claude, role, &format!("{err}")),
+    };
+    let action = match parse_claude_action(root, payload) {
+        Ok(parsed) => parsed,
+        Err(reason) => return deny_output(AgentTool::Claude, role, &reason),
+    };
+    let ctx = HookCtx {
+        root,
+        config: &config,
+        role,
+        tool: AgentTool::Claude,
+    };
+    dispatch_parsed_action(&ctx, &action)
+}
+
+#[must_use]
+pub fn evaluate_codex_hook(root: &Path, role: Role, payload: &[u8]) -> RunOutput {
+    let config = match load_config(root) {
+        Ok(loaded) => loaded,
+        Err(err) => return deny_output(AgentTool::Codex, role, &format!("{err}")),
+    };
+    let action = match parse_codex_action_with_root(Some(root), payload) {
+        Ok(parsed) => parsed,
+        Err(reason) => return deny_output(AgentTool::Codex, role, &reason),
+    };
+    let ctx = HookCtx {
+        root,
+        config: &config,
+        role,
+        tool: AgentTool::Codex,
+    };
+    dispatch_parsed_action(&ctx, &action)
+}
+
+#[must_use]
+pub fn evaluate_antigravity_hook(root: &Path, role: Role, payload: &[u8]) -> RunOutput {
+    if payload.is_empty() {
+        return deny_output(AgentTool::Antigravity, role, "empty hook payload");
+    }
+    let value: Value = match serde_json::from_slice(payload) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return deny_output(
+                AgentTool::Antigravity,
+                role,
+                &format!("malformed hook JSON: {err}"),
+            );
+        }
+    };
+    let Some(obj) = value.as_object() else {
+        return deny_output(
+            AgentTool::Antigravity,
+            role,
+            "hook payload must be a JSON object",
+        );
+    };
+
+    let project_root = resolve_project_root(root, Some(obj));
+    let config = match load_config(&project_root) {
+        Ok(loaded) => loaded,
+        Err(err) => return deny_output(AgentTool::Antigravity, role, &format!("{err}")),
+    };
+    let action = match parse_antigravity_action_from_obj(Some(&project_root), obj) {
+        Ok(parsed) => parsed,
+        Err(reason) => return deny_output(AgentTool::Antigravity, role, &reason),
+    };
+    let ctx = HookCtx {
+        root: &project_root,
+        config: &config,
+        role,
+        tool: AgentTool::Antigravity,
+    };
+    dispatch_parsed_action(&ctx, &action)
+}
+
+fn dispatch_parsed_action(ctx: &HookCtx<'_>, action: &CodexAction) -> RunOutput {
+    match action {
+        CodexAction::Paths(paths) => {
+            match evaluate_paths_for_role(ctx.root, ctx.config, ctx.role, paths) {
+                Ok(()) => allow_output(ctx.tool),
+                Err(reason) => deny_output(ctx.tool, ctx.role, &reason),
+            }
+        }
+        CodexAction::Bash(command) => match evaluate_shell_command(ctx.role, command) {
+            Ok(()) => allow_output(ctx.tool),
+            Err(reason) => deny_output(ctx.tool, ctx.role, &reason),
+        },
+    }
+}
+
+fn evaluate_paths_for_role(
+    root: &Path,
+    config: &crate::config::StrictRustConfig,
+    role: Role,
+    paths: &[String],
+) -> Result<(), String> {
+    for raw_path in paths {
+        evaluate_path_for_role(root, config, role, raw_path)?;
+    }
+    Ok(())
+}
+
+fn allow_output(tool: AgentTool) -> RunOutput {
+    match tool {
+        AgentTool::Claude => RunOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        },
+        AgentTool::Codex => RunOutput {
+            stdout: String::from("{\"permissionDecision\":\"allow\"}\n"),
+            stderr: String::new(),
+            exit_code: 0,
+        },
+        AgentTool::Antigravity => RunOutput {
+            stdout: String::from("{\"decision\":\"allow\"}\n"),
+            stderr: String::new(),
+            exit_code: 0,
+        },
+    }
+}
+
+fn deny_output(tool: AgentTool, role: Role, reason: &str) -> RunOutput {
+    let role_name = role_label(role);
+    match tool {
+        AgentTool::Claude => RunOutput {
+            stdout: String::new(),
+            stderr: format!("strict-check blocked write ({role_name}): {reason}\n"),
+            exit_code: 2,
+        },
+        AgentTool::Codex => {
+            let body = serde_json::to_string(&json!({
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }))
+            .unwrap_or_else(|_| String::from("{\"permissionDecision\":\"deny\"}"));
+            RunOutput {
+                stdout: format!("{body}\n"),
+                stderr: format!("strict-check blocked ({role_name}): {reason}\n"),
+                exit_code: 2,
+            }
+        }
+        AgentTool::Antigravity => {
+            let body = serde_json::to_string(&json!({
+                "decision": "deny",
+                "reason": reason,
+            }))
+            .unwrap_or_else(|_| String::from("{\"decision\":\"deny\"}"));
+            RunOutput {
+                stdout: format!("{body}\n"),
+                stderr: String::new(),
+                exit_code: 0,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_claude_paths_rejects_malformed() {
+        assert!(parse_claude_paths(b"").is_err());
+        assert!(parse_claude_paths(b"[]").is_err());
+        assert!(
+            parse_claude_paths(br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#).is_err()
+        );
+        assert!(parse_claude_paths(br#"{"tool_name":"Edit","tool_input":{}}"#).is_err());
+        assert!(
+            parse_claude_paths(br#"{"tool_name":"Edit","tool_input":{"file_path":42}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn parse_claude_paths_handles_edit_and_multiedit() {
+        let edit =
+            br#"{"tool_name":"Edit","tool_input":{"file_path":"crates/app-core/src/lib.rs"}}"#;
+        assert_eq!(
+            parse_claude_paths(edit).ok(),
+            Some(vec![String::from("crates/app-core/src/lib.rs")])
+        );
+
+        let multi = br#"{"tool_name":"MultiEdit","tool_input":{"file_path":"crates/app-core/src/lib.rs","edits":[{"file_path":"crates/app-core/tests/behaviour.rs"}]}}"#;
+        assert_eq!(
+            parse_claude_paths(multi).ok(),
+            Some(vec![
+                String::from("crates/app-core/src/lib.rs"),
+                String::from("crates/app-core/tests/behaviour.rs"),
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_apply_patch_extracts_all_directives() {
+        let patch = "*** Begin Patch\n*** Add File: crates/app-core/src/a.rs\n*** Update File: crates/app-core/src/b.rs\n*** Delete File: crates/app-core/src/c.rs\n*** Move to: crates/app-core/tests/d.rs\n*** End Patch\n";
+        assert_eq!(
+            parse_apply_patch_paths(patch).ok(),
+            Some(vec![
+                String::from("crates/app-core/src/a.rs"),
+                String::from("crates/app-core/src/b.rs"),
+                String::from("crates/app-core/src/c.rs"),
+                String::from("crates/app-core/tests/d.rs"),
+            ])
+        );
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "crates/app-core/tests/behaviour.rs"
+  },
+  "agent_type": "builder"
+}

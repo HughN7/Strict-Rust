@@ -1,0 +1,80 @@
+name: Strict Rust Harness CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  GIT_AUTHOR_NAME: Strict Rust CI
+  GIT_AUTHOR_EMAIL: ci@strict-rust.local
+  GIT_COMMITTER_NAME: Strict Rust CI
+  GIT_COMMITTER_EMAIL: ci@strict-rust.local
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Install cargo-deny and cargo-mutants (Linux)
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-mutants
+
+      - name: Fetch template dependencies and sparse index cache
+        run: cargo fetch --manifest-path template/Cargo.toml
+
+      - name: Fetch cargo-deny advisory database (Linux)
+        if: runner.os == 'Linux'
+        run: cargo deny --manifest-path template/Cargo.toml fetch db
+
+      - name: Clippy harness workspace
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run harness and red-team test suite (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --all-features --no-fail-fast
+
+      - name: Run fast/lock/hook/audit tests (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: |
+          cargo test --lib
+          cargo test --test cli_skeleton
+          cargo test --test hooks_claude
+          cargo test --test redteam_m2
+          cargo test --test redteam_m3
+          cargo test --test audit_regressions
+          cargo test --test audit_round2_s1
+          cargo test --test audit_round2_b
+          cargo test --test audit_round2_c
+          cargo test --test audit_round3_c
+          cargo test --test audit_round2_s4
+          cargo test --test milestone_a_spec
+          cargo test --test milestone_b_hardened
+          cargo test --test milestone_c_critical
+          cargo test -p strict-hook-fuzz --test hook_fuzz
+
+      - name: Check template workspace
+        working-directory: template
+        run: |
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo nextest run --all-features

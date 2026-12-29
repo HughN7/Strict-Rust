@@ -1,0 +1,5 @@
+/target
+/template/target
+/redteam/*/target
+/.tools
+**/*.rs.bk

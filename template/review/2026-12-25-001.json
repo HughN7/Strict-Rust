@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "verdict": "pass",
+  "reviewer": {
+    "tool": "strict-rust-bootstrap",
+    "model": "same-as-verifier",
+    "fresh_session": true
+  },
+  "files": {
+    "crates/app-core/src/tests.rs": "sha256:1f73df9d3f1e93d720576a1a36300cb966417b63103fa1284adb6ac049ce21ba",
+    "crates/app-core/tests/behaviour.rs": "sha256:43691b2d2eb33e58cb9e548b84c5326a45963bf236b1a929888e5921d89c08d1"
+  },
+  "scenarios": [
+    {
+      "id": "SR-001",
+      "tests": [
+        "app_core::tests::sr_001_add_overflow_returns_error",
+        "behaviour::sr_001_add_overflow_is_error",
+        "behaviour::sr_001_add_overflow_property"
+      ],
+      "ok": true
+    },
+    {
+      "id": "SR-002",
+      "tests": [
+        "app_core::tests::sr_002_add_returns_sum",
+        "behaviour::sr_002_add_valid_sum_succeeds"
+      ],
+      "ok": true
+    },
+    {
+      "id": "SR-003",
+      "tests": [
+        "app_core::tests::sr_003_parse_accepts_trimmed_number",
+        "app_core::tests::sr_003_parse_rejects_empty",
+        "app_core::tests::sr_003_parse_rejects_non_numeric",
+        "behaviour::sr_003_parse_count_rejects_whitespace_only",
+        "behaviour::sr_003_parse_count_roundtrips_u32"
+      ],
+      "ok": true
+    }
+  ],
+  "problems": [],
+  "equivalent_mutants": []
+}

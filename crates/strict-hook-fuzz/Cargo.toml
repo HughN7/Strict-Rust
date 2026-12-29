@@ -1,0 +1,16 @@
+[package]
+name = "strict-hook-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+strict-check = { path = "../strict-check" }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

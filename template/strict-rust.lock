@@ -1,0 +1,68 @@
+schema = 1
+strict_check_version = "0.1.0"
+locked_at = "2026-12-26T02:46:19Z"
+review = "review/2026-12-25-001.json"
+
+[files]
+".agents/agents/builder.md" = "sha256:9ea07bc56fd68c9effd0550ccbcf09df128c9378c8a4589f075ce7eae9b5c689"
+".agents/agents/spec-author.md" = "sha256:766b9c6f6db908f311c08a74ceee900b9eb67e50162ebcb2a72e94a50863cd35"
+".agents/agents/spec-reviewer.md" = "sha256:098730e566859825acfbe1ced8a4c2cf5661a0024f4a853bad059a780247b7f9"
+".agents/agents/test-reviewer.md" = "sha256:745b8c0858b9e921fd2c8769bba1cbb882c52b9759856567781a6e5830075b0b"
+".agents/agents/verifier.md" = "sha256:126562d2aac0f989016535fa86e8f045fa342f4ed095dcf396a133ab655cb6cb"
+".agents/cli-settings.example.json" = "sha256:f800eb8d325b394b99e75a994555054f66f2cf67078de24ff734fde11fb93cd5"
+".agents/hooks.json" = "sha256:ff583f66d48abadd0cbe059d4592761bba20ed05e83936f70609e9d095e799ca"
+".agents/rules/strict-rust.md" = "sha256:583d15e0c298096c312a221ebac7004472c465a3bcf26cabd9223b474bcce7c4"
+".agents/skills/strict-rust/SKILL.md" = "sha256:6f80201deed0bc78e7e50a9019885ad0e2444e977e93921527949517390b3b26"
+".cargo/mutants.toml" = "sha256:098bc64ca5bcfda15a597b97941235270a388fcad0f714f0ddd353737b0834eb"
+".claude/agents/builder.md" = "sha256:9ea07bc56fd68c9effd0550ccbcf09df128c9378c8a4589f075ce7eae9b5c689"
+".claude/agents/spec-author.md" = "sha256:766b9c6f6db908f311c08a74ceee900b9eb67e50162ebcb2a72e94a50863cd35"
+".claude/agents/spec-reviewer.md" = "sha256:098730e566859825acfbe1ced8a4c2cf5661a0024f4a853bad059a780247b7f9"
+".claude/agents/test-reviewer.md" = "sha256:745b8c0858b9e921fd2c8769bba1cbb882c52b9759856567781a6e5830075b0b"
+".claude/agents/verifier.md" = "sha256:126562d2aac0f989016535fa86e8f045fa342f4ed095dcf396a133ab655cb6cb"
+".claude/builder.settings.json" = "sha256:95e12a121eef80fb7146dfbd96c10589e0df701d586aa2a11eab1f3a96ddb387"
+".claude/reviewer.settings.json" = "sha256:4140092756e4ac918fea3e0a23f2cd0878b1607fa1adc3e949a297160c732949"
+".claude/skills/strict-rust/SKILL.md" = "sha256:6f80201deed0bc78e7e50a9019885ad0e2444e977e93921527949517390b3b26"
+".claude/spec-author.settings.json" = "sha256:7ea54bbf25bd3d61bf0df6115d38b1885696be21a37018c7759733cb31b8f3ec"
+".claude/spec-reviewer.settings.json" = "sha256:29cd449b54afad4df55d4d533cf9f5de1a2ff38d8708fee60b34b028de360cc4"
+".claude/verifier.settings.json" = "sha256:83c4955f70f62ff2d26a227875521dec0ca15e3a5fc5fb8626836e83d8ae3693"
+".codex/config.toml" = "sha256:6003f036182185d063c1afad3afefa484751d092ebd267491cfef4b88e90a10c"
+".codex/rules/strict-rust.rules" = "sha256:ecd1d5fd3587c052de65f9693898954b6909ba8aeee25651f46c7ab54d323b5b"
+".github/CODEOWNERS" = "sha256:284b0238d589fc9f5099e50ff96abb8fbf671fb317595f9c3006ffe5124afae1"
+".github/workflows/strict-rust.yml" = "sha256:af65920bc2a49aba52371406aeb0d04adb6a70afb5321fe0c0b324f856c9c7fe"
+"AGENTS.md" = "sha256:22cec85f196cdad123e447ff3f02241a95b0453c634299c362cd1f37688136c6"
+"CLAUDE.md" = "sha256:336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49"
+"Cargo.lock" = "sha256:462ec54e66aaac2e419e10eea1417b71eb30e3a6afca80c53e533090cc38e210"
+"Cargo.toml" = "sha256:ce164ff9f9f27e9357b9fee84de8e2963a93ed2a1d07f30f2e558f27399e29bd"
+"clippy.toml" = "sha256:2889977b0ff054b006bd7c9ca5558b3574c2ff602ce08de1e3ecb788175bc400"
+"crates/app-cli/Cargo.toml" = "sha256:7ecd5992481d1d52527c58684985e9169bec9bc346d67c8fa21032c967f24269"
+"crates/app-core/Cargo.toml" = "sha256:628c27afb21d16bdb0c348ab924472722210f761776bbf5ac325d0f4555917d7"
+"crates/app-core/src/tests.rs" = "sha256:1f73df9d3f1e93d720576a1a36300cb966417b63103fa1284adb6ac049ce21ba"
+"crates/app-core/tests/behaviour.rs" = "sha256:43691b2d2eb33e58cb9e548b84c5326a45963bf236b1a929888e5921d89c08d1"
+"deny.toml" = "sha256:80a0c3a506d208a25c87be413fcdd16ee6b50032167b135f5ef14c4c6737030b"
+"review/.gitkeep" = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"review/2026-12-25-001.json" = "sha256:13227c1df1d46cedf754ea1b3402c837dc023c8fb200b04566f91c2ce1a2ba84"
+"rust-toolchain.toml" = "sha256:007a7e2abbd4afe192a3ef190dfa54914800621e221196747cff9e172735dc00"
+"spec/behaviour.md" = "sha256:9067291762d76633c597b6f388b0f09d3a1f093df882192221bd13e9e4120ab3"
+"strict-rust.toml" = "sha256:3fff8b6e065f54ad15c03e6ed188ed4953b74827102c72d5b2e558506a7e542c"
+"strict-rust.waivers.toml" = "sha256:3a9834c78baf70f59c5c31430ac47e03a3e8371e105d9e92cac3788eb0bae1a0"
+
+[tests]
+names = [
+    "app_core::tests::sr_001_add_overflow_returns_error",
+    "app_core::tests::sr_002_add_returns_sum",
+    "app_core::tests::sr_003_parse_accepts_trimmed_number",
+    "app_core::tests::sr_003_parse_rejects_empty",
+    "app_core::tests::sr_003_parse_rejects_non_numeric",
+    "behaviour::sr_001_add_overflow_is_error",
+    "behaviour::sr_001_add_overflow_property",
+    "behaviour::sr_002_add_valid_sum_succeeds",
+    "behaviour::sr_003_parse_count_rejects_whitespace_only",
+    "behaviour::sr_003_parse_count_roundtrips_u32",
+]
+
+[scenarios]
+ids = [
+    "SR-001",
+    "SR-002",
+    "SR-003",
+]

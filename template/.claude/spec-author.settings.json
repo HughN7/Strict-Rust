@@ -1,0 +1,58 @@
+{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "Edit(/spec/**)",
+      "Bash(strict-check fast:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)"
+    ],
+    "deny": [
+      "Edit(/strict-rust.*)",
+      "Edit(/review/**)",
+      "Edit(/crates/**)",
+      "Edit(/Cargo.toml)",
+      "Edit(/Cargo.lock)",
+      "Edit(/clippy.toml)",
+      "Edit(/.clippy.toml)",
+      "Edit(/**/clippy.toml)",
+      "Edit(/**/.clippy.toml)",
+      "Edit(/deny.toml)",
+      "Edit(/rust-toolchain.toml)",
+      "Edit(/.cargo/**)",
+      "Edit(/**/.cargo/**)",
+      "Edit(/.config/**)",
+      "Edit(/.github/**)",
+      "Edit(/.claude/**)",
+      "Edit(/.codex/**)",
+      "Edit(/.agents/**)",
+      "Edit(/.git/**)",
+      "Edit(/.gitignore)",
+      "Edit(/**/.gitignore)",
+      "Edit(/AGENTS.md)",
+      "Edit(/CLAUDE.md)",
+      "Edit(/proptest-regressions/**)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "network": {
+      "allowedDomains": []
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "strict-check hook --role spec-author --tool claude"
+          }
+        ]
+      }
+    ]
+  }
+}

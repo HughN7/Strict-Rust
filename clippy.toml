@@ -1,0 +1,15 @@
+future-size-threshold = 2048
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+disallowed-methods = [
+  { path = "core::option::Option::unwrap_or_default", reason = "hides a missing value; return an error" },
+  { path = "core::result::Result::unwrap_or_default", reason = "hides an error; propagate it" },
+  { path = "std::thread::sleep", reason = "blocks the runtime; use tokio::time::sleep" },
+]
+disallowed-types = [
+  { path = "std::net::TcpStream", reason = "network is a declared capability" },
+  { path = "std::net::TcpListener", reason = "network is a declared capability" },
+  { path = "std::net::UdpSocket", reason = "network is a declared capability" },
+]
