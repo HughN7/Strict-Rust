@@ -94,9 +94,6 @@ pub fn run_init(root: &Path) -> Report {
         let expected_toolchain = load_toolchain_channel(root);
         let scrubbed = env_scrub::scrub_current_env(expected_toolchain.as_deref());
         findings.extend(scrubbed.findings.clone());
-        if !root.join("Cargo.lock").is_file() {
-            generate_init_lockfile(root, &scrubbed, &mut findings);
-        }
         sync_deny_build_scripts(root, &scrubbed, &mut findings);
     }
 
@@ -135,46 +132,6 @@ fn write_init_files(root: &Path, files: BTreeMap<String, String>, findings: &mut
                     "check write permissions in the target directory",
                 )
                 .with_file(rel),
-            );
-        }
-    }
-}
-
-fn generate_init_lockfile(root: &Path, scrubbed: &env_scrub::ScrubbedEnv, findings: &mut Vec<Finding>) {
-    let mut lock_cmd = Command::new("cargo");
-    lock_cmd
-        .current_dir(root)
-        .args(["generate-lockfile", "--offline"]);
-    scrubbed.apply_to_command(&mut lock_cmd);
-    if lock_cmd.output().is_ok_and(|out| out.status.success()) {
-        return;
-    }
-
-    let mut online_cmd = Command::new("cargo");
-    online_cmd.current_dir(root).args(["generate-lockfile"]);
-    scrubbed.apply_to_command(&mut online_cmd);
-    match online_cmd.output() {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let snippet: String = stderr.trim().chars().take(400).collect();
-            findings.push(
-                Finding::warn(
-                    "SR-INIT-LOCKFILE",
-                    format!("could not generate Cargo.lock automatically: {snippet}"),
-                    "run `cargo fetch` once network access is available",
-                )
-                .with_file("Cargo.lock"),
-            );
-        }
-        Err(err) => {
-            findings.push(
-                Finding::warn(
-                    "SR-INIT-LOCKFILE",
-                    format!("failed to invoke cargo generate-lockfile: {err}"),
-                    "ensure cargo is installed and on PATH",
-                )
-                .with_file("Cargo.lock"),
             );
         }
     }

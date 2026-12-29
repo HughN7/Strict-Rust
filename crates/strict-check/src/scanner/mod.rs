@@ -1,6 +1,7 @@
 mod attrs;
 pub(crate) mod macros;
 mod targets;
+mod tests_guard;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
@@ -329,6 +330,13 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
         visit::visit_attribute(self, node);
     }
 
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if self.is_in_src && !tests_guard::is_protected_test_file(&self.rel_path) {
+            tests_guard::check_disallowed_cfg_test_item(self, node);
+        }
+        visit::visit_item(self, node);
+    }
+
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         let is_inline = node.content.is_some();
         for attr in &node.attrs {
@@ -336,7 +344,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
                 && matches!(
                     &attr.meta,
                     syn::Meta::NameValue(nv)
-                        if nv.path.is_ident("path")
+                        if path_to_string(&nv.path) == "path"
                             && matches!(&nv.value, syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_)))
                 );
             if is_plain_inline_path {
@@ -353,11 +361,11 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
             }
             let _ = self.mod_dir_stack.pop();
         } else if !self.mod_dir_stack.is_empty()
-            && !node.attrs.iter().any(|attr| attr.path().is_ident("path"))
+            && !node.attrs.iter().any(|attr| last_segment_name(attr.path()).as_deref() == Some("path"))
         {
             self.included_paths.push(IncludedRef {
-                rel_path: PathBuf::from(format!("{}.rs", node.ident)),
-                alt_rel_path: Some(PathBuf::from(format!("{}/mod.rs", node.ident))),
+                rel_path: PathBuf::from(format!("{}.rs", ident_name(&node.ident))),
+                alt_rel_path: Some(PathBuf::from(format!("{}/mod.rs", ident_name(&node.ident)))),
                 span: node.ident.span(),
                 is_mod_path: true,
                 mod_subdir: self.current_mod_subdir(),
@@ -502,13 +510,18 @@ pub(crate) fn span_pos(span: Span) -> (Option<u32>, Option<u32>) {
 pub(crate) fn path_to_string(path: &syn::Path) -> String {
     path.segments
         .iter()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| ident_name(&segment.ident))
         .collect::<Vec<_>>()
         .join("::")
 }
 
 pub(super) fn last_segment_name(path: &syn::Path) -> Option<String> {
-    path.segments.last().map(|segment| segment.ident.to_string())
+    path.segments.last().map(|segment| ident_name(&segment.ident))
+}
+
+pub(crate) fn ident_name(ident: &proc_macro2::Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
 }
 
 #[cfg(test)]

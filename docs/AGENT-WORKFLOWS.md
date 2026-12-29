@@ -65,16 +65,17 @@ Add a short block like this to your project's `AGENTS.md` or `CLAUDE.md` (or glo
 ```markdown
 ## Strict Rust Workflow
 
-- Do NOT modify `Cargo.toml`, `clippy.toml`, `deny.toml`, `rust-toolchain.toml`,
-  `strict-rust.*`, `.cargo/mutants.toml`, `spec/**`, or test files during an
-  implementation task. If a change there is genuinely required, stop and propose
-  a separate spec/test/policy PR (which requires `--allow-protected-changes` and
-  CODEOWNERS approval).
+- Do NOT modify `Cargo.toml`, `crates/*/Cargo.toml`, `clippy.toml`, `deny.toml`,
+  `rust-toolchain.toml`, `strict-rust.*`, `.cargo/mutants.toml`, `spec/**`, or test
+  files during an implementation task. If a change or new dependency is genuinely
+  required, stop and propose a separate spec/test/policy PR (which requires
+  `--allow-protected-changes` and CODEOWNERS approval).
 - Never add `unsafe`, `unwrap`, `expect`, `panic!`, indexing, unchecked arithmetic,
-  `as` casts, wildcard enum matches, `#[allow(...)]`, `#[warn(...)]`, or unwaivered
-  `#[expect(...)]`. Return typed errors with `?`.
-- To add a dependency, use `strict-check add <crate> [--dev]` (enforces `[catalog]`
-  and `min_publish_age_days`).
+  `as` casts, wildcard enum matches, `#[allow(...)]`, `#[warn(...)]`, unwaivered
+  `#[expect(...)]`, or inline `#[cfg(test)]`/`#[test]` inside unprotected `src/` files.
+  Return typed errors with `?` and place unit tests in external `src/**/tests.rs`.
+- In a spec/test/policy PR, add dependencies with `strict-check add <crate> [--dev]`
+  (enforces `[catalog]` and `min_publish_age_days`; edits protected `crates/*/Cargo.toml`).
 - Before finishing any edit pass, run `strict-check fast --format json`.
 - For any unfamiliar rule ID, run `strict-check explain <RULE-ID>`.
 - Before opening or updating a PR, run `strict-check verify --base origin/main --format text`
@@ -130,4 +131,5 @@ Configure `assurance` in `strict-rust.toml`:
   reason = "no-panic proc-macro expands to core::mem::forget on its internal drop guard"
   expires = "2027-06-30"
   ```
-- **Equivalent Mutants (`.cargo/mutants.toml`):** Only `exclude_re = [...]` with non-empty specific patterns is allowed (`exclude_globs` and generic patterns like `"true"` or `"return"` are rejected). Because `.cargo/mutants.toml` is in `[paths].protected`, any change requires `--allow-protected-changes` and `CODEOWNERS` review.
+- **Equivalent Mutants (`.cargo/mutants.toml`):** Only `exclude_re = [...]` is permitted (`exclude_globs` and other keys are rejected). Each entry is validated at load time: it must be at least 8 characters and contain `:` with at least 3 characters on each side (for example `"crates/app-core/src/lib.rs: in parse: replace parse with 0"`), matched literally against `<file>: in <fn_name>: <replacement>` so broad fragments like `"true"`, `"return"`, `": true"`, or `"Some("` are rejected immediately. Because `.cargo/mutants.toml` is in `[paths].protected`, any change requires `--allow-protected-changes` and `CODEOWNERS` review.
+- **Windows Environment Note:** `strict-check` scrubs dangerous compiler/cargo env vars before invoking tools, while preserving required Windows OS/MSVC discovery variables (`SYSTEMDRIVE`, `WINDIR`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `PROGRAMW6432`, `PROGRAMDATA`, `LIB`, `LIBPATH`, `INCLUDE`, `COMSPEC`, `PATHEXT`) so `rustc` can locate `link.exe` without `vcvars64.bat`. On hardened hosts, ensure those directories are owned and writable only by administrators.

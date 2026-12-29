@@ -42,7 +42,7 @@ pub fn run_fast(root: &Path) -> Report {
     } else {
         None
     };
-    if root.join("spec").join("behaviour.md").is_file() {
+    if std::fs::symlink_metadata(root.join("spec").join("behaviour.md")).is_ok() {
         let spec_res = spec_lint::lint_spec_file(root);
         findings.extend(spec_res.findings);
     }
@@ -65,7 +65,8 @@ pub fn run_fast(root: &Path) -> Report {
     findings.extend(clippy_findings);
 
     if compiled_ok {
-        findings.extend(nextest::run_nextest(root, &scrubbed));
+        let nextest_res = nextest::run_nextest(root, &scrubbed);
+        findings.extend(nextest_res.findings);
     }
 
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);

@@ -57,8 +57,62 @@ pub fn check_policy(root: &Path) -> Vec<Finding> {
     check_nested_clippy_files(root, &mut findings);
     check_root_clippy_keys(root, &mut findings);
     check_toolchain_pin(root, &mut findings);
+    check_nextest_config(root, &mut findings);
     assurance::check_assurance_config(root, &mut findings);
     findings
+}
+
+fn check_nextest_config(root: &Path, findings: &mut Vec<Finding>) {
+    let nextest_path = root.join(".config").join("nextest.toml");
+    if !nextest_path.exists() {
+        return;
+    }
+    let content = match fs::read_to_string(&nextest_path) {
+        Ok(text) => text,
+        Err(err) => {
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("failed to read `.config/nextest.toml`: {err}"),
+                    "fix permissions or remove `.config/nextest.toml`",
+                )
+                .with_file(".config/nextest.toml"),
+            );
+            return;
+        }
+    };
+    let parsed: toml::Value = match toml::from_str(&content) {
+        Ok(val) => val,
+        Err(err) => {
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("failed to parse `.config/nextest.toml`: {err}"),
+                    "fix TOML syntax or remove `.config/nextest.toml`",
+                )
+                .with_file(".config/nextest.toml"),
+            );
+            return;
+        }
+    };
+    let Some(profiles) = parsed.get("profile").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for (name, profile) in profiles {
+        if profile
+            .as_table()
+            .is_some_and(|tbl| tbl.contains_key("default-filter"))
+        {
+            findings.push(
+                Finding::error(
+                    "SR-P-CARGO-CONFIG",
+                    format!("`.config/nextest.toml` sets forbidden `profile.{name}.default-filter`"),
+                    "remove `default-filter` from `.config/nextest.toml` so no tests are skipped",
+                )
+                .with_file(".config/nextest.toml"),
+            );
+        }
+    }
 }
 
 fn check_repo_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
@@ -123,7 +177,7 @@ fn check_external_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
         ];
         external_configs.extend(candidates.into_iter().filter(|cand| cand.is_file()));
     }
-    if let Some(cargo_home) = cargo_home_dir() {
+    for cargo_home in cargo_home_dirs() {
         let candidates = [cargo_home.join("config"), cargo_home.join("config.toml")];
         external_configs.extend(candidates.into_iter().filter(|cand| cand.is_file()));
     }
@@ -133,14 +187,24 @@ fn check_external_cargo_configs(root: &Path, findings: &mut Vec<Finding>) {
     }
 }
 
-fn cargo_home_dir() -> Option<PathBuf> {
+fn cargo_home_dirs() -> BTreeSet<PathBuf> {
+    let mut dirs = BTreeSet::new();
     if let Some(val) = env::var_os("CARGO_HOME")
         && !val.is_empty()
     {
-        return Some(PathBuf::from(val));
+        dirs.insert(PathBuf::from(val));
     }
-    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".cargo"))
+    if let Some(userprofile) = env::var_os("USERPROFILE")
+        && !userprofile.is_empty()
+    {
+        dirs.insert(PathBuf::from(userprofile).join(".cargo"));
+    }
+    if let Some(home) = env::var_os("HOME")
+        && !home.is_empty()
+    {
+        dirs.insert(PathBuf::from(home).join(".cargo"));
+    }
+    dirs
 }
 
 fn check_external_cargo_config(config_path: &Path, findings: &mut Vec<Finding>) {
@@ -185,13 +249,13 @@ fn check_external_cargo_config(config_path: &Path, findings: &mut Vec<Finding>) 
             );
         }
     }
-    for table_key in ["source", "patch", "unstable"] {
+    for table_key in ["source", "patch", "unstable", "alias", "profile"] {
         if value.get(table_key).is_some() {
             findings.push(
                 Finding::error(
                     "SR-P-CARGO-CONFIG",
                     format!("external cargo config sets forbidden table `[{table_key}]`"),
-                    "remove [source]/[patch]/[unstable] overrides from ancestor and CARGO_HOME cargo configs",
+                    "remove [source]/[patch]/[unstable]/[alias]/[profile] overrides from ancestor and CARGO_HOME cargo configs",
                 )
                 .with_file(display_path.clone()),
             );
@@ -221,7 +285,11 @@ fn check_external_env_table(value: &toml::Value, display_path: &str, findings: &
 }
 
 fn is_forbidden_external_env_key(upper: &str) -> bool {
-    if FORBIDDEN_ENV_KEYS.contains(&upper) || upper.starts_with("CARGO_UNSTABLE_") {
+    if FORBIDDEN_ENV_KEYS.contains(&upper)
+        || upper.starts_with("CARGO_UNSTABLE_")
+        || upper.starts_with("CARGO_PROFILE_")
+        || matches!(upper, "LINK" | "_LINK_")
+    {
         return true;
     }
     upper.starts_with("CARGO_TARGET_")

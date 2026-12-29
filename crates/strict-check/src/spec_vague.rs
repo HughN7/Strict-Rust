@@ -3,6 +3,7 @@ use std::path::Path;
 
 use walkdir::WalkDir;
 
+use crate::config::normalize_rel_path;
 use crate::output::Finding;
 use crate::spec_lint::{FenceState, HtmlCommentState};
 
@@ -65,16 +66,17 @@ pub(crate) fn lint_extra_spec_markdown(root: &Path, findings: &mut Vec<Finding>)
         }
         if !entry.file_type().is_file()
             || entry.path().extension().and_then(|ext| ext.to_str()) != Some("md")
-            || entry.file_name() == "behaviour.md"
+            || entry.path() == spec_dir.join("behaviour.md")
         {
             continue;
         }
-        lint_extra_md_file(entry.path(), findings);
+        lint_extra_md_file(root, entry.path(), findings);
     }
 }
 
-fn lint_extra_md_file(path: &Path, findings: &mut Vec<Finding>) {
-    let label = path.to_string_lossy().replace('\\', "/");
+fn lint_extra_md_file(root: &Path, path: &Path, findings: &mut Vec<Finding>) {
+    let label = normalize_rel_path(root, path)
+        .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
     let Ok(text) = fs::read_to_string(path) else {
         findings.push(
             Finding::error(
@@ -88,13 +90,20 @@ fn lint_extra_md_file(path: &Path, findings: &mut Vec<Finding>) {
     };
     let mut fence = FenceState::default();
     let mut comments = HtmlCommentState::default();
+    let mut prose_lines = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
         if fence.advance(raw_line) {
             continue;
         }
         let clean = comments.strip_line(raw_line);
         let line_num = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
-        check_vague_terms(&clean, line_num, findings);
+        check_vague_terms_in_file(&clean, &label, line_num, findings);
+        if !clean.trim().is_empty() {
+            prose_lines.push(clean.trim().to_owned());
+        }
+    }
+    if !prose_lines.is_empty() {
+        check_vague_terms_joined_in_file(&prose_lines.join(" "), &label, 1, findings);
     }
     if fence.is_open() || comments.is_open() {
         findings.push(
@@ -109,22 +118,40 @@ fn lint_extra_md_file(path: &Path, findings: &mut Vec<Finding>) {
 }
 
 pub(crate) fn check_vague_terms_joined(joined: &str, line_num: u32, findings: &mut Vec<Finding>) {
+    check_vague_terms_joined_in_file(joined, "spec/behaviour.md", line_num, findings);
+}
+
+fn check_vague_terms_joined_in_file(
+    joined: &str,
+    rel_file: &str,
+    line_num: u32,
+    findings: &mut Vec<Finding>,
+) {
     let norm = normalize_prose_for_vague_check(joined);
     for term in VAGUE_TERMS {
         if !term.contains(' ') {
             continue;
         }
         if contains_whole_term(&norm, term) {
-            push_vague_finding(term, line_num, findings);
+            push_vague_finding(rel_file, term, line_num, findings);
         }
     }
 }
 
 pub(crate) fn check_vague_terms(raw_line: &str, line_num: u32, findings: &mut Vec<Finding>) {
+    check_vague_terms_in_file(raw_line, "spec/behaviour.md", line_num, findings);
+}
+
+fn check_vague_terms_in_file(
+    raw_line: &str,
+    rel_file: &str,
+    line_num: u32,
+    findings: &mut Vec<Finding>,
+) {
     let norm = normalize_prose_for_vague_check(raw_line);
     for term in VAGUE_TERMS {
         if contains_whole_term(&norm, term) {
-            push_vague_finding(term, line_num, findings);
+            push_vague_finding(rel_file, term, line_num, findings);
         }
     }
 }
@@ -146,14 +173,14 @@ fn normalize_prose_for_vague_check(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn push_vague_finding(term: &str, line_num: u32, findings: &mut Vec<Finding>) {
+fn push_vague_finding(rel_file: &str, term: &str, line_num: u32, findings: &mut Vec<Finding>) {
     findings.push(
         Finding::error(
             "SR-SPEC-VAGUE",
             format!("ambiguous/untestable term `{term}` in scenario"),
             "replace vague wording with concrete, measurable inputs and postconditions",
         )
-        .with_file("spec/behaviour.md")
+        .with_file(rel_file)
         .with_span(Some(line_num), None),
     );
 }

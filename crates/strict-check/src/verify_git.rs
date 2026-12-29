@@ -23,30 +23,74 @@ pub(crate) fn collect_touched_paths(
     env: &ScrubbedEnv,
 ) -> Result<BTreeSet<String>, String> {
     let merge_base = resolve_merge_base(root, base, env)?;
-    let mut paths = BTreeSet::new();
+    let prefix = resolve_repo_prefix(root, env)?;
+    let mut raw_paths = BTreeSet::new();
 
     let stdout_head = run_git_stdout_result(
         root,
         env,
         &["diff", "--no-ext-diff", "--no-color", "--name-status", "-z", &merge_base, "HEAD"],
     )?;
-    parse_name_status_z(&stdout_head, &mut paths);
+    parse_name_status_z(&stdout_head, &mut raw_paths);
 
     let stdout_work = run_git_stdout_result(
         root,
         env,
         &["diff", "--no-ext-diff", "--no-color", "--name-status", "-z", &merge_base],
     )?;
-    parse_name_status_z(&stdout_work, &mut paths);
+    parse_name_status_z(&stdout_work, &mut raw_paths);
 
     let stdout_status = run_git_stdout_result(
         root,
         env,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
     )?;
-    parse_porcelain_z(&stdout_status, &mut paths);
+    parse_porcelain_z(&stdout_status, &mut raw_paths);
 
+    let stdout_ignored = run_git_stdout_result(
+        root,
+        env,
+        &["status", "--porcelain", "-z", "--ignored=matching"],
+    )?;
+    parse_porcelain_z(&stdout_ignored, &mut raw_paths);
+
+    let mut paths = BTreeSet::new();
+    for raw in raw_paths {
+        let Some(rel) = strip_repo_prefix(&raw, &prefix) else {
+            continue;
+        };
+        if is_ignored_noise_path(&rel) {
+            continue;
+        }
+        paths.insert(rel);
+    }
     Ok(paths)
+}
+
+pub(crate) fn read_file_at_base(
+    root: &Path,
+    base: &str,
+    rel_path: &str,
+    env: &ScrubbedEnv,
+) -> Result<Option<String>, String> {
+    let merge_base = resolve_merge_base(root, base, env)?;
+    let prefix = resolve_repo_prefix(root, env)?;
+    let cleaned = rel_path.replace('\\', "/");
+    if cleaned.trim().is_empty() || cleaned.starts_with('/') || cleaned.contains("..") {
+        return Err(format!("invalid relative path `{rel_path}`"));
+    }
+    let repo_rel = format!("{prefix}{cleaned}");
+    let ls_stdout = run_git_stdout_result(
+        root,
+        env,
+        &["ls-tree", "-z", "--name-only", &merge_base, "--", &repo_rel],
+    )?;
+    if ls_stdout.trim_matches('\0').is_empty() {
+        return Ok(None);
+    }
+    let spec = format!("{merge_base}:{repo_rel}");
+    let content = run_git_stdout_result(root, env, &["show", &spec])?;
+    Ok(Some(content))
 }
 
 pub(crate) fn resolve_merge_base(
@@ -63,6 +107,16 @@ pub(crate) fn resolve_merge_base(
         return Err(format!("git merge-base `{base}` HEAD returned empty output"));
     }
     Ok(sha)
+}
+
+fn resolve_repo_prefix(root: &Path, env: &ScrubbedEnv) -> Result<String, String> {
+    let stdout = run_git_stdout_result(root, env, &["rev-parse", "--show-prefix"])?;
+    let cleaned = stdout.trim_end_matches(['\r', '\n']).replace('\\', "/");
+    if cleaned.is_empty() || cleaned.ends_with('/') {
+        Ok(cleaned)
+    } else {
+        Ok(format!("{cleaned}/"))
+    }
 }
 
 pub(crate) fn run_git_stdout_result(
@@ -82,6 +136,21 @@ pub(crate) fn run_git_stdout_result(
         return Err(format!("git {:?} failed: {msg}", args));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn strip_repo_prefix(raw: &str, prefix: &str) -> Option<String> {
+    let cleaned = raw.replace('\\', "/");
+    if prefix.is_empty() {
+        return Some(cleaned);
+    }
+    cleaned.strip_prefix(prefix).map(str::to_owned)
+}
+
+fn is_ignored_noise_path(rel: &str) -> bool {
+    rel == "target"
+        || rel.starts_with("target/")
+        || rel == ".git"
+        || rel.starts_with(".git/")
 }
 
 fn run_git_output(
@@ -164,13 +233,29 @@ mod tests {
 
         let mut porcelain_out = BTreeSet::new();
         parse_porcelain_z(
-            "?? crates/a/tests/rogue.rs\0R  new.rs\0old.rs\0?? arrow -> file.rs\0",
+            "?? crates/a/tests/rogue.rs\0R  new.rs\0old.rs\0!! .config/nextest.toml\0",
             &mut porcelain_out,
         );
         assert!(porcelain_out.contains("crates/a/tests/rogue.rs"));
         assert!(porcelain_out.contains("old.rs"));
         assert!(porcelain_out.contains("new.rs"));
-        assert!(porcelain_out.contains("arrow -> file.rs"));
+        assert!(porcelain_out.contains(".config/nextest.toml"));
+    }
+
+    #[test]
+    fn strip_repo_prefix_scopes_to_workspace_subdir() {
+        assert_eq!(
+            strip_repo_prefix("sub/app/Cargo.toml", "sub/app/"),
+            Some(String::from("Cargo.toml"))
+        );
+        assert_eq!(strip_repo_prefix("other/Cargo.toml", "sub/app/"), None);
+        assert_eq!(
+            strip_repo_prefix("Cargo.toml", ""),
+            Some(String::from("Cargo.toml"))
+        );
+        assert!(is_ignored_noise_path("target/debug/foo"));
+        assert!(is_ignored_noise_path(".git/config"));
+        assert!(!is_ignored_noise_path(".config/nextest.toml"));
     }
 
     #[test]

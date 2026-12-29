@@ -263,11 +263,12 @@ fn pure_core_clean_with_outer_io() -> TestResult {
         core_lib_rs: concat!(
             "pub fn add_checked(left: u8, right: u8) -> Option<u8> { left.checked_add(right) }\n\n",
             "#[cfg(test)]\n",
-            "mod tests {\n",
-            "    #[test]\n",
-            "    fn unit_allows_cfg_test_io() { let _ok = std::env::var(\"PATH\").is_ok(); }\n",
-            "}\n",
+            "mod tests;\n",
         ),
+        extra_core_file: Some((
+            "src/tests.rs",
+            "#[test]\nfn unit_allows_cfg_test_io() { let _ok = std::env::var(\"PATH\").is_ok(); }\n",
+        )),
         ..default_opts()
     })?;
     let (code, rep) = run_strict_json(dir.path(), &["fast"], None)?;

@@ -20,8 +20,11 @@ pub fn resolve_cargo_home(env: &ScrubbedEnv) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(cargo_home));
     }
-    let home = get_env_value(env.kept(), "HOME")
-        .or_else(|| get_env_value(env.kept(), "USERPROFILE"))?;
+    let home = if cfg!(windows) {
+        get_env_value(env.kept(), "USERPROFILE").or_else(|| get_env_value(env.kept(), "HOME"))
+    } else {
+        get_env_value(env.kept(), "HOME").or_else(|| get_env_value(env.kept(), "USERPROFILE"))
+    }?;
     Some(PathBuf::from(home).join(".cargo"))
 }
 

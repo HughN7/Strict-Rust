@@ -12,7 +12,7 @@ use crate::env_scrub::{self, ScrubbedEnv};
 use crate::hardened;
 use crate::mutants::{self, MutationRequest, MutationSummary};
 use crate::nextest;
-use crate::output::{Finding, Report, Severity};
+use crate::output::{Finding, Report};
 use crate::policy;
 use crate::proof::{self, ProofVerifySummary};
 use crate::receipt::Receipt;
@@ -37,7 +37,7 @@ struct VerifyInputs {
 }
 
 struct TestRunResult {
-    total_failures: usize,
+    passed: usize,
 }
 
 struct ReceiptInputs<'a> {
@@ -109,23 +109,20 @@ pub fn run_verify(
         hardened: &hardened_summary,
         proof: &proof_summary,
     };
-    let receipt = build_verify_receipt(&ctx, inputs.config.as_ref(), &receipt_inputs, &report);
-    write_receipt_or_warn(root, &receipt, &mut report);
+    let mut receipt = build_verify_receipt(&ctx, inputs.config.as_ref(), &receipt_inputs, &report);
+    if let Err(err) = receipt.write_json(root) {
+        let warn = Finding::warn(
+            "SR-T-PROTECTED",
+            format!("could not write receipt.json: {err}"),
+            "check write permissions on target/strict-rust/",
+        )
+        .with_file("target/strict-rust/receipt.json");
+        report.findings.push(warn.clone());
+        report.summary.warnings = report.summary.warnings.saturating_add(1);
+        receipt.findings.push(warn);
+    }
     report.receipt = Some(receipt);
     report
-}
-
-fn write_receipt_or_warn(root: &Path, receipt: &Receipt, report: &mut Report) {
-    if let Err(err) = receipt.write_json(root) {
-        report.findings.push(
-            Finding::warn(
-                "SR-T-PROTECTED",
-                format!("could not write receipt.json: {err}"),
-                "check write permissions on target/strict-rust/",
-            )
-            .with_file("target/strict-rust/receipt.json"),
-        );
-    }
 }
 
 fn load_verify_inputs(root: &Path, findings: &mut Vec<Finding>) -> VerifyInputs {
@@ -154,15 +151,13 @@ fn load_verify_inputs(root: &Path, findings: &mut Vec<Finding>) -> VerifyInputs 
 
 fn run_verify_tests(ctx: &mut VerifyCtx<'_>, compiled_ok: bool) -> TestRunResult {
     if !compiled_ok {
-        return TestRunResult { total_failures: 0 };
+        return TestRunResult { passed: 0 };
     }
-    let nextest_findings = nextest::run_nextest(ctx.root, &ctx.scrubbed);
-    let total_failures = nextest_findings
-        .iter()
-        .filter(|finding| matches!(finding.severity, Severity::Error))
-        .count();
-    ctx.findings.extend(nextest_findings);
-    TestRunResult { total_failures }
+    let nextest_res = nextest::run_nextest(ctx.root, &ctx.scrubbed);
+    ctx.findings.extend(nextest_res.findings);
+    TestRunResult {
+        passed: nextest_res.passed,
+    }
 }
 
 fn run_verify_diff(
@@ -285,10 +280,7 @@ fn build_verify_receipt(
         None => (80_u32, 7_u64),
     };
     let tests_passed = if inputs.compiled_ok {
-        inputs
-            .diff_state
-            .tests_total
-            .saturating_sub(inputs.test_run.total_failures.min(inputs.diff_state.tests_total))
+        inputs.test_run.passed.min(inputs.diff_state.tests_total)
     } else {
         0
     };

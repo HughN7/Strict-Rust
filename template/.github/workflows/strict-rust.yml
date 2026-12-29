@@ -14,21 +14,36 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy, rustfmt
 
       - name: Install verification tools
-        run: cargo install --locked cargo-nextest cargo-mutants cargo-deny
+        run: |
+          cargo install --locked cargo-nextest cargo-mutants cargo-deny
+          # Pin to a tagged release or commit SHA for reproducible CI builds.
+          cargo install --locked --git https://github.com/HughN7/Strict-Rust strict-check
 
       # For deliberate spec/test/policy PRs gated by CODEOWNERS, pass --allow-protected-changes.
       - name: Run strict-check verify
         env:
-          BASE_REF: origin/${{ github.base_ref || 'main' }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
+          set +e
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_REF" ]; then
+            BASE_REF="origin/$PR_BASE_REF"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$PUSH_BEFORE"
+          else
+            BASE_REF="HEAD~1"
+          fi
           strict-check verify --base "$BASE_REF" --ci --format text | tee receipt.txt
+          rc="${PIPESTATUS[0]}"
           cat receipt.txt >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: Upload receipt artifact
         if: always()
@@ -47,13 +62,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy, rustfmt
 
-      - name: Install cargo-nextest
-        run: cargo install --locked cargo-nextest
+      - name: Install cargo-nextest and strict-check
+        run: |
+          cargo install --locked cargo-nextest
+          cargo install --locked --git https://github.com/HughN7/Strict-Rust strict-check
 
       - name: Run strict-check fast
         run: strict-check fast --format text

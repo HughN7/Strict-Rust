@@ -281,6 +281,26 @@ const RULES: &[(&str, &str, &str)] = &[
         "Formal verification with `cargo kani` or `verus` failed or verified zero proofs for `[proof].core_crates`.",
         "Fix failing proof harnesses or add verified `#[kani::proof]` / `proof fn` items for the pure-core crates.",
     ),
+    (
+        "SR-INIT-EXISTS",
+        "`strict-check init` refuses to overwrite a directory that already contains `Cargo.toml`.",
+        "Run `strict-check init` inside a new empty directory.",
+    ),
+    (
+        "SR-INIT-IO",
+        "`strict-check init` failed to create a directory or write a template file.",
+        "Check write permissions and available disk space in the target directory.",
+    ),
+    (
+        "SR-INIT-LOCKFILE",
+        "`strict-check init` could not generate `Cargo.lock` automatically.",
+        "Run `cargo generate-lockfile` once dependencies are accessible.",
+    ),
+    (
+        "SR-INIT-DENY",
+        "`strict-check init` failed to update `deny.toml` `allow-build-scripts`.",
+        "Check write permissions on `deny.toml` and update `allow-build-scripts` manually if needed.",
+    ),
 ];
 
 #[must_use]

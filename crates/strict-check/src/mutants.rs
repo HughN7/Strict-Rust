@@ -68,6 +68,7 @@ struct Tally {
     killed: usize,
     equivalent: usize,
     unresolved: usize,
+    unviable: usize,
 }
 
 #[must_use]
@@ -103,7 +104,7 @@ pub fn run_mutation_gate(req: &MutationRequest<'_>) -> MutationSummary {
         .saturating_add(tally.equivalent)
         .saturating_add(tally.unresolved);
 
-    if found == 0 && diff_has_code_lines(&diff) {
+    if found == 0 && tally.unviable == 0 && diff_has_code_lines(&diff) {
         findings.push(Finding::error(
             "SR-M-NONE",
             "src/ changed, but cargo-mutants found zero mutants",
@@ -141,6 +142,7 @@ fn tally_outcomes(
             killed: 0,
             equivalent: 0,
             unresolved: 0,
+            unviable: 0,
         },
         findings,
         unresolved_findings: &mut unresolved_findings,
@@ -203,7 +205,7 @@ fn invoke_cargo_mutants(
 ) -> Option<OutcomesFile> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(req.root).args([
-        "mutants", "--workspace", "--no-config", "--in-diff", "target/strict-rust/sr.diff",
+        "mutants", "--workspace", "--all-features", "--no-config", "--in-diff", "target/strict-rust/sr.diff",
         "--test-tool", "nextest", "--timeout", "60", "--no-shuffle", "-o", "target/strict-rust",
     ]);
     req.env.apply_to_command(&mut cmd);
@@ -292,8 +294,9 @@ fn collect_valid_exclude_re(
     };
     for item in items {
         match item.as_str() {
-            Some(pat) if !pat.trim().is_empty() => excludes.push(pat.to_owned()),
-            _ => findings.push(Finding::error("SR-M-SURVIVOR", "`.cargo/mutants.toml` `exclude_re` entries must be non-empty strings", "remove empty or non-string entries from `exclude_re`").with_file(".cargo/mutants.toml")),
+            Some(pat) if is_specific_exclude_pattern(pat) => excludes.push(pat.trim().to_owned()),
+            Some(pat) => findings.push(Finding::error("SR-M-SURVIVOR", format!("overly broad or invalid `.cargo/mutants.toml` `exclude_re` entry `{pat}`"), "scope each entry to at least 8 chars containing `file: ...` or `in fn_name: <replacement>`").with_file(".cargo/mutants.toml")),
+            None => findings.push(Finding::error("SR-M-SURVIVOR", "`.cargo/mutants.toml` `exclude_re` entries must be non-empty strings", "remove empty or non-string entries from `exclude_re`").with_file(".cargo/mutants.toml")),
         }
     }
 }
@@ -316,8 +319,12 @@ fn record_mutant_outcome(ctx: &mut OutcomeCtx<'_>, outcome: MutantOutcome) {
     let Some(mutant_val) = outcome.scenario.get("Mutant") else {
         return;
     };
-    let Ok(mutant) = serde_json::from_value::<MutantInfo>(mutant_val.clone()) else {
-        return;
+    let mutant = match serde_json::from_value::<MutantInfo>(mutant_val.clone()) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            ctx.findings.push(Finding::error("SR-M-NONE", format!("failed to parse mutant record in outcomes.json: {err}"), "inspect target/strict-rust/mutants.out/outcomes.json").with_file("target/strict-rust/mutants.out/outcomes.json"));
+            return;
+        }
     };
     let file = mutant.file.replace('\\', "/");
     let line = mutant.span.as_ref().map(|span| span.start.line);
@@ -327,15 +334,15 @@ fn record_mutant_outcome(ctx: &mut OutcomeCtx<'_>, outcome: MutantOutcome) {
         .as_ref()
         .map_or("", |func| func.function_name.as_str());
     let desc = if fn_name.is_empty() {
-        mutant.replacement.clone()
+        format!("{file}: {}", mutant.replacement)
     } else {
-        format!("in {fn_name}: {}", mutant.replacement)
+        format!("{file}: in {fn_name}: {}", mutant.replacement)
     };
 
     match outcome.summary.as_str() {
         "CaughtMutant" => ctx.tally.killed = ctx.tally.killed.saturating_add(1),
         "MissedMutant"
-            if is_approved_equivalent(&desc, &mutant.replacement, ctx.config_excludes) =>
+            if is_approved_equivalent(&desc, ctx.config_excludes) =>
         {
             ctx.tally.equivalent = ctx.tally.equivalent.saturating_add(1);
         }
@@ -347,7 +354,7 @@ fn record_mutant_outcome(ctx: &mut OutcomeCtx<'_>, outcome: MutantOutcome) {
             ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
             ctx.unresolved_findings.push(Finding::error("SR-M-SURVIVOR", format!("mutant timed out before being killed: {desc}"), "investigate the timeout or tighten the test suite").with_file(file).with_span(line, col));
         }
-        "Unviable" => {}
+        "Unviable" => ctx.tally.unviable = ctx.tally.unviable.saturating_add(1),
         _ => {
             ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
             ctx.unresolved_findings.push(Finding::error("SR-M-SURVIVOR", format!("unresolved mutant ({}): {desc}", outcome.summary), "inspect target/strict-rust/mutants.out for details").with_file(file).with_span(line, col));
@@ -371,15 +378,24 @@ fn emit_unresolved_findings(
     }
 }
 
-fn is_approved_equivalent(desc: &str, replacement: &str, config_excludes: &[String]) -> bool {
-    let is_specific = |pat: &str| {
-        pat.len() >= 4
-            && !matches!(pat, "true" | "false" | "None" | "Some" | "in " | "return")
-    };
+fn is_approved_equivalent(desc: &str, config_excludes: &[String]) -> bool {
     config_excludes
         .iter()
         .map(|raw| raw.trim())
-        .any(|pat| is_specific(pat) && (desc.contains(pat) || replacement.contains(pat)))
+        .any(|pat| is_specific_exclude_pattern(pat) && desc.contains(pat))
+}
+
+fn is_specific_exclude_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 8 {
+        return false;
+    }
+    let Some((left, right)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let lhs = left.trim();
+    let rhs = right.trim();
+    lhs.len() >= 3 && rhs.len() >= 3
 }
 
 fn check_mutation_score(killed: usize, denom: usize, soft_floor: f64, findings: &mut Vec<Finding>) {
@@ -411,17 +427,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn approved_equivalent_rejects_empty_and_generic_patterns() {
-        assert!(!is_approved_equivalent("in foo: 1", "1", &[String::new()]));
-        assert!(!is_approved_equivalent(
-            "in foo: return true",
-            "return true",
-            &[String::from("0"), String::from("return"), String::from("true")],
-        ));
+    fn approved_equivalent_rejects_empty_and_broad_patterns() {
+        assert!(!is_approved_equivalent("crates/a/src/lib.rs: in foo: 1", &[String::new()]));
+        for broad in ["0", "return", "true", ": true", "Some(", "in a", "Ok(())"] {
+            assert!(
+                !is_approved_equivalent("crates/a/src/lib.rs: in alpha: Some(true)", &[String::from(broad)]),
+                "expected `{broad}` to be rejected"
+            );
+        }
         assert!(is_approved_equivalent(
-            "in foo: replace foo with 0",
-            "replace foo with 0",
-            &[String::from("replace foo with 0")],
+            "crates/a/src/lib.rs: in foo: replace foo with 0",
+            &[String::from("crates/a/src/lib.rs: in foo: replace foo with 0")],
         ));
     }
 

@@ -6,7 +6,8 @@ use syn::{Lit, Meta, Token};
 
 use crate::waiver::{ExpectContext, check_expect_attr};
 
-use super::{FileScanner, IncludedRef, last_segment_name, path_to_string};
+use super::tests_guard::is_protected_test_file;
+use super::{FileScanner, IncludedRef, ident_name, last_segment_name, path_to_string};
 
 pub(super) fn check_meta_tree(scanner: &mut FileScanner<'_>, initial: Meta, is_inner: bool) {
     let mut pending = vec![initial];
@@ -39,7 +40,19 @@ fn check_path_meta(scanner: &mut FileScanner<'_>, path: &syn::Path) {
             "SR-S-MUTANTS-SKIP",
             span,
             "#[mutants::skip] is forbidden in src/",
-            "remove #[mutants::skip]; record reviewer-approved equivalents in .cargo/mutants.toml",
+            "remove #[mutants::skip]; record approved equivalents in .cargo/mutants.toml",
+        );
+        return;
+    }
+    if scanner.is_in_src
+        && !is_protected_test_file(&scanner.rel_path)
+        && last_segment_name(path).as_deref() == Some("test")
+    {
+        scanner.emit(
+            "SR-T-NAMES",
+            span,
+            "inline `#[test]` in unprotected source file is forbidden",
+            "move tests into external `src/**/tests.rs` or `tests/`",
         );
     }
 }
@@ -159,7 +172,14 @@ fn check_list_meta(
             queue_or_scan_cfg_attr(scanner, span, &list.tokens, pending);
         }
         Some(_) | None if scanner.is_in_src && is_mutants_skip_path(&full) => {
-            scanner.emit("SR-S-MUTANTS-SKIP", span, "#[mutants::skip] is forbidden in src/", "remove #[mutants::skip]; record reviewer-approved equivalents in .cargo/mutants.toml");
+            scanner.emit("SR-S-MUTANTS-SKIP", span, "#[mutants::skip] is forbidden in src/", "remove #[mutants::skip]; record approved equivalents in .cargo/mutants.toml");
+        }
+        Some(_) | None
+            if scanner.is_in_src
+                && !is_protected_test_file(&scanner.rel_path)
+                && last.as_deref() == Some("test") =>
+        {
+            scanner.emit("SR-T-NAMES", span, "inline `#[test]` attribute in unprotected source file is forbidden", "move tests into external `src/**/tests.rs` or `tests/`");
         }
         Some(_) | None => {}
     }
@@ -299,6 +319,16 @@ pub(super) fn check_non_src_include(
                 "source file includes or #[path]-loads non-src file `{target_rel}` excluded from mutation testing"
             ),
         );
+    } else if canon.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+        let target_rel = super::display_rel_path(ctx.root, &ctx.canonical_root, canon);
+        super::emit_parse_span(
+            &mut ctx.findings,
+            source_rel,
+            span,
+            &format!(
+                "source file includes non-`.rs` file `{target_rel}` excluded from diff-scoped mutation testing"
+            ),
+        );
     }
 }
 
@@ -313,9 +343,9 @@ pub(super) fn is_non_src_member_path(member_rel: &str) -> bool {
 }
 
 pub(super) fn resolve_inline_mod_dir(scanner: &mut FileScanner<'_>, node: &syn::ItemMod) -> String {
-    let mut pushed_dir = node.ident.to_string();
+    let mut pushed_dir = ident_name(&node.ident);
     for attr in &node.attrs {
-        let is_cfg_path = matches!(&attr.meta, Meta::List(list) if list.path.is_ident("cfg_attr") && super::macros::cfg_attr_has_path_meta(&list.tokens));
+        let is_cfg_path = matches!(&attr.meta, Meta::List(list) if path_to_string(&list.path) == "cfg_attr" && super::macros::cfg_attr_has_path_meta(&list.tokens));
         if is_cfg_path {
             scanner.emit(
                 "SR-S-PARSE",
@@ -325,7 +355,7 @@ pub(super) fn resolve_inline_mod_dir(scanner: &mut FileScanner<'_>, node: &syn::
             );
         }
         if let Meta::NameValue(nv) = &attr.meta
-            && nv.path.is_ident("path")
+            && path_to_string(&nv.path) == "path"
             && let syn::Expr::Lit(expr_lit) = &nv.value
             && let Lit::Str(lit_str) = &expr_lit.lit
         {
@@ -433,7 +463,7 @@ fn token_stream_contains_ident(tokens: &TokenStream, needle: &str) -> bool {
     let mut stack: Vec<TokenTree> = tokens.clone().into_iter().collect();
     while let Some(tree) = stack.pop() {
         match tree {
-            TokenTree::Ident(ident) if ident == needle => return true,
+            TokenTree::Ident(ident) if ident_name(&ident) == needle => return true,
             TokenTree::Group(group) => stack.extend(group.stream()),
             TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }

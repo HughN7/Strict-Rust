@@ -365,8 +365,22 @@ fn parse_workspace_globs(value: &toml::Value, key: &str) -> Vec<String> {
     entries
         .iter()
         .filter_map(toml::Value::as_str)
-        .map(str::to_owned)
+        .map(normalize_member_glob)
+        .filter(|pat| !pat.is_empty())
         .collect()
+}
+
+fn normalize_member_glob(raw: &str) -> String {
+    let mut normalized = raw.trim().replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_owned();
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() && !raw.trim().is_empty() {
+        String::from(".")
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, StrictCheckError> {
@@ -467,5 +481,13 @@ mod tests {
         assert!(!is_unexpired("2026-12-25", "2026-12-25"));
         assert!(!is_unexpired("2026-12-24", "2026-12-25"));
         assert!(!is_unexpired("not-a-date", "2026-12-25"));
+    }
+
+    #[test]
+    fn normalize_member_glob_handles_dot_slash_and_trailing_slash() {
+        assert_eq!(normalize_member_glob("./crates/*"), "crates/*");
+        assert_eq!(normalize_member_glob("crates/app-core/"), "crates/app-core");
+        assert_eq!(normalize_member_glob("./"), ".");
+        assert_eq!(normalize_member_glob("."), ".");
     }
 }

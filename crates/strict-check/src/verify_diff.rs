@@ -1,13 +1,31 @@
+use std::fs;
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use crate::config::StrictRustConfig;
+use crate::config::{StrictRustConfig, discover_workspace_members, normalize_rel_path};
 use crate::env_scrub::ScrubbedEnv;
 use crate::nextest;
 use crate::output::{Finding, Severity};
-use crate::verify_git::collect_touched_paths;
+use crate::verify_git::{collect_touched_paths, read_file_at_base};
 use crate::verify_mods::verify_test_modules;
+
+const HARDCODED_PROTECTED_FLOOR: &[&str] = &[
+    "strict-rust.*",
+    "Cargo.toml",
+    "Cargo.lock",
+    "clippy.toml",
+    ".clippy.toml",
+    "**/clippy.toml",
+    "**/.clippy.toml",
+    "deny.toml",
+    "rust-toolchain.toml",
+    ".cargo/**",
+    "**/.cargo/**",
+    ".config/**",
+    ".github/**",
+    "spec/**",
+];
 
 pub(crate) struct DiffVerifyState {
     pub protected_files_changed: usize,
@@ -46,10 +64,12 @@ pub(crate) fn verify_diff_and_tests(
 }
 
 fn check_protected_diff(req: &DiffCheckRequest<'_>, findings: &mut Vec<Finding>) -> usize {
-    let Some(cfg) = req.config else {
-        return 0;
-    };
-    let globset = match build_protected_globset(&cfg.paths.protected) {
+    let mut patterns = collect_protected_patterns(req, findings);
+    patterns.extend(collect_dynamic_member_protected_globs(req.root));
+    patterns.sort();
+    patterns.dedup();
+
+    let globset = match build_protected_globset(&patterns) {
         Ok(set) => set,
         Err(err) => {
             findings.push(
@@ -92,7 +112,109 @@ fn check_protected_diff(req: &DiffCheckRequest<'_>, findings: &mut Vec<Finding>)
             req.allow_protected_changes,
         ));
     }
+    if req.config.is_none() && changed == 0 {
+        return 1;
+    }
     changed
+}
+
+fn collect_protected_patterns(req: &DiffCheckRequest<'_>, findings: &mut Vec<Finding>) -> Vec<String> {
+    let mut patterns: Vec<String> = HARDCODED_PROTECTED_FLOOR
+        .iter()
+        .map(|pat| String::from(*pat))
+        .collect();
+    if let Some(cfg) = req.config {
+        patterns.extend(cfg.paths.protected.iter().cloned());
+    }
+    match read_file_at_base(req.root, req.base, "strict-rust.toml", req.scrubbed) {
+        Ok(Some(base_src)) => match toml::from_str::<StrictRustConfig>(&base_src) {
+            Ok(base_cfg) => patterns.extend(base_cfg.paths.protected),
+            Err(err) => findings.push(
+                Finding::error(
+                    "SR-T-PROTECTED",
+                    format!("failed to parse base `strict-rust.toml` at `{}`: {err}", req.base),
+                    "restore valid `strict-rust.toml` on the base branch",
+                )
+                .with_file("strict-rust.toml"),
+            ),
+        },
+        Ok(None) => {}
+        Err(err) => findings.push(
+            Finding::error(
+                "SR-T-PROTECTED",
+                format!("failed to read base `strict-rust.toml` at `{}`: {err}", req.base),
+                "ensure git is available and --base points to a valid git revision",
+            )
+            .with_file("strict-rust.toml"),
+        ),
+    }
+    patterns
+}
+
+fn collect_dynamic_member_protected_globs(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(members) = discover_workspace_members(root) else {
+        return out;
+    };
+    for member in members {
+        let prefix = if member == root {
+            String::new()
+        } else if let Some(rel) = normalize_rel_path(root, &member) {
+            format!("{rel}/")
+        } else {
+            continue;
+        };
+        for suffix in [
+            "Cargo.toml",
+            "build.rs",
+            "tests/**",
+            "src/**/tests.rs",
+            "src/**/tests/**",
+            "benches/**",
+            "examples/**",
+        ] {
+            out.push(format!("{prefix}{suffix}"));
+        }
+        collect_custom_manifest_protected_paths(&member, &prefix, &mut out);
+    }
+    out
+}
+
+fn collect_custom_manifest_protected_paths(member: &Path, prefix: &str, out: &mut Vec<String>) {
+    let Ok(content) = fs::read_to_string(member.join("Cargo.toml")) else {
+        return;
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&content) else {
+        return;
+    };
+    if let Some(build_path) = value
+        .get("package")
+        .and_then(|pkg| pkg.get("build"))
+        .and_then(toml::Value::as_str)
+    {
+        let clean = build_path.replace('\\', "/");
+        out.push(format!("{prefix}{}", clean.trim_start_matches("./")));
+    }
+    for section in ["test", "bench", "example"] {
+        collect_section_entry_paths(&value, section, prefix, out);
+    }
+}
+
+fn collect_section_entry_paths(
+    value: &toml::Value,
+    section: &str,
+    prefix: &str,
+    out: &mut Vec<String>,
+) {
+    let Some(entries) = value.get(section).and_then(toml::Value::as_array) else {
+        return;
+    };
+    for entry in entries {
+        if let Some(path) = entry.get("path").and_then(toml::Value::as_str) {
+            let clean = path.replace('\\', "/");
+            out.push(format!("{prefix}{}", clean.trim_start_matches("./")));
+        }
+    }
 }
 
 fn protected_change_finding(path: &str, base: &str, allow_protected_changes: bool) -> Finding {
@@ -137,8 +259,8 @@ fn check_listed_tests_and_scenarios(
     req: &DiffCheckRequest<'_>,
     findings: &mut Vec<Finding>,
 ) -> (usize, usize) {
-    let listed = match nextest::list_tests(req.root, req.scrubbed) {
-        Ok(names) => names,
+    let list_res = match nextest::list_tests(req.root, req.scrubbed) {
+        Ok(res) => res,
         Err(err) => {
             findings.push(Finding::error(
                 "SR-T-NAMES",
@@ -149,13 +271,33 @@ fn check_listed_tests_and_scenarios(
         }
     };
 
-    findings.extend(check_scenario_coverage(req.spec_scenarios, &listed));
+    for ignored_name in &list_res.ignored {
+        findings.push(Finding::error(
+            "SR-T-NAMES",
+            format!("test `{ignored_name}` is marked `#[ignore]` and would be skipped"),
+            "remove `#[ignore]` so all tests execute on every run",
+        ));
+    }
+    for filtered_name in &list_res.filtered_out {
+        findings.push(Finding::error(
+            "SR-T-NAMES",
+            format!("test `{filtered_name}` was filtered out by nextest configuration"),
+            "remove default-filter exclusions from `.config/nextest.toml`",
+        ));
+    }
+
+    findings.extend(check_scenario_coverage(req.spec_scenarios, &list_res.active));
     let scenarios_covered = req
         .spec_scenarios
         .iter()
-        .filter(|id| listed.iter().any(|test_name| scenario_matches_test(id, test_name)))
+        .filter(|id| {
+            list_res
+                .active
+                .iter()
+                .any(|test_name| scenario_matches_test(id, test_name))
+        })
         .count();
-    (listed.len(), scenarios_covered)
+    (list_res.active.len(), scenarios_covered)
 }
 
 #[must_use]
@@ -183,7 +325,7 @@ pub fn check_scenario_coverage(scenario_ids: &[String], test_names: &[String]) -
                 Finding::error(
                     "SR-T-SCENARIOS",
                     format!("scenario `{id}` is not covered by any test containing `{needle}`"),
-                    "add a test whose name includes the lowercased scenario ID",
+                    "add a test whose function name includes the lowercased scenario ID",
                 )
                 .with_file("spec/behaviour.md"),
             );
@@ -198,7 +340,7 @@ pub fn check_scenario_coverage(scenario_ids: &[String], test_names: &[String]) -
             findings.push(Finding::error(
                 "SR-T-SCENARIOS",
                 format!("test `{test_name}` does not reference any scenario ID from spec/behaviour.md"),
-                "include the matching lowercased scenario ID (for example `sr_001_...`) in the test name",
+                "include the matching lowercased scenario ID (for example `sr_001_...`) in the test function name",
             ));
         }
     }
@@ -211,7 +353,9 @@ pub fn scenario_matches_test(scenario_id: &str, test_name: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let lower = test_name.to_ascii_lowercase();
+    // Match only the final `::` segment (the test function name) so module names cannot spoof coverage.
+    let fn_name = test_name.rsplit("::").next().unwrap_or(test_name);
+    let lower = fn_name.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let needle_len = needle.len();
     lower.match_indices(&needle).any(|(idx, _)| {
@@ -237,12 +381,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scenario_boundary_matching_avoids_prefix_collisions() {
+    fn scenario_boundary_matching_avoids_prefix_and_module_collisions() {
         assert!(scenario_matches_test("SR-001", "behaviour::sr_001_add"));
         assert!(scenario_matches_test("SR-001", "app_core::tests::sr_001"));
         assert!(scenario_matches_test("SR-001", "sr_0010_and_sr_001_ok"));
         assert!(!scenario_matches_test("SR-001", "behaviour::sr_0010_add"));
         assert!(!scenario_matches_test("SR-001", "behaviour::mysr_001_add"));
+        assert!(!scenario_matches_test("SR-001", "app_core::sr_001_suite::untagged"));
     }
 
     #[test]

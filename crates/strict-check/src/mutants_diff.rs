@@ -44,7 +44,10 @@ pub(crate) fn diff_has_code_lines(diff: &str) -> bool {
             return false;
         };
         let trimmed = content.trim();
-        !trimmed.is_empty() && !trimmed.starts_with("//")
+        !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("/*")
+            && !trimmed.starts_with('*')
     })
 }
 
@@ -76,6 +79,7 @@ fn build_member_src_pathspecs(root: &Path) -> Vec<String> {
         if rel.is_empty() {
             specs.push(String::from("*.rs"));
             specs.push(String::from("**/*.rs"));
+            specs.push(String::from(":!tests.rs"));
             specs.push(String::from(":!tests/**"));
             specs.push(String::from(":!**/tests.rs"));
             specs.push(String::from(":!**/tests/**"));
@@ -83,7 +87,9 @@ fn build_member_src_pathspecs(root: &Path) -> Vec<String> {
             specs.push(String::from(":!examples/**"));
             specs.push(String::from(":!build.rs"));
         } else {
+            specs.push(format!("{rel}/*.rs"));
             specs.push(format!("{rel}/**/*.rs"));
+            specs.push(format!(":!{rel}/tests.rs"));
             specs.push(format!(":!{rel}/tests/**"));
             specs.push(format!(":!{rel}/**/tests.rs"));
             specs.push(format!(":!{rel}/**/tests/**"));
