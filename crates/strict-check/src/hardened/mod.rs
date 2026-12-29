@@ -459,15 +459,14 @@ pub(super) fn path_segments_string(path: &syn::Path) -> String {
 pub(super) use crate::proof::display_rel_path;
 
 pub(super) fn truncate_snippet(stdout: &[u8], stderr: &[u8]) -> String {
-    let out = String::from_utf8_lossy(stdout);
-    let err = String::from_utf8_lossy(stderr);
-    let combined = format!("{}\n{}", err.trim(), out.trim());
+    let combined = format!("{}\n{}", String::from_utf8_lossy(stderr).trim(), String::from_utf8_lossy(stdout).trim());
     let trimmed = combined.trim();
-    let mut snippet: String = trimmed.chars().take(600).collect();
-    if trimmed.chars().count() > 600 {
-        snippet.push_str("...");
+    let total = trimmed.chars().count();
+    if total <= 600 {
+        return trimmed.to_owned();
     }
-    snippet
+    let tail: String = trimmed.chars().skip(total.saturating_sub(600)).collect();
+    format!("...{tail}")
 }
 
 pub(super) fn item_attrs(item: &syn::Item) -> &[Attribute] {

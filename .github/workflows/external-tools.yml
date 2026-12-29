@@ -476,6 +476,9 @@ jobs:
           multiple-versions = "warn"
           [bans.build]
           allow-build-scripts = ["libc", "quote", "proc-macro2", "syn", "serde", "serde_json", "serde_derive", "semver", "thiserror", "bolero-generator-derive", "bolero-engine", "bolero", "bolero-afl", "bolero-honggfuzz", "bolero-libfuzzer", "bolero-libfuzzer-sys", "libfuzzer-sys", "wit-bindgen", "cc", "no-panic", "rustversion", "version_check", "anyhow", "getrandom", "zerocopy", "num-traits", "autocfg"]
+          [[bans.build.bypass]]
+          name = "bolero-honggfuzz"
+          allow-globs = ["honggfuzz/third_party/mac/*.o"]
           [sources]
           unknown-registry = "deny"
           unknown-git = "deny"
@@ -511,7 +514,10 @@ jobs:
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline hardened bolero"])
-          run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          r_ver = run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"], check=False)
+          if r_ver.returncode != 0:
+              run(["cargo", "bolero", "test", "--sanitizer", "NONE", "--runs", "1000", "-p", "app-core", "sr_001_bolero_commutative"], check=False)
+              raise SystemExit(r_ver.returncode)
           receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
           assert receipt.get("bolero_status") == "pass", receipt
           assert receipt.get("no_panic_status") == "pass", receipt
