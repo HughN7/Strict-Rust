@@ -7,20 +7,14 @@ unresolved_survivors_max = 0   # hard gate
 score_soft_floor = 0.80        # warns only
 
 [paths]
-builder_writable = ["crates/*/src/**"]
-builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/shim-*/**", ".gitignore", "**/.gitignore"]
 protected = [
   "crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/benches/**", "crates/*/examples/**",
   "crates/*/build.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml",
-  "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**",
+  "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**",
   "proptest-regressions/**", ".cargo/**", "**/.cargo/**", ".config/**", ".gitignore", "**/.gitignore", ".github/**",
-  ".claude/**", ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md",
 ]
 
 [catalog]
 runtime = ["serde", "serde_json", "thiserror", "clap", "cap-std", "nutype"]
 dev = ["proptest"]
 proc_macro = ["serde_derive", "thiserror-impl", "clap_derive", "nutype_macros"]
-
-[agents]
-enabled = ["claude", "codex", "antigravity"]

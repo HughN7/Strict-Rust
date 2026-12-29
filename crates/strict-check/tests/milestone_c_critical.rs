@@ -5,8 +5,7 @@ use std::path::Path;
 use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
-use serde_json::{Value, json};
-use strict_check::config::sha256_file_normalized;
+use serde_json::Value;
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -899,7 +898,7 @@ fn write_root_files(dir: &Path, opts: &CriticalOpts<'_>) -> TestResult {
         .map(|crate_name| format!("\"{crate_name}\""))
         .collect();
     let strict_toml = format!(
-        "schema = 1\nassurance = \"{}\"\nmin_publish_age_days = 7\n\n[proof]\nbackend = \"{}\"\ncore_crates = [{}]\nallow_missing_tool = {}\n\n[hardened]\nrequire_bolero = false\nrequire_no_panic = false\n\n[mutation]\nunresolved_survivors_max = 0\nscore_soft_floor = 0.80\n\n[paths]\nbuilder_writable = [\"crates/*/src/**\"]\nbuilder_never = [\"crates/*/src/**/tests.rs\", \"crates/*/src/**/tests/**\"]\nprotected = [\"crates/*/tests/**\", \"crates/*/src/**/tests.rs\", \"crates/*/Cargo.toml\", \"Cargo.toml\", \"Cargo.lock\", \"clippy.toml\", \"rust-toolchain.toml\", \"strict-rust.*\", \"spec/**\", \"review/**\"]\n\n[catalog]\nruntime = []\ndev = []\nproc_macro = []\n\n[agents]\nenabled = [\"claude\"]\n",
+        "schema = 1\nassurance = \"{}\"\nmin_publish_age_days = 7\n\n[proof]\nbackend = \"{}\"\ncore_crates = [{}]\nallow_missing_tool = {}\n\n[hardened]\nrequire_bolero = false\nrequire_no_panic = false\n\n[mutation]\nunresolved_survivors_max = 0\nscore_soft_floor = 0.80\n\n[paths]\nprotected = [\"crates/*/tests/**\", \"crates/*/src/**/tests.rs\", \"crates/*/Cargo.toml\", \"Cargo.toml\", \"Cargo.lock\", \"clippy.toml\", \"rust-toolchain.toml\", \"strict-rust.*\", \"spec/**\"]\n\n[catalog]\nruntime = []\ndev = []\nproc_macro = []\n",
         opts.assurance,
         opts.backend,
         quoted_core.join(", "),
@@ -960,42 +959,17 @@ fn write_core_and_shell_crates(dir: &Path, opts: &CriticalOpts<'_>) -> TestResul
     if let Some((rel, content)) = opts.extra_core_file {
         write_file(dir, &format!("{core_dir}/{rel}"), content)?;
     }
-
-    let spec_hash = sha256_file_normalized(&dir.join("spec/behaviour.md"))?;
-    let spec_rev = json!({
-        "schema": 1, "kind": "spec", "verdict": "pass",
-        "reviewer": { "tool": "claude", "model": "same-as-author", "fresh_session": true },
-        "spec_file": "spec/behaviour.md", "spec_hash": spec_hash,
-        "scenarios": [{ "id": "SR-001", "ok": true, "notes": "concrete postcondition" }], "problems": []
-    });
-    write_file(dir, "review/spec-001.json", &serde_json::to_string_pretty(&spec_rev)?)?;
-
-    let beh_rel = format!("{core_dir}/tests/behaviour.rs");
-    let beh_hash = sha256_file_normalized(&dir.join(&beh_rel))?;
-    let test_rev = json!({
-        "schema": 1, "verdict": "pass",
-        "reviewer": { "tool": "claude", "model": "same-as-verifier", "fresh_session": true },
-        "files": { beh_rel: beh_hash },
-        "scenarios": [{ "id": "SR-001", "tests": ["behaviour::sr_001_bolero_add"], "ok": true }],
-        "problems": [], "equivalent_mutants": []
-    });
-    write_file(dir, "review/2026-12-25-001.json", &serde_json::to_string_pretty(&test_rev)?)
+    Ok(())
 }
 
 fn lock_and_commit_fixture(dir: &Path) -> TestResult {
-    let lock_out = Command::cargo_bin("strict-check")?
-        .current_dir(dir)
-        .args(["lock", "--format", "json"])
-        .output()?;
-    if !lock_out.status.success() {
-        return Err(format!("strict-check lock failed:\n{}", String::from_utf8_lossy(&lock_out.stdout)).into());
-    }
+    run_ok_cmd(dir, "cargo", &["generate-lockfile", "--offline"])?;
     run_ok_cmd(dir, "git", &["init"])?;
     run_ok_cmd(dir, "git", &["config", "user.name", "Critical Tester"])?;
     run_ok_cmd(dir, "git", &["config", "user.email", "critical@example.invalid"])?;
     run_ok_cmd(dir, "git", &["config", "core.autocrlf", "false"])?;
     run_ok_cmd(dir, "git", &["add", "."])?;
-    run_ok_cmd(dir, "git", &["commit", "-m", "locked critical fixture"])
+    run_ok_cmd(dir, "git", &["commit", "-m", "clean critical fixture"])
 }
 
 fn build_mock_cargo_bolero(exit_code: i32) -> Result<TempDir, Box<dyn std::error::Error>> {

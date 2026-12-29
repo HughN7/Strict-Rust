@@ -6,8 +6,6 @@ use std::time::Instant;
 
 use cargo_metadata::Metadata;
 
-use crate::adapters;
-use crate::cli::AgentTool;
 use crate::config::load_toolchain_channel;
 use crate::env_scrub;
 use crate::output::{Finding, Report};
@@ -26,10 +24,6 @@ const BASE_TEMPLATE_FILES: &[(&str, &str)] = &[
         include_str!("../../../template/strict-rust.toml"),
     ),
     (
-        "strict-rust.lock",
-        "# Populated only by `strict-check lock`.\nschema = 1\nstrict_check_version = \"0.1.0\"\nlocked_at = \"\"\nreview = \"\"\n\n[files]\n\n[tests]\nnames = []\n\n[scenarios]\nids = []\n",
-    ),
-    (
         "strict-rust.waivers.toml",
         include_str!("../../../template/strict-rust.waivers.toml"),
     ),
@@ -37,12 +31,18 @@ const BASE_TEMPLATE_FILES: &[(&str, &str)] = &[
         ".cargo/mutants.toml",
         include_str!("../../../template/.cargo/mutants.toml"),
     ),
-    ("CLAUDE.md", include_str!("../../../template/CLAUDE.md")),
+    (
+        ".github/CODEOWNERS",
+        include_str!("../../../template/.github/CODEOWNERS"),
+    ),
+    (
+        ".github/workflows/strict-rust.yml",
+        include_str!("../../../template/.github/workflows/strict-rust.yml"),
+    ),
     (
         "spec/behaviour.md",
         include_str!("../../../template/spec/behaviour.md"),
     ),
-    ("review/.gitkeep", ""),
     (
         "crates/app-core/Cargo.toml",
         include_str!("../../../template/crates/app-core/Cargo.toml"),
@@ -70,7 +70,7 @@ const BASE_TEMPLATE_FILES: &[(&str, &str)] = &[
 ];
 
 #[must_use]
-pub fn run_init(root: &Path, agents: Option<&[AgentTool]>) -> Report {
+pub fn run_init(root: &Path) -> Report {
     let start = Instant::now();
     let mut findings = Vec::new();
 
@@ -87,7 +87,7 @@ pub fn run_init(root: &Path, agents: Option<&[AgentTool]>) -> Report {
         return Report::from_findings("init", findings, duration_ms);
     }
 
-    let files = collect_init_files(agents);
+    let files = collect_init_files();
     write_init_files(root, files, &mut findings);
 
     if findings.is_empty() {
@@ -104,67 +104,11 @@ pub fn run_init(root: &Path, agents: Option<&[AgentTool]>) -> Report {
     Report::from_findings("init", findings, duration_ms)
 }
 
-fn collect_init_files(agents: Option<&[AgentTool]>) -> BTreeMap<String, String> {
-    let selected: Vec<AgentTool> = match agents {
-        Some(list) if !list.is_empty() => list.to_vec(),
-        Some(_) | None => vec![
-            AgentTool::Claude,
-            AgentTool::Codex,
-            AgentTool::Antigravity,
-        ],
-    };
-
-    let mut files = base_template_files(&selected);
-    files.extend(adapters::ci_files());
-
-    for agent in selected {
-        let adapter_files = match agent {
-            AgentTool::Claude => adapters::claude_adapter_files(),
-            AgentTool::Codex => adapters::codex_adapter_files(),
-            AgentTool::Antigravity => adapters::antigravity_adapter_files(),
-        };
-        files.extend(adapter_files);
-    }
-    files
-}
-
-fn base_template_files(selected_agents: &[AgentTool]) -> BTreeMap<String, String> {
-    let mut files: BTreeMap<String, String> = BASE_TEMPLATE_FILES
+fn collect_init_files() -> BTreeMap<String, String> {
+    BASE_TEMPLATE_FILES
         .iter()
         .map(|(path, content)| (String::from(*path), String::from(*content)))
-        .collect();
-    if let Some(raw_toml) = files.get("strict-rust.toml").cloned() {
-        files.insert(
-            String::from("strict-rust.toml"),
-            update_strict_rust_agents(&raw_toml, selected_agents),
-        );
-    }
-    files.insert(
-        String::from("AGENTS.md"),
-        String::from(adapters::template_agents_md()),
-    );
-    files
-}
-
-fn update_strict_rust_agents(raw_toml: &str, selected: &[AgentTool]) -> String {
-    let mut labels = Vec::new();
-    for agent in selected {
-        let quoted = match agent {
-            AgentTool::Claude => "\"claude\"",
-            AgentTool::Codex => "\"codex\"",
-            AgentTool::Antigravity => "\"antigravity\"",
-        };
-        if !labels.contains(&quoted) {
-            labels.push(quoted);
-        }
-    }
-    let replacement = format!("enabled = [{}]", labels.join(", "));
-    let target = "enabled = [\"claude\", \"codex\", \"antigravity\"]";
-    if raw_toml.contains(target) {
-        raw_toml.replacen(target, &replacement, 1)
-    } else {
-        raw_toml.to_owned()
-    }
+        .collect()
 }
 
 fn write_init_files(root: &Path, files: BTreeMap<String, String>, findings: &mut Vec<Finding>) {
@@ -297,19 +241,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collect_init_files_updates_enabled_agents_in_strict_rust_toml() {
-        let claude_only = collect_init_files(Some(&[AgentTool::Claude, AgentTool::Claude]));
-        let toml_text = claude_only.get("strict-rust.toml").map(String::as_str);
-        assert!(toml_text.is_some_and(|text| text.contains("enabled = [\"claude\"]")));
-        assert!(claude_only.contains_key(".claude/builder.settings.json"));
-        assert!(!claude_only.contains_key(".codex/config.toml"));
-        assert!(!claude_only.contains_key(".agents/hooks.json"));
-
-        let all_default = collect_init_files(None);
-        let default_toml = all_default.get("strict-rust.toml").map(String::as_str);
-        assert!(
-            default_toml
-                .is_some_and(|text| text.contains("enabled = [\"claude\", \"codex\", \"antigravity\"]"))
-        );
+    fn collect_init_files_contains_only_lean_language_template() {
+        let files = collect_init_files();
+        assert!(files.contains_key(".github/CODEOWNERS"));
+        assert!(files.contains_key(".github/workflows/strict-rust.yml"));
+        assert!(files.contains_key("spec/behaviour.md"));
+        let toml_text = files.get("strict-rust.toml").map(String::as_str);
+        assert!(toml_text.is_some_and(|text| !text.contains("[agents]")));
+        assert!(toml_text.is_some_and(|text| !text.contains("builder_writable")));
+        assert!(!files.contains_key("strict-rust.lock"));
+        assert!(!files.contains_key("CLAUDE.md"));
+        assert!(!files.contains_key("AGENTS.md"));
+        assert!(!files.keys().any(|path| path.starts_with(".claude/")));
+        assert!(!files.keys().any(|path| path.starts_with(".codex/")));
+        assert!(!files.keys().any(|path| path.starts_with(".agents/")));
+        assert!(!files.keys().any(|path| path.starts_with("review/")));
     }
 }

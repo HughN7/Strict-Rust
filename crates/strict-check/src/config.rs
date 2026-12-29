@@ -1,12 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
 use walkdir::WalkDir;
 
 use crate::StrictCheckError;
@@ -60,13 +58,6 @@ impl ProofBackend {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct SpecConfig {
-    #[serde(default)]
-    pub require_review: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct HardenedConfig {
     #[serde(default)]
     pub bolero_harnesses: Vec<String>,
@@ -112,9 +103,6 @@ pub struct StrictRustConfig {
     pub mutation: MutationConfig,
     pub paths: PathsConfig,
     pub catalog: CatalogConfig,
-    pub agents: AgentsConfig,
-    #[serde(default)]
-    pub spec: SpecConfig,
     #[serde(default)]
     pub hardened: HardenedConfig,
     #[serde(default)]
@@ -131,14 +119,6 @@ impl StrictRustConfig {
     pub fn proof_backend(&self) -> Option<ProofBackend> {
         ProofBackend::parse(&self.proof.backend)
     }
-
-    #[must_use]
-    pub fn require_spec_review(&self) -> bool {
-        let tier = self.assurance_tier().unwrap_or(AssuranceTier::Standard);
-        self.spec
-            .require_review
-            .unwrap_or(tier != AssuranceTier::Standard)
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,8 +131,6 @@ pub struct MutationConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathsConfig {
-    pub builder_writable: Vec<String>,
-    pub builder_never: Vec<String>,
     pub protected: Vec<String>,
 }
 
@@ -165,13 +143,6 @@ pub struct CatalogConfig {
     pub dev: Vec<String>,
     #[serde(default)]
     pub proc_macro: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentsConfig {
-    #[serde(default)]
-    pub enabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -189,32 +160,6 @@ pub struct Waiver {
     pub lint: String,
     pub reason: String,
     pub expires: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct LockFile {
-    pub schema: u32,
-    pub strict_check_version: String,
-    pub locked_at: String,
-    pub review: String,
-    #[serde(default)]
-    pub files: BTreeMap<String, String>,
-    #[serde(default)]
-    pub tests: LockedTests,
-    #[serde(default)]
-    pub scenarios: LockedScenarios,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct LockedTests {
-    #[serde(default)]
-    pub names: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct LockedScenarios {
-    #[serde(default)]
-    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -240,16 +185,6 @@ pub fn load_config(root: &Path) -> Result<StrictRustConfig, StrictCheckError> {
     })?;
     toml::from_str(&content).map_err(|err| {
         StrictCheckError::Config(format!("failed to parse strict-rust.toml: {err}"))
-    })
-}
-
-pub fn load_lock(root: &Path) -> Result<LockFile, StrictCheckError> {
-    let path = root.join("strict-rust.lock");
-    let content = fs::read_to_string(&path).map_err(|err| {
-        StrictCheckError::Config(format!("failed to read strict-rust.lock: {err}"))
-    })?;
-    toml::from_str(&content).map_err(|err| {
-        StrictCheckError::Config(format!("failed to parse strict-rust.lock: {err}"))
     })
 }
 
@@ -281,58 +216,33 @@ pub fn load_waivers(root: &Path) -> Result<Vec<Waiver>, StrictCheckError> {
     Ok(parsed.waiver)
 }
 
-pub fn sha256_file_normalized(path: &Path) -> Result<String, io::Error> {
-    let bytes = fs::read(path)?;
-    Ok(sha256_bytes_normalized(&bytes))
-}
-
-#[must_use]
-pub fn sha256_bytes_normalized(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let normalized = normalize_line_endings(bytes);
-    let digest = Sha256::digest(normalized);
-    let mut out = String::with_capacity(71);
-    out.push_str("sha256:");
-    for byte in digest {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0f);
-        if let Some(ch) = HEX.get(hi) {
-            out.push(char::from(*ch));
-        }
-        if let Some(ch) = HEX.get(lo) {
-            out.push(char::from(*ch));
+pub(crate) fn ensure_no_symlink_components(
+    root: &Path,
+    rel_path: &str,
+) -> Result<(), StrictCheckError> {
+    let mut current = root.to_path_buf();
+    for component in Path::new(rel_path).components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(StrictCheckError::Config(format!(
+                "invalid path component in `{rel_path}`"
+            )));
+        };
+        current.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+        {
+            return Err(StrictCheckError::Config(format!(
+                "symlink component detected at `{}`",
+                normalize_rel_path(root, &current).unwrap_or_else(|| rel_path.to_owned())
+            )));
         }
     }
-    out
-}
-
-#[must_use]
-pub fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut iter = bytes.iter().copied().peekable();
-    while let Some(byte) = iter.next() {
-        if byte == b'\r' && iter.peek() == Some(&b'\n') {
-            continue;
-        }
-        out.push(byte);
-    }
-    out
+    Ok(())
 }
 
 #[must_use]
 pub fn today_utc_ymd() -> String {
     unix_secs_to_ymd(current_unix_secs())
-}
-
-#[must_use]
-pub fn utc_iso8601_now() -> String {
-    let secs = current_unix_secs();
-    let ymd = unix_secs_to_ymd(secs);
-    let day_secs = secs % 86_400;
-    let hour = day_secs / 3_600;
-    let minute = (day_secs % 3_600) / 60;
-    let second = day_secs % 60;
-    format!("{ymd}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn current_unix_secs() -> u64 {
@@ -557,14 +467,5 @@ mod tests {
         assert!(!is_unexpired("2026-12-25", "2026-12-25"));
         assert!(!is_unexpired("2026-12-24", "2026-12-25"));
         assert!(!is_unexpired("not-a-date", "2026-12-25"));
-    }
-
-    #[test]
-    fn sha256_normalizes_crlf_to_lf() {
-        let lf = sha256_bytes_normalized(b"line1\nline2\n");
-        let crlf = sha256_bytes_normalized(b"line1\r\nline2\r\n");
-        assert_eq!(lf, crlf);
-        assert!(lf.starts_with("sha256:"));
-        assert_eq!(lf.len(), 71);
     }
 }

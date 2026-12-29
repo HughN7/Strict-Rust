@@ -5,19 +5,18 @@ use serde_json::Value;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn cli_lists_all_eight_subcommands_in_help() -> TestResult {
+fn cli_lists_five_lean_subcommands_in_help() -> TestResult {
     strict_check_cmd()?
         .arg("--help")
         .assert()
         .success()
         .stdout(predicate::str::contains("init"))
         .stdout(predicate::str::contains("fast"))
-        .stdout(predicate::str::contains("hook"))
-        .stdout(predicate::str::contains("lock"))
         .stdout(predicate::str::contains("add"))
         .stdout(predicate::str::contains("verify"))
-        .stdout(predicate::str::contains("run"))
-        .stdout(predicate::str::contains("explain"));
+        .stdout(predicate::str::contains("explain"))
+        .stdout(predicate::str::contains("hook").not())
+        .stdout(predicate::str::contains("lock").not());
     Ok(())
 }
 
@@ -27,6 +26,9 @@ fn explain_returns_rule_details_and_rejects_unknown() -> TestResult {
     check_eq(ok.status.code(), Some(0), "explain SR-L-UNWRAP")?;
     let val: Value = serde_json::from_slice(&ok.stdout)?;
     check_eq(val.get("status").and_then(Value::as_str), Some("pass"), "explain status")?;
+
+    let prot = strict_check_cmd()?.args(["explain", "SR-T-PROTECTED"]).output()?;
+    check_eq(prot.status.code(), Some(0), "explain SR-T-PROTECTED")?;
 
     let bad = strict_check_cmd()?.args(["explain", "SR-DOES-NOT-EXIST"]).output()?;
     check_eq(bad.status.code(), Some(1), "explain unknown")?;

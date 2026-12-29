@@ -15,10 +15,10 @@ pub struct Receipt {
     pub unsafe_count: usize,
     pub suppression_count: usize,
     pub registered_waivers: usize,
-    pub locked_files_changed: usize,
-    pub test_review_status: String,
-    pub locked_tests_passed: usize,
-    pub locked_tests_total: usize,
+    pub protected_files_changed: usize,
+    pub protected_changes_allowed: bool,
+    pub tests_passed: usize,
+    pub tests_total: usize,
     pub scenarios_covered: usize,
     pub scenarios_total: usize,
     pub mutants_found: usize,
@@ -58,13 +58,17 @@ impl Receipt {
             Some(pct) => format!("{pct}%"),
             None => String::from("n/a"),
         };
+        let override_label = if self.protected_changes_allowed {
+            "yes"
+        } else {
+            "no"
+        };
         let mut out = format!(
             "=== STRICT RUST RECEIPT  {}  ({}, strict-check {}, base {}) ===\n\
              {:<39}{}\n\
              {:<39}{}   (registered waivers: {})\n\
-             {:<39}{}   (lock hash verified vs base)\n\
-             {:<39}{}\n\
-             {:<39}{} passed, scenarios covered {}/{}\n\
+             {:<39}{}   (override: {})\n\
+             {:<39}{}/{} passed, scenarios covered {}/{}\n\
              {:<39}{} found, {} killed, {} equivalent, {} unresolved\n\
              {:<39}{} (soft floor {}%)\n\
              {:<39}{} outside catalog, {} newer than {} days\n\
@@ -76,9 +80,8 @@ impl Receipt {
             self.verdict, self.mode, self.strict_check_version, self.base_ref,
             "Unsafe in workspace source:", self.unsafe_count,
             "Suppression attributes:", self.suppression_count, self.registered_waivers,
-            "Locked files changed by Builder:", self.locked_files_changed,
-            "Test review:", self.test_review_status,
-            "Locked behaviour tests:", self.locked_tests_passed, self.scenarios_covered, self.scenarios_total,
+            "Protected files changed vs base:", self.protected_files_changed, override_label,
+            "Tests:", self.tests_passed, self.tests_total, self.scenarios_covered, self.scenarios_total,
             "Mutants in changed code:", self.mutants_found, self.mutants_killed, self.mutants_equivalent, self.mutants_unresolved,
             "Mutation score:", score_display, self.score_soft_floor_pct,
             "New dependencies:", self.new_deps_outside_catalog, self.new_deps_too_new, self.min_publish_age_days,

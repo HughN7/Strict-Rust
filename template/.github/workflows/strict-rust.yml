@@ -22,6 +22,7 @@ jobs:
       - name: Install verification tools
         run: cargo install --locked cargo-nextest cargo-mutants cargo-deny
 
+      # For deliberate spec/test/policy PRs gated by CODEOWNERS, pass --allow-protected-changes.
       - name: Run strict-check verify
         env:
           BASE_REF: origin/${{ github.base_ref || 'main' }}

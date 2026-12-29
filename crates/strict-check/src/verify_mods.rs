@@ -5,16 +5,14 @@ use std::path::Path;
 use proc_macro2::{TokenStream, TokenTree};
 use syn::Item;
 
-use crate::config::{LockFile, discover_workspace_members, normalize_rel_path};
+use walkdir::WalkDir;
+
+use crate::config::{discover_workspace_members, normalize_rel_path};
 use crate::output::Finding;
 
-pub(crate) fn verify_locked_test_modules(
-    root: &Path,
-    lock_doc: &LockFile,
-    findings: &mut Vec<Finding>,
-) {
+pub(crate) fn verify_test_modules(root: &Path, findings: &mut Vec<Finding>) {
     let member_src_roots = collect_member_src_roots(root);
-    let module_paths = collect_test_module_paths(root, lock_doc);
+    let module_paths = collect_test_module_paths(root);
     for rel_path in module_paths {
         verify_parent_mod_for_tests(root, &rel_path, findings);
         let Some(parent_dir) = rel_path
@@ -92,33 +90,41 @@ pub(crate) fn glob_matches_prefix(rel: &str, glob: &str, strict_ancestor: bool) 
     true
 }
 
-fn collect_test_module_paths(root: &Path, lock_doc: &LockFile) -> BTreeSet<String> {
+fn collect_test_module_paths(root: &Path) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
-    for rel_path in lock_doc.files.keys() {
+    let Ok(members) = discover_workspace_members(root) else {
+        return paths;
+    };
+    for member in members {
+        collect_member_test_modules(root, &member, &mut paths);
+    }
+    paths
+}
+
+fn collect_member_test_modules(root: &Path, member: &Path, paths: &mut BTreeSet<String>) {
+    let src_dir = member.join("src");
+    if !src_dir.is_dir() {
+        return;
+    }
+    for entry_res in WalkDir::new(&src_dir).follow_links(false) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(rel_path) = normalize_rel_path(root, entry.path()) else {
+            continue;
+        };
         let is_src_test_mod = (rel_path.starts_with("src/") || rel_path.contains("/src/"))
             && (rel_path.ends_with("/tests.rs")
                 || rel_path.ends_with("/tests/mod.rs")
                 || rel_path == "src/tests.rs"
                 || rel_path == "src/tests/mod.rs");
         if is_src_test_mod {
-            paths.insert(rel_path.clone());
+            paths.insert(rel_path);
         }
     }
-    let Ok(members) = discover_workspace_members(root) else {
-        return paths;
-    };
-    let candidates = members.iter().flat_map(|member| {
-        [
-            member.join("src").join("tests.rs"),
-            member.join("src").join("tests").join("mod.rs"),
-        ]
-    });
-    for candidate in candidates.filter(|path| path.is_file()) {
-        if let Some(rel) = normalize_rel_path(root, &candidate) {
-            paths.insert(rel);
-        }
-    }
-    paths
 }
 
 fn verify_parent_mod_for_tests(root: &Path, rel_path: &str, findings: &mut Vec<Finding>) {
@@ -160,7 +166,7 @@ fn verify_parent_mod_for_tests(root: &Path, rel_path: &str, findings: &mut Vec<F
         }
     }
     if !found_external {
-        findings.push(Finding::error("SR-T-NAMES", format!("locked test module `{rel_path}` is disconnected (missing plain `#[cfg(test)] mod tests;` declaration)"), "restore `#[cfg(test)] mod tests;` in the parent module").with_file(rel_path));
+        findings.push(Finding::error("SR-T-NAMES", format!("test module `{rel_path}` is disconnected (missing plain `#[cfg(test)] mod tests;` declaration)"), "restore `#[cfg(test)] mod tests;` in the parent module").with_file(rel_path));
     }
 }
 
@@ -182,7 +188,7 @@ fn verify_single_ancestor_mod(req: &AncestorCheckReq<'_>, findings: &mut Vec<Fin
         .filter(|rel| req.root.join(rel).is_file())
         .collect();
     if existing.is_empty() {
-        findings.push(Finding::error("SR-T-NAMES", format!("ancestor module for `{}` is missing in `{}`", req.orig_rel, req.parent_dir), "restore the ancestor module declaration leading to the locked tests").with_file(req.orig_rel));
+        findings.push(Finding::error("SR-T-NAMES", format!("ancestor module for `{}` is missing in `{}`", req.orig_rel, req.parent_dir), "restore the ancestor module declaration leading to the test module").with_file(req.orig_rel));
         return;
     }
     let mut found_external = false;
@@ -200,7 +206,7 @@ fn verify_single_ancestor_mod(req: &AncestorCheckReq<'_>, findings: &mut Vec<Fin
         }
     }
     if !found_external {
-        findings.push(Finding::error("SR-T-NAMES", format!("locked test module `{}` is disconnected: missing plain `mod {};` in `{}`", req.orig_rel, req.child_mod, req.parent_dir), format!("restore `mod {};` in the ancestor module", req.child_mod)).with_file(req.orig_rel));
+        findings.push(Finding::error("SR-T-NAMES", format!("test module `{}` is disconnected: missing plain `mod {};` in `{}`", req.orig_rel, req.child_mod, req.parent_dir), format!("restore `mod {};` in the ancestor module", req.child_mod)).with_file(req.orig_rel));
     }
 }
 
@@ -306,7 +312,6 @@ fn has_only_exact_cfg_test(attrs: &[syn::Attribute]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     #[test]
     fn rejects_redirected_and_macro_generated_tests_mod() {
@@ -334,19 +339,8 @@ mod tests {
         )
         .expect("lib.rs");
 
-        let mut files = BTreeMap::new();
-        files.insert(String::from("crates/app/src/tests.rs"), String::from("00"));
-        let lock_doc = LockFile {
-            schema: 1,
-            strict_check_version: String::from("0.1.0"),
-            locked_at: String::from("2026-12-25"),
-            review: String::from("review/2026-12-25-001.json"),
-            files,
-            tests: crate::config::LockedTests::default(),
-            scenarios: crate::config::LockedScenarios::default(),
-        };
         let mut findings = Vec::new();
-        verify_locked_test_modules(root, &lock_doc, &mut findings);
+        verify_test_modules(root, &mut findings);
         assert!(findings.iter().any(|finding| finding.rule == "SR-T-NAMES"));
     }
 
@@ -360,19 +354,8 @@ mod tests {
         fs::write(root.join("crates/app/src/lib.rs"), "#[cfg(test)]\nmod sub { pub mod tests {} }\n").expect("lib");
         fs::write(root.join("crates/app/src/sub/mod.rs"), "#[cfg(test)]\nmod tests;\n").expect("sub");
         fs::write(root.join("crates/app/src/sub/tests.rs"), "#[test]\nfn sr_001() {}\n").expect("tests");
-        let mut files = BTreeMap::new();
-        files.insert(String::from("crates/app/src/sub/tests.rs"), String::from("00"));
-        let lock_doc = LockFile {
-            schema: 1,
-            strict_check_version: String::from("0.1.0"),
-            locked_at: String::from("2026-12-25"),
-            review: String::from("review/2026-12-25-001.json"),
-            files,
-            tests: crate::config::LockedTests::default(),
-            scenarios: crate::config::LockedScenarios::default(),
-        };
         let mut findings = Vec::new();
-        verify_locked_test_modules(root, &lock_doc, &mut findings);
+        verify_test_modules(root, &mut findings);
         assert!(findings.iter().any(|finding| finding.rule == "SR-T-NAMES"));
     }
 
@@ -401,19 +384,8 @@ mod tests {
         )
         .expect("lib");
         fs::write(root.join("crates/app/src/src/tests.rs"), "#[test]\nfn sr_001() {}\n").expect("tests");
-        let mut files = BTreeMap::new();
-        files.insert(String::from("crates/app/src/src/tests.rs"), String::from("00"));
-        let lock_doc = LockFile {
-            schema: 1,
-            strict_check_version: String::from("0.1.0"),
-            locked_at: String::from("2026-12-25"),
-            review: String::from("review/2026-12-25-001.json"),
-            files,
-            tests: crate::config::LockedTests::default(),
-            scenarios: crate::config::LockedScenarios::default(),
-        };
         let mut findings = Vec::new();
-        verify_locked_test_modules(root, &lock_doc, &mut findings);
+        verify_test_modules(root, &mut findings);
         assert!(findings.iter().any(|finding| finding.rule == "SR-T-NAMES"));
     }
 }

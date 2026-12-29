@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::StrictCheckError;
-use crate::lock::ensure_no_symlink_components;
+use crate::config::ensure_no_symlink_components;
 use crate::output::Finding;
 use crate::spec_vague::{check_vague_terms, check_vague_terms_joined, lint_extra_spec_markdown};
 
@@ -168,23 +167,6 @@ pub fn lint_spec_file(root: &Path) -> SpecLintResult {
     let mut result = lint_spec_content(&content);
     lint_extra_spec_markdown(root, &mut result.findings);
     result
-}
-
-pub(crate) fn parse_canonical_scenarios(root: &Path) -> Result<Vec<String>, StrictCheckError> {
-    ensure_no_symlink_components(root, "spec/behaviour.md")?;
-    let path = root.join("spec").join("behaviour.md");
-    let content = fs::read_to_string(&path).map_err(|err| {
-        StrictCheckError::Config(format!("failed to read spec/behaviour.md: {err}"))
-    })?;
-    let parsed = lint_spec_content(&content);
-    if let Some(format_err) = parsed
-        .findings
-        .iter()
-        .find(|finding| finding.rule == "SR-SPEC-FORMAT")
-    {
-        return Err(StrictCheckError::Config(format_err.message.clone()));
-    }
-    Ok(parsed.scenario_ids)
 }
 
 #[must_use]

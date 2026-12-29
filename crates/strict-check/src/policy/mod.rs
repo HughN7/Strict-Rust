@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::config::{LockFile, ToolchainFile, normalize_rel_path, sha256_file_normalized};
-use crate::output::{Finding, Severity};
+use crate::config::{ToolchainFile, normalize_rel_path};
+use crate::output::Finding;
 
 const ALLOWED_CLIPPY_KEYS: &[&str] = &[
     "future-size-threshold",
@@ -48,7 +48,7 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
 ];
 
 #[must_use]
-pub fn check_policy(root: &Path, lock_mismatch_severity: Option<Severity>) -> Vec<Finding> {
+pub fn check_policy(root: &Path) -> Vec<Finding> {
     let mut findings = Vec::new();
     lints::check_workspace_lints(root, &mut findings);
     lints::check_member_lints(root, &mut findings);
@@ -58,9 +58,6 @@ pub fn check_policy(root: &Path, lock_mismatch_severity: Option<Severity>) -> Ve
     check_root_clippy_keys(root, &mut findings);
     check_toolchain_pin(root, &mut findings);
     assurance::check_assurance_config(root, &mut findings);
-    if let Some(severity) = lock_mismatch_severity {
-        check_lock_hashes(root, severity, &mut findings);
-    }
     findings
 }
 
@@ -412,107 +409,6 @@ pub fn is_exact_stable_semver(channel: &str) -> bool {
         && major.bytes().all(|byte| byte.is_ascii_digit())
         && minor.bytes().all(|byte| byte.is_ascii_digit())
         && patch.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn check_lock_hashes(root: &Path, severity: Severity, findings: &mut Vec<Finding>) {
-    let lock_path = root.join("strict-rust.lock");
-    if !lock_path.exists() {
-        return;
-    }
-    let content = match fs::read_to_string(&lock_path) {
-        Ok(text) => text,
-        Err(err) => {
-            findings.push(Finding {
-                rule: String::from("SR-P-LOCK"),
-                severity,
-                file: Some(String::from("strict-rust.lock")),
-                line: None,
-                col: None,
-                message: format!("could not read strict-rust.lock: {err}"),
-                fix_hint: String::from(
-                    "restore strict-rust.lock or have the human re-run `strict-check lock`",
-                ),
-            });
-            return;
-        }
-    };
-    let lock: LockFile = match toml::from_str(&content) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            findings.push(Finding {
-                rule: String::from("SR-P-LOCK"),
-                severity,
-                file: Some(String::from("strict-rust.lock")),
-                line: None,
-                col: None,
-                message: format!("could not parse strict-rust.lock: {err}"),
-                fix_hint: String::from(
-                    "restore strict-rust.lock or have the human re-run `strict-check lock`",
-                ),
-            });
-            return;
-        }
-    };
-
-    let mut lock_ctx = LockCheckCtx {
-        root,
-        severity,
-        findings,
-    };
-    for (rel_path, expected_hash) in &lock.files {
-        verify_single_lock_entry(&mut lock_ctx, rel_path, expected_hash);
-    }
-}
-
-struct LockCheckCtx<'a> {
-    root: &'a Path,
-    severity: Severity,
-    findings: &'a mut Vec<Finding>,
-}
-
-fn verify_single_lock_entry(ctx: &mut LockCheckCtx<'_>, rel_path: &str, expected_hash: &str) {
-    if let Err(err) = crate::lock::ensure_no_symlink_components(ctx.root, rel_path) {
-        ctx.findings.push(Finding {
-            rule: String::from("SR-P-LOCK"),
-            severity: ctx.severity,
-            file: Some(rel_path.to_owned()),
-            line: None,
-            col: None,
-            message: format!("protected file `{rel_path}` traverses a symlink: {err}"),
-            fix_hint: String::from("replace the symlink with a regular file"),
-        });
-        return;
-    }
-    let target = ctx.root.join(rel_path);
-    match sha256_file_normalized(&target) {
-        Ok(actual) if actual == expected_hash => {}
-        Ok(_) => {
-            ctx.findings.push(Finding {
-                rule: String::from("SR-P-LOCK"),
-                severity: ctx.severity,
-                file: Some(rel_path.to_owned()),
-                line: None,
-                col: None,
-                message: format!("protected file `{rel_path}` does not match strict-rust.lock hash"),
-                fix_hint: String::from(
-                    "revert changes to locked files or ask the human to re-lock after review",
-                ),
-            });
-        }
-        Err(_) => {
-            ctx.findings.push(Finding {
-                rule: String::from("SR-P-LOCK"),
-                severity: ctx.severity,
-                file: Some(rel_path.to_owned()),
-                line: None,
-                col: None,
-                message: format!(
-                    "protected file listed in strict-rust.lock is missing: `{rel_path}`"
-                ),
-                fix_hint: String::from("restore the missing locked file"),
-            });
-        }
-    }
 }
 
 #[cfg(test)]

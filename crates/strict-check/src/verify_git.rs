@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::config::normalize_line_endings;
 use crate::env_scrub::ScrubbedEnv;
 
 pub(crate) fn resolve_short_sha(root: &Path, base: &str, env: &ScrubbedEnv) -> String {
@@ -17,15 +15,6 @@ pub(crate) fn resolve_short_sha(root: &Path, base: &str, env: &ScrubbedEnv) -> S
         }
     }
     base.to_owned()
-}
-
-pub(crate) fn is_lock_changed_vs_base(
-    root: &Path,
-    base: &str,
-    env: &ScrubbedEnv,
-) -> Result<bool, String> {
-    let merge_base = resolve_merge_base(root, base, env)?;
-    is_file_changed_vs_rev(root, &merge_base, "strict-rust.lock", env)
 }
 
 pub(crate) fn collect_touched_paths(
@@ -74,38 +63,6 @@ pub(crate) fn resolve_merge_base(
         return Err(format!("git merge-base `{base}` HEAD returned empty output"));
     }
     Ok(sha)
-}
-
-pub(crate) fn is_file_changed_vs_rev(
-    root: &Path,
-    rev: &str,
-    rel_path: &str,
-    env: &ScrubbedEnv,
-) -> Result<bool, String> {
-    if rev.trim().is_empty() || rev.starts_with('-') {
-        return Err(format!("invalid git revision `{rev}`"));
-    }
-    if rel_path.trim().is_empty() {
-        return Err(String::from("empty relative path"));
-    }
-    let commit_ref = format!("{rev}^{{commit}}");
-    let _ = run_git_stdout_result(root, env, &["rev-parse", "--verify", &commit_ref])?;
-
-    let spec = format!("{rev}:{rel_path}");
-    let show_output = run_git_output(root, env, &["show", &spec])?;
-    if show_output.status.success() {
-        let Ok(disk_bytes) = fs::read(root.join(rel_path)) else {
-            return Ok(true);
-        };
-        return Ok(normalize_line_endings(&show_output.stdout) != normalize_line_endings(&disk_bytes));
-    }
-
-    let ls_stdout = run_git_stdout_result(root, env, &["ls-tree", "-z", "--name-only", rev, "--", rel_path])?;
-    if ls_stdout.is_empty() {
-        return Ok(root.join(rel_path).exists());
-    }
-    let stderr = String::from_utf8_lossy(&show_output.stderr);
-    Err(format!("git show `{spec}` failed: {}", stderr.trim()))
 }
 
 pub(crate) fn run_git_stdout_result(
@@ -225,6 +182,5 @@ mod tests {
         let env = crate::env_scrub::scrub_current_env(None);
         assert!(resolve_merge_base(tmp_dir.path(), "nonexistent-ref", &env).is_err());
         assert!(resolve_merge_base(tmp_dir.path(), "--evil-flag", &env).is_err());
-        assert!(is_lock_changed_vs_base(tmp_dir.path(), "HEAD", &env).is_err());
     }
 }

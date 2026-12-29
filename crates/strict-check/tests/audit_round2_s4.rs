@@ -148,7 +148,7 @@ fn s4_04_and_s4_15_deny_toml_and_custom_registry_rejected() -> TestResult {
     write_file(
         root,
         "strict-rust.toml",
-        "schema = 1\nassurance = \"standard\"\nmin_publish_age_days = 7\n[mutation]\nunresolved_survivors_max = 0\nscore_soft_floor = 0.8\n[paths]\nbuilder_writable = [\"crates/*/src/**\"]\nbuilder_never = []\nprotected = []\n[catalog]\nruntime = []\ndev = []\nproc_macro = []\n[agents]\nenabled = []\n",
+        "schema = 1\nassurance = \"standard\"\nmin_publish_age_days = 7\n[mutation]\nunresolved_survivors_max = 0\nscore_soft_floor = 0.8\n[paths]\nprotected = []\n[catalog]\nruntime = []\ndev = []\nproc_macro = []\n",
     )?;
     let cfg = load_config(root)?;
     let env = scrub_env_pairs(&[], None);
@@ -180,7 +180,7 @@ fn s4_05_and_s4_06_default_members_and_lint_overrides_rejected() -> TestResult {
     write_file(root, "Cargo.toml", &bad_cargo)?;
     write_file(root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
     write_file(root, "crates/app/src/lib.rs", "pub fn ok() {}\n")?;
-    let findings = check_policy(root, None);
+    let findings = check_policy(root);
     let inherit_errors = count_rule(&findings, "SR-P-LINTS-INHERIT");
     let local_errors = count_rule(&findings, "SR-P-LINTS-LOCAL");
     if inherit_errors < 2 || local_errors < 3 {
@@ -232,7 +232,7 @@ fn s4_10_external_cargo_config_source_patch_runner_rejected() -> TestResult {
     write_file(&root, "Cargo.toml", VALID_ROOT_CARGO_TOML)?;
     write_file(&root, "crates/app/Cargo.toml", MIN_APP_CARGO)?;
     write_file(&root, "crates/app/src/lib.rs", "pub fn ok() {}\n")?;
-    let findings = check_policy(&root, None);
+    let findings = check_policy(&root);
     let count = count_rule(&findings, "SR-P-CARGO-CONFIG");
     if count < 4 {
         return Err(format!("expected >= 4 SR-P-CARGO-CONFIG errors, got {count}: {findings:?}").into());

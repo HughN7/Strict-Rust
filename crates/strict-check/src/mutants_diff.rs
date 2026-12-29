@@ -5,9 +5,9 @@ use std::path::Path;
 use globset::GlobSet;
 use walkdir::WalkDir;
 
-use crate::config::{discover_workspace_members, normalize_line_endings, normalize_rel_path};
+use crate::config::{discover_workspace_members, normalize_rel_path};
 use crate::env_scrub::ScrubbedEnv;
-use crate::lock;
+use crate::verify_diff::build_protected_globset;
 use crate::verify_git::{resolve_merge_base, run_git_stdout_result};
 
 struct UntrackedScanCtx<'a> {
@@ -107,7 +107,7 @@ fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String,
         .filter(|entry| !entry.is_empty())
         .map(|entry| entry.replace('\\', "/"))
         .collect();
-    let test_excludes = lock::build_globset(&[
+    let test_excludes = build_protected_globset(&[
         String::from("**/tests.rs"),
         String::from("**/tests/**"),
         String::from("tests.rs"),
@@ -190,6 +190,18 @@ fn synthesize_new_file_diff(root: &Path, rel_path: &str) -> Result<Option<String
         patch.push('\n');
     }
     Ok(Some(patch))
+}
+
+fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut iter = bytes.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        if byte == b'\r' && iter.peek() == Some(&b'\n') {
+            continue;
+        }
+        out.push(byte);
+    }
+    out
 }
 
 #[cfg(test)]

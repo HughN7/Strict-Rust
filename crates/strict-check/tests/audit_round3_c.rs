@@ -32,17 +32,12 @@ unresolved_survivors_max = 0
 score_soft_floor = 0.8
 
 [paths]
-builder_writable = ["crates/*/src/**"]
-builder_never = []
 protected = []
 
 [catalog]
 runtime = []
 dev = []
 proc_macro = []
-
-[agents]
-enabled = []
 "#;
 
 #[test]
