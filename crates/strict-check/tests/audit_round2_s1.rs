@@ -350,7 +350,9 @@ fn r3_s1_fix_flag_dir_and_symlink_review_isolation() -> TestResult {
     {
         let before3 = strict_check::container::snapshot_review_entries(tmp.path());
         let link_target = tmp.path().join("review/001.json");
-        let _ = fs::remove_file(&link_target);
+        if link_target.exists() {
+            fs::remove_file(&link_target)?;
+        }
         std::os::unix::fs::symlink("/tmp", &link_target)?;
         if strict_check::container::enforce_review_isolation(tmp.path(), Role::SpecReviewer, &before3).is_none() {
             return Err("R3-S1-02 symlink dir in review/ must fail".into());

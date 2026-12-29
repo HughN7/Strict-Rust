@@ -414,45 +414,35 @@ fn unwrap_parens(mut expr: &Expr) -> &Expr {
 }
 
 pub(super) fn bolero_output_proves_execution(stdout: &[u8], stderr: &[u8]) -> bool {
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(stdout),
-        String::from_utf8_lossy(stderr)
-    );
-    let mut total_passed: usize = 0;
-    let mut total_ignored: usize = 0;
-    for line in combined.lines() {
-        let Some(rest) = line.trim().strip_prefix("test result: ok.") else {
-            continue;
-        };
-        let (passed, ignored) = parse_test_result_counts(rest);
-        total_passed = total_passed.saturating_add(passed);
-        total_ignored = total_ignored.saturating_add(ignored);
+    let combined = format!("{}\n{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr));
+    let (mut total_passed, mut total_ignored, mut total_fuzz_runs) = (0usize, 0usize, 0usize);
+    for trimmed in combined.lines().map(str::trim) {
+        if let Some(rest) = trimmed.strip_prefix("test result: ok.") {
+            let (passed, ignored) = parse_test_result_counts(rest);
+            total_passed = total_passed.saturating_add(passed);
+            total_ignored = total_ignored.saturating_add(ignored);
+        } else if let Some(runs) = parse_libfuzzer_done_runs(trimmed) {
+            total_fuzz_runs = total_fuzz_runs.saturating_add(runs);
+        }
     }
-    total_passed >= 1 && total_ignored == 0
+    (total_passed >= 1 || total_fuzz_runs >= 1) && total_ignored == 0
 }
 
 fn parse_test_result_counts(rest: &str) -> (usize, usize) {
-    let parts: Vec<&str> = rest
-        .split(|ch: char| ch.is_whitespace() || ch == ';' || ch == '.')
-        .filter(|tok| !tok.is_empty())
-        .collect();
-    let mut passed: usize = 0;
-    let mut ignored: usize = 0;
+    let parts: Vec<&str> = rest.split(|ch: char| ch.is_whitespace() || ch == ';' || ch == '.').filter(|tok| !tok.is_empty()).collect();
+    let (mut passed, mut ignored) = (0usize, 0usize);
     for pair in parts.windows(2) {
-        let (Some(num_str), Some(word)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
-        let Ok(val) = num_str.parse::<usize>() else {
-            continue;
-        };
-        if *word == "passed" {
-            passed = passed.saturating_add(val);
-        } else if *word == "ignored" {
-            ignored = ignored.saturating_add(val);
-        }
+        let (Some(num_str), Some(word)) = (pair.first(), pair.get(1)) else { continue };
+        let Ok(val) = num_str.parse::<usize>() else { continue };
+        if *word == "passed" { passed = passed.saturating_add(val); } else if *word == "ignored" { ignored = ignored.saturating_add(val); }
     }
     (passed, ignored)
+}
+
+fn parse_libfuzzer_done_runs(line: &str) -> Option<usize> {
+    let mut parts = line.strip_prefix("Done ")?.split_whitespace();
+    let count = parts.next()?.parse::<usize>().ok()?;
+    if parts.next()? == "runs" && parts.next()? == "in" { Some(count) } else { None }
 }
 
 pub(super) fn path_segments_string(path: &syn::Path) -> String {
@@ -563,5 +553,14 @@ mod tests {
         let canon_tests = fs::canonicalize(&tests_rs).unwrap_or(tests_rs);
         assert!(is_test_rs_path(&member, &canon_tests));
         assert!(!is_test_rs_path(&member, &lib_rs));
+    }
+
+    #[test]
+    fn bolero_output_proves_execution_accepts_libtest_and_libfuzzer() {
+        assert!(bolero_output_proves_execution(b"test result: ok. 1 passed; 0 failed; 0 ignored;\n", b""));
+        assert!(bolero_output_proves_execution(b"", b"Done 1000 runs in 0 second(s)\n"));
+        assert!(!bolero_output_proves_execution(b"", b"Done 0 runs in 0 second(s)\n"));
+        assert!(!bolero_output_proves_execution(b"test result: ok. 0 passed; 0 failed; 0 ignored;\n", b""));
+        assert!(!bolero_output_proves_execution(b"test result: ok. 1 passed; 0 failed; 1 ignored;\n", b""));
     }
 }

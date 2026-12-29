@@ -399,6 +399,8 @@ fn probe_cargo_bolero(root: &Path, env: &ScrubbedEnv) -> Result<bool, io::Error>
     Ok(out.status.success())
 }
 
+const BOLERO_TEST_FLAGS: &[&str] = &["bolero", "test", "--sanitizer", "NONE", "--runs", "1000"];
+
 fn run_bolero_harnesses(
     ctx: &mut BoleroRunCtx<'_>,
     explicit_targets: &[String],
@@ -412,14 +414,9 @@ fn run_bolero_harnesses(
     }
 
     for harness in discovered {
-        let args = [
-            "bolero",
-            "test",
-            "-p",
-            harness.pkg_name.as_str(),
-            harness.fn_name.as_str(),
-        ];
-        let label = format!("cargo bolero test -p {} {}", harness.pkg_name, harness.fn_name);
+        let mut args = BOLERO_TEST_FLAGS.to_vec();
+        args.extend(["-p", harness.pkg_name.as_str(), harness.fn_name.as_str()]);
+        let label = format!("cargo {} -p {} {}", BOLERO_TEST_FLAGS.join(" "), harness.pkg_name, harness.fn_name);
         run_single_bolero_cmd(ctx, &args, &label);
     }
 }
@@ -429,23 +426,19 @@ fn run_explicit_bolero_target(
     target: &str,
     discovered: &BTreeSet<DiscoveredHarness>,
 ) {
+    let mut args = BOLERO_TEST_FLAGS.to_vec();
     let pkg = discovered
         .iter()
         .find(|harness| harness_matches_target(harness, target))
         .map(|harness| harness.pkg_name.as_str());
-    if let Some(pkg_name) = pkg {
-        run_single_bolero_cmd(
-            ctx,
-            &["bolero", "test", "-p", pkg_name, target],
-            &format!("cargo bolero test -p {pkg_name} {target}"),
-        );
+    let label = if let Some(pkg_name) = pkg {
+        args.extend(["-p", pkg_name, target]);
+        format!("cargo {} -p {pkg_name} {target}", BOLERO_TEST_FLAGS.join(" "))
     } else {
-        run_single_bolero_cmd(
-            ctx,
-            &["bolero", "test", target],
-            &format!("cargo bolero test {target}"),
-        );
-    }
+        args.push(target);
+        format!("cargo {} {target}", BOLERO_TEST_FLAGS.join(" "))
+    };
+    run_single_bolero_cmd(ctx, &args, &label);
 }
 
 fn harness_matches_target(harness: &DiscoveredHarness, target: &str) -> bool {

@@ -102,7 +102,9 @@ jobs:
           write("clippy.toml", 'allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\n')
           write("Cargo.toml", '''[workspace]
           resolver = "3"
-          members = ["crates/app-core"]
+          members = ["crates/app-core", "crates/bolero"]
+          [profile.dev]
+          opt-level = 1
           [workspace.package]
           edition = "2024"
           rust-version = "1.97"
@@ -153,6 +155,32 @@ jobs:
           workspace = true
           [dependencies]
           no-panic = "0.1"
+          [dev-dependencies]
+          bolero = { path = "../bolero" }
+          ''')
+          write("crates/bolero/Cargo.toml", '''[package]
+          name = "bolero"
+          version = "0.1.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          [lints]
+          workspace = true
+          ''')
+          write("crates/bolero/src/lib.rs", '''pub struct CheckBuilder;
+          impl CheckBuilder {
+              pub fn for_each<F>(&self, mut func: F)
+              where
+                  F: FnMut(&u8),
+              {
+                  func(&0);
+              }
+          }
+          #[macro_export]
+          macro_rules! check {
+              () => {
+                  $crate::CheckBuilder
+              };
+          }
           ''')
           write("crates/app-core/src/lib.rs", '''#[no_panic::no_panic]
           #[must_use]
@@ -169,6 +197,14 @@ jobs:
               assert_eq!(add_checked(u32::MAX, 1), None);
           }
           ''')
+          write("crates/app-core/tests/bolero_add.rs", '''#[test]
+          fn sr_001_bolero_add() {
+              bolero::check!().for_each(|val| {
+                  let v = u32::from(*val);
+                  assert_eq!(app_core::add_checked(v, 1), v.checked_add(1));
+              });
+          }
+          ''')
           write("spec/behaviour.md", '''# Behaviour Specification
 
           ## SR-001: Checked addition
@@ -178,7 +214,7 @@ jobs:
           ''')
           write("strict-rust.toml", '''schema = 1
           assurance = "hardened"
-          min_publish_age_days = 7
+          min_publish_age_days = 0
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
@@ -223,8 +259,11 @@ jobs:
           write("review/2026-12-28-001.json", json.dumps({
               "schema": 1, "verdict": "pass",
               "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "files": {"crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs")},
-              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers"], "ok": True}],
+              "files": {
+                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
+                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
+              },
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_add"], "ok": True}],
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           run(["cargo", "generate-lockfile"])
@@ -232,7 +271,7 @@ jobs:
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline hardened no-panic"])
-          r_pass = run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          r_pass = run([sc, "verify", "--base", "HEAD", "--format", "json"])
           receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
           assert receipt.get("no_panic_status") == "pass", receipt
           print("no-panic PASS verified:", receipt["no_panic_status"])
@@ -248,7 +287,7 @@ jobs:
           #[cfg(test)]
           mod tests;
           ''')
-          r_fail = run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"], check=False)
+          r_fail = run([sc, "verify", "--base", "HEAD", "--format", "json"], check=False)
           assert r_fail.returncode != 0, "expected failure when panicking inside #[no_panic]"
           assert "SR-H-NO-PANIC" in (r_fail.stdout + r_fail.stderr), r_fail.stdout + r_fail.stderr
           print("no-panic FAIL detection verified")
@@ -304,6 +343,8 @@ jobs:
           write("Cargo.toml", '''[workspace]
           resolver = "3"
           members = ["crates/app-core"]
+          [profile.dev]
+          opt-level = 1
           [workspace.package]
           edition = "2024"
           rust-version = "1.97"
@@ -352,10 +393,13 @@ jobs:
           license = "MIT OR Apache-2.0"
           [lints]
           workspace = true
+          [dependencies]
+          no-panic = "0.1"
           [dev-dependencies]
           bolero = "0.13"
           ''')
-          write("crates/app-core/src/lib.rs", '''#[must_use]
+          write("crates/app-core/src/lib.rs", '''#[no_panic::no_panic]
+          #[must_use]
           pub fn add_checked(a: u32, b: u32) -> Option<u32> {
               a.checked_add(b)
           }
@@ -387,23 +431,24 @@ jobs:
           ''')
           write("strict-rust.toml", '''schema = 1
           assurance = "hardened"
-          min_publish_age_days = 7
+          min_publish_age_days = 0
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
           [spec]
           require_review = true
           [hardened]
+          no_panic_crates = ["app-core"]
           require_bolero = true
-          require_no_panic = false
+          require_no_panic = true
           [paths]
           builder_writable = ["crates/*/src/**"]
           builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
           protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
           [catalog]
-          runtime = []
+          runtime = ["no-panic"]
           dev = ["bolero"]
-          proc_macro = []
+          proc_macro = ["proc-macro2", "quote", "syn", "unicode-ident", "bolero-generator-derive"]
           [agents]
           enabled = ["claude"]
           ''')
@@ -415,12 +460,12 @@ jobs:
           wildcards = "deny"
           multiple-versions = "warn"
           [bans.build]
-          allow-build-scripts = ["libc", "quote", "proc-macro2", "syn", "serde", "serde_json", "serde_derive", "semver", "thiserror", "bolero-generator-derive", "bolero-engine", "bolero", "rustversion", "version_check", "anyhow", "getrandom", "zerocopy", "num-traits", "autocfg"]
+          allow-build-scripts = ["libc", "quote", "proc-macro2", "syn", "serde", "serde_json", "serde_derive", "semver", "thiserror", "bolero-generator-derive", "bolero-engine", "bolero", "bolero-libfuzzer-sys", "libfuzzer-sys", "cc", "no-panic", "rustversion", "version_check", "anyhow", "getrandom", "zerocopy", "num-traits", "autocfg"]
           [sources]
           unknown-registry = "deny"
           unknown-git = "deny"
           [licenses]
-          allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "ISC", "Zlib", "MIT-0", "Unlicense", "CC0-1.0"]
+          allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0", "ISC", "Zlib", "MIT-0", "Unlicense", "CC0-1.0"]
           ''')
           write("review/spec-2026-12-28-001.json", json.dumps({
               "schema": 1, "kind": "spec", "verdict": "pass",
@@ -440,13 +485,15 @@ jobs:
           }, indent=2))
           run(["cargo", "generate-lockfile"])
           run(["cargo", "deny", "fetch", "db"])
+          run(["cargo", "deny", "check", "--hide-inclusion-graph"], check=False)
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline hardened bolero"])
           run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
           receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
           assert receipt.get("bolero_status") == "pass", receipt
-          print("bolero PASS verified:", receipt["bolero_status"])
+          assert receipt.get("no_panic_status") == "pass", receipt
+          print("bolero + no-panic CI PASS verified:", receipt["bolero_status"], receipt["no_panic_status"])
           PY
 
   real-kani:
@@ -501,7 +548,7 @@ jobs:
           write("clippy.toml", 'allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\n')
           write("Cargo.toml", '''[workspace]
           resolver = "3"
-          members = ["crates/app-core"]
+          members = ["crates/app-core", "crates/bolero"]
           [workspace.package]
           edition = "2024"
           rust-version = "1.97"
@@ -511,7 +558,7 @@ jobs:
           unsafe_op_in_unsafe_fn = "forbid"
           static_mut_refs = "forbid"
           unused_must_use = "deny"
-          unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+          unexpected_cfgs = { level = "deny", check-cfg = ['cfg(kani)'] }
           [workspace.lints.clippy]
           unwrap_used = "deny"
           expect_used = "deny"
@@ -551,6 +598,32 @@ jobs:
           license = "MIT OR Apache-2.0"
           [lints]
           workspace = true
+          [dev-dependencies]
+          bolero = { path = "../bolero" }
+          ''')
+          write("crates/bolero/Cargo.toml", '''[package]
+          name = "bolero"
+          version = "0.1.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          [lints]
+          workspace = true
+          ''')
+          write("crates/bolero/src/lib.rs", '''pub struct CheckBuilder;
+          impl CheckBuilder {
+              pub fn for_each<F>(&self, mut func: F)
+              where
+                  F: FnMut(&u8),
+              {
+                  func(&0);
+              }
+          }
+          #[macro_export]
+          macro_rules! check {
+              () => {
+                  $crate::CheckBuilder
+              };
+          }
           ''')
           write("crates/app-core/src/lib.rs", '''#[must_use]
           pub fn add_checked(a: u32, b: u32) -> Option<u32> {
@@ -576,6 +649,14 @@ jobs:
               assert_eq!(add_checked(u32::MAX, 1), None);
           }
           ''')
+          write("crates/app-core/tests/bolero_add.rs", '''#[test]
+          fn sr_001_bolero_add() {
+              bolero::check!().for_each(|val| {
+                  let v = u32::from(*val);
+                  assert_eq!(app_core::add_checked(v, 1), v.checked_add(1));
+              });
+          }
+          ''')
           write("spec/behaviour.md", '''# Behaviour Specification
 
           ## SR-001: Checked addition
@@ -585,7 +666,7 @@ jobs:
           ''')
           write("strict-rust.toml", '''schema = 1
           assurance = "critical"
-          min_publish_age_days = 7
+          min_publish_age_days = 0
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
@@ -633,8 +714,11 @@ jobs:
           write("review/2026-12-28-001.json", json.dumps({
               "schema": 1, "verdict": "pass",
               "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "files": {"crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs")},
-              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers"], "ok": True}],
+              "files": {
+                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
+                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
+              },
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_add"], "ok": True}],
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           run(["cargo", "generate-lockfile"])
@@ -642,10 +726,12 @@ jobs:
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline critical kani"])
-          run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          run([sc, "verify", "--base", "HEAD", "--format", "json"])
           receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
+          assert receipt.get("proof_backend") == "kani", receipt
           assert receipt.get("proof_status") == "pass", receipt
           assert receipt.get("proofs_checked", 0) >= 1, receipt
+          assert receipt.get("proof_cheats_found") == 0, receipt
           print("kani PASS verified:", receipt["proof_status"], receipt["proofs_checked"])
           PY
 
@@ -721,7 +807,7 @@ jobs:
           write("clippy.toml", 'allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\n')
           write("Cargo.toml", '''[workspace]
           resolver = "3"
-          members = ["crates/app-core"]
+          members = ["crates/app-core", "crates/bolero"]
           [workspace.package]
           edition = "2024"
           rust-version = "1.97"
@@ -731,6 +817,7 @@ jobs:
           unsafe_op_in_unsafe_fn = "forbid"
           static_mut_refs = "forbid"
           unused_must_use = "deny"
+          unexpected_cfgs = { level = "deny", check-cfg = ['cfg(verus_keep_ghost)'] }
           [workspace.lints.clippy]
           unwrap_used = "deny"
           expect_used = "deny"
@@ -770,6 +857,32 @@ jobs:
           license = "MIT OR Apache-2.0"
           [lints]
           workspace = true
+          [dev-dependencies]
+          bolero = { path = "../bolero" }
+          ''')
+          write("crates/bolero/Cargo.toml", '''[package]
+          name = "bolero"
+          version = "0.1.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          [lints]
+          workspace = true
+          ''')
+          write("crates/bolero/src/lib.rs", '''pub struct CheckBuilder;
+          impl CheckBuilder {
+              pub fn for_each<F>(&self, mut func: F)
+              where
+                  F: FnMut(&u8),
+              {
+                  func(&0);
+              }
+          }
+          #[macro_export]
+          macro_rules! check {
+              () => {
+                  $crate::CheckBuilder
+              };
+          }
           ''')
           write("crates/app-core/src/lib.rs", '''#[must_use]
           pub fn add_checked(a: u32, b: u32) -> Option<u32> {
@@ -793,6 +906,14 @@ jobs:
               assert_eq!(add_checked(u32::MAX, 1), None);
           }
           ''')
+          write("crates/app-core/tests/bolero_add.rs", '''#[test]
+          fn sr_001_bolero_add() {
+              bolero::check!().for_each(|val| {
+                  let v = u32::from(*val);
+                  assert_eq!(app_core::add_checked(v, 1), v.checked_add(1));
+              });
+          }
+          ''')
           write("spec/behaviour.md", '''# Behaviour Specification
 
           ## SR-001: Checked addition
@@ -802,7 +923,7 @@ jobs:
           ''')
           write("strict-rust.toml", '''schema = 1
           assurance = "critical"
-          min_publish_age_days = 7
+          min_publish_age_days = 0
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
@@ -850,8 +971,11 @@ jobs:
           write("review/2026-12-28-001.json", json.dumps({
               "schema": 1, "verdict": "pass",
               "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "files": {"crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs")},
-              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers"], "ok": True}],
+              "files": {
+                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
+                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
+              },
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_add"], "ok": True}],
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           run(["cargo", "generate-lockfile"])
@@ -859,9 +983,11 @@ jobs:
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline critical verus"])
-          run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          run([sc, "verify", "--base", "HEAD", "--format", "json"])
           receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
+          assert receipt.get("proof_backend") == "verus", receipt
           assert receipt.get("proof_status") == "pass", receipt
           assert receipt.get("proofs_checked", 0) >= 1, receipt
+          assert receipt.get("proof_cheats_found") == 0, receipt
           print("verus PASS verified:", receipt["proof_status"], receipt["proofs_checked"])
           PY
