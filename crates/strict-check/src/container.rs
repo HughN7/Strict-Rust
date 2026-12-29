@@ -230,6 +230,7 @@ pub fn build_container_invocation(
         mounts.extend(build_member_role_mounts(&member_ctx));
     }
     collect_role_extra_mounts(root, role, &mut mounts);
+    dedupe_mounts_last_wins(&mut mounts);
 
     let root_str = canon_root.to_string_lossy().replace('\\', "/");
     let (program, mut args) = match engine {
@@ -457,6 +458,15 @@ fn render_bwrap_args(root_str: &str, mounts: &[MountSpec]) -> Vec<String> {
     args
 }
 
+fn dedupe_mounts_last_wins(mounts: &mut Vec<MountSpec>) {
+    let mut deduped: Vec<MountSpec> = Vec::with_capacity(mounts.len());
+    for mount in mounts.drain(..) {
+        deduped.retain(|existing| existing.host_rel != mount.host_rel);
+        deduped.push(mount);
+    }
+    *mounts = deduped;
+}
+
 fn mount_paths(root_str: &str, host_rel: &str) -> (String, String) {
     if host_rel == "." {
         (root_str.to_owned(), String::from("/workspace"))
@@ -557,5 +567,26 @@ mod tests {
                 .iter()
                 .any(|mount| mount.host_rel == "crates/app-core/src/sub/tests" && !mount.read_only)
         );
+    }
+
+    #[test]
+    fn all_roles_emit_unique_mount_points() {
+        let Ok(tmp) = TempDir::new() else {
+            return;
+        };
+        let root = tmp.path();
+        assert!(fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n").is_ok());
+        assert!(fs::create_dir_all(root.join("review")).is_ok());
+        assert!(fs::create_dir_all(root.join("spec")).is_ok());
+        assert!(fs::write(root.join("review/spec-001.json"), "{}").is_ok());
+        let cmd = vec![String::from("echo"), String::from("ok")];
+        for role in [Role::Builder, Role::Verifier, Role::Reviewer, Role::SpecAuthor, Role::SpecReviewer] {
+            let Ok(inv) = build_container_invocation(root, role, ContainerEngine::Docker, &cmd) else {
+                panic!("container invocation should succeed");
+            };
+            let unique: std::collections::BTreeSet<&str> =
+                inv.mounts.iter().map(|mount| mount.host_rel.as_str()).collect();
+            assert_eq!(unique.len(), inv.mounts.len(), "duplicate mount point for {role:?}: {:?}", inv.mounts);
+        }
     }
 }

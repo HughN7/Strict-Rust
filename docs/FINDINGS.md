@@ -389,3 +389,7 @@ The single confirmed Round 11 finding (0 Critical, 1 High) was remediated, added
 - **Windows host `docker info`:** Docker daemon is not running (`open //./pipe/docker_engine: The system cannot find the file specified`).
 - **WSL2 `Ubuntu` (`6.18.58.1-microsoft-standard-WSL2`):** Neither `bwrap`, `podman`, `rustc`, nor `cargo` is installed (only `/mnt/c/Program Files/Docker/Docker/resources/bin/docker`).
 - **Resolution:** Added `.github/workflows/external-tools.yml` with `real-container-r19`, `real-no-panic`, `real-bolero`, `real-kani`, and `real-verus` jobs on `ubuntu-latest` so live Linux container isolation (R19) and all four real external verification/hardening tools are verified in GitHub Actions.
+- **First CI Run Catches (`52419739874` / `52419739894`):**
+  - **Real Docker bug in `container.rs` (`real-container-r19`):** `builder mount isolation ok`, but `Role::Reviewer` failed with `docker: Error response from daemon: Duplicate mount point: /workspace/review` because `ROOT_RO_DIRS` mounted `review` `:ro` before `collect_role_extra_mounts` mounted `review` `:rw`. Fixed with `dedupe_mounts_last_wins` in `crates/strict-check/src/container.rs` (keeping last entry per `host_rel`, preserving child RO overlay order).
+  - **`cargo-deny 0.22.3` CLI:** `cargo deny fetch` takes `db`, not `advisories`.
+  - **Latest Verus release (`0.2026.12.27.fb52791`):** requires `rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu` in `RUSTUP_HOME`.

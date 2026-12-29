@@ -45,7 +45,7 @@ jobs:
 
       - name: Fetch cargo-deny advisory database (Linux)
         if: runner.os == 'Linux'
-        run: cargo deny --manifest-path template/Cargo.toml fetch advisories
+        run: cargo deny --manifest-path template/Cargo.toml fetch db
 
       - name: Clippy harness workspace
         run: cargo clippy --all-targets --all-features -- -D warnings

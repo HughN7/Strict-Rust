@@ -228,7 +228,7 @@ jobs:
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           run(["cargo", "generate-lockfile"])
-          run(["cargo", "deny", "fetch", "advisories"])
+          run(["cargo", "deny", "fetch", "db"])
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline hardened no-panic"])
@@ -439,7 +439,7 @@ jobs:
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           run(["cargo", "generate-lockfile"])
-          run(["cargo", "deny", "fetch", "advisories"])
+          run(["cargo", "deny", "fetch", "db"])
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline hardened bolero"])
@@ -638,7 +638,7 @@ jobs:
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           run(["cargo", "generate-lockfile"])
-          run(["cargo", "deny", "fetch", "advisories"])
+          run(["cargo", "deny", "fetch", "db"])
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline critical kani"])
@@ -679,6 +679,12 @@ jobs:
           VERUS_DIR="$(find /tmp/verus-extract -maxdepth 2 -type f -name verus -exec dirname {} \; | head -n 1)"
           chmod +x "$VERUS_DIR/verus"
           echo "$VERUS_DIR" >> "$GITHUB_PATH"
+          VERUS_OUT="$("$VERUS_DIR/verus" --version 2>&1 || true)"
+          echo "$VERUS_OUT"
+          VERUS_TC="$(echo "$VERUS_OUT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+-x86_64-unknown-linux-gnu' | head -n 1 || true)"
+          if [ -n "$VERUS_TC" ]; then
+            rustup toolchain install "$VERUS_TC"
+          fi
           "$VERUS_DIR/verus" --version
       - name: Build strict-check
         run: cargo build --release --bin strict-check
@@ -849,7 +855,7 @@ jobs:
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           run(["cargo", "generate-lockfile"])
-          run(["cargo", "deny", "fetch", "advisories"])
+          run(["cargo", "deny", "fetch", "db"])
           run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline critical verus"])
