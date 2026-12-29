@@ -7,7 +7,7 @@ use crate::config::{StrictRustConfig, discover_workspace_members, normalize_rel_
 use crate::env_scrub::ScrubbedEnv;
 use crate::nextest;
 use crate::output::{Finding, Severity};
-use crate::verify_git::{collect_touched_paths, read_file_at_base};
+use crate::verify_git::{collect_touched_paths, list_files_at_base, read_file_at_base};
 use crate::verify_mods::verify_test_modules;
 
 const HARDCODED_PROTECTED_FLOOR: &[&str] = &[
@@ -19,12 +19,29 @@ const HARDCODED_PROTECTED_FLOOR: &[&str] = &[
     "**/clippy.toml",
     "**/.clippy.toml",
     "deny.toml",
+    "rust-toolchain",
     "rust-toolchain.toml",
+    "**/rust-toolchain",
+    "**/rust-toolchain.toml",
+    "proptest-regressions/**",
+    "**/proptest-regressions/**",
     ".cargo/**",
     "**/.cargo/**",
     ".config/**",
     ".github/**",
     "spec/**",
+];
+
+const MEMBER_PROTECTED_SUFFIXES: &[&str] = &[
+    "Cargo.toml",
+    "build.rs",
+    "tests.rs",
+    "tests/**",
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "benches/**",
+    "examples/**",
+    "proptest-regressions/**",
 ];
 
 pub(crate) struct DiffVerifyState {
@@ -66,6 +83,7 @@ pub(crate) fn verify_diff_and_tests(
 fn check_protected_diff(req: &DiffCheckRequest<'_>, findings: &mut Vec<Finding>) -> usize {
     let mut patterns = collect_protected_patterns(req, findings);
     patterns.extend(collect_dynamic_member_protected_globs(req.root));
+    patterns.extend(collect_base_member_protected_globs(req));
     patterns.sort();
     patterns.dedup();
 
@@ -164,27 +182,41 @@ fn collect_dynamic_member_protected_globs(root: &Path) -> Vec<String> {
         } else {
             continue;
         };
-        for suffix in [
-            "Cargo.toml",
-            "build.rs",
-            "tests/**",
-            "src/**/tests.rs",
-            "src/**/tests/**",
-            "benches/**",
-            "examples/**",
-        ] {
+        for suffix in MEMBER_PROTECTED_SUFFIXES {
             out.push(format!("{prefix}{suffix}"));
         }
-        collect_custom_manifest_protected_paths(&member, &prefix, &mut out);
+        if let Ok(content) = fs::read_to_string(member.join("Cargo.toml")) {
+            collect_custom_manifest_protected_paths(&content, &prefix, &mut out);
+        }
     }
     out
 }
 
-fn collect_custom_manifest_protected_paths(member: &Path, prefix: &str, out: &mut Vec<String>) {
-    let Ok(content) = fs::read_to_string(member.join("Cargo.toml")) else {
-        return;
+fn collect_base_member_protected_globs(req: &DiffCheckRequest<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(base_files) = list_files_at_base(req.root, req.base, req.scrubbed) else {
+        return out;
     };
-    let Ok(value) = toml::from_str::<toml::Value>(&content) else {
+    for rel in base_files {
+        let Some(member_dir) = rel.strip_suffix("/Cargo.toml") else {
+            continue;
+        };
+        if member_dir.is_empty() || member_dir == "target" || member_dir.starts_with("target/") {
+            continue;
+        }
+        let prefix = format!("{member_dir}/");
+        for suffix in MEMBER_PROTECTED_SUFFIXES {
+            out.push(format!("{prefix}{suffix}"));
+        }
+        if let Ok(Some(content)) = read_file_at_base(req.root, req.base, &rel, req.scrubbed) {
+            collect_custom_manifest_protected_paths(&content, &prefix, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_custom_manifest_protected_paths(content: &str, prefix: &str, out: &mut Vec<String>) {
+    let Ok(value) = toml::from_str::<toml::Value>(content) else {
         return;
     };
     if let Some(build_path) = value

@@ -11,9 +11,10 @@ use crate::output::Finding;
 
 pub(crate) fn verify_test_modules(root: &Path, findings: &mut Vec<Finding>) {
     let member_src_roots = collect_member_src_roots(root);
-    let module_paths = collect_test_module_paths(root);
+    let module_paths = collect_test_module_paths(root, &member_src_roots);
     for rel_path in module_paths {
-        verify_parent_mod_for_tests(root, &rel_path, findings);
+        inspect_test_file_inner_cfg(root, &rel_path, findings);
+        verify_parent_mod_for_tests(root, &rel_path, &member_src_roots, findings);
         let Some(parent_dir) = strip_tests_suffix(&rel_path) else {
             continue;
         };
@@ -27,7 +28,7 @@ pub(crate) fn verify_test_modules(root: &Path, findings: &mut Vec<Finding>) {
                 parent_dir: parent,
                 child_mod,
                 orig_rel: &rel_path,
-                parent_is_src_root: is_crate_src_root(&member_src_roots, parent),
+                member_src_roots: &member_src_roots,
             };
             verify_single_ancestor_mod(&req, findings);
             cur_dir = parent;
@@ -46,15 +47,9 @@ fn collect_member_src_roots(root: &Path) -> BTreeSet<String> {
         } else if let Some(rel) = normalize_rel_path(root, &member) {
             roots.insert(format!("{rel}/src"));
         }
+        crate::verify_mods_roots::collect_custom_target_dirs(root, &member, &mut roots);
     }
     roots
-}
-
-fn is_crate_src_root(member_src_roots: &BTreeSet<String>, cur_dir: &str) -> bool {
-    if member_src_roots.is_empty() {
-        return eq_fs_path(cur_dir, "src");
-    }
-    member_src_roots.iter().any(|root| eq_fs_path(root, cur_dir))
 }
 
 pub(crate) fn glob_matches_prefix(rel: &str, glob: &str, strict_ancestor: bool) -> bool {
@@ -87,23 +82,24 @@ pub(crate) fn glob_matches_prefix(rel: &str, glob: &str, strict_ancestor: bool) 
     true
 }
 
-fn collect_test_module_paths(root: &Path) -> BTreeSet<String> {
+fn collect_test_module_paths(root: &Path, src_roots: &BTreeSet<String>) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
-    let Ok(members) = discover_workspace_members(root) else {
-        return paths;
-    };
-    for member in members {
-        collect_member_test_modules(root, &member, &mut paths);
+    for src_rel in src_roots {
+        let dir = root.join(src_rel);
+        if dir.is_dir() {
+            collect_dir_test_modules(root, &dir, src_roots, &mut paths);
+        }
     }
     paths
 }
 
-fn collect_member_test_modules(root: &Path, member: &Path, paths: &mut BTreeSet<String>) {
-    let src_dir = member.join("src");
-    if !src_dir.is_dir() {
-        return;
-    }
-    for entry_res in WalkDir::new(&src_dir).follow_links(false) {
+fn collect_dir_test_modules(
+    root: &Path,
+    src_dir: &Path,
+    src_roots: &BTreeSet<String>,
+    paths: &mut BTreeSet<String>,
+) {
+    for entry_res in WalkDir::new(src_dir).follow_links(false) {
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -113,30 +109,60 @@ fn collect_member_test_modules(root: &Path, member: &Path, paths: &mut BTreeSet<
         let Some(rel_path) = normalize_rel_path(root, entry.path()) else {
             continue;
         };
-        if is_src_test_module_path(&rel_path) {
+        if is_test_module_under_roots(&rel_path, src_roots) {
             paths.insert(rel_path);
         }
     }
 }
 
-fn is_src_test_module_path(rel_path: &str) -> bool {
+fn is_test_module_under_roots(rel_path: &str, src_roots: &BTreeSet<String>) -> bool {
     let cmp = if cfg!(any(windows, target_os = "macos")) {
         rel_path.to_ascii_lowercase()
     } else {
         rel_path.to_owned()
     };
-    (cmp.starts_with("src/") || cmp.contains("/src/"))
-        && (cmp.ends_with("/tests.rs")
-            || cmp.ends_with("/tests/mod.rs")
-            || cmp == "src/tests.rs"
-            || cmp == "src/tests/mod.rs")
+    if !cmp.ends_with("/tests.rs") && !cmp.ends_with("/tests/mod.rs") {
+        return false;
+    }
+    src_roots.iter().any(|root_rel| {
+        let prefix = if cfg!(any(windows, target_os = "macos")) {
+            format!("{}/", root_rel.to_ascii_lowercase())
+        } else {
+            format!("{root_rel}/")
+        };
+        cmp.starts_with(&prefix)
+    })
 }
 
-fn verify_parent_mod_for_tests(root: &Path, rel_path: &str, findings: &mut Vec<Finding>) {
+fn inspect_test_file_inner_cfg(root: &Path, rel_path: &str, findings: &mut Vec<Finding>) {
+    let Ok(src) = fs::read_to_string(root.join(rel_path)) else {
+        return;
+    };
+    let Ok(parsed) = syn::parse_file(&src) else {
+        return;
+    };
+    if has_inner_cfg_attr(&parsed.attrs) {
+        findings.push(
+            Finding::error(
+                "SR-T-NAMES",
+                format!("inner `#![cfg]` / `#![cfg_attr]` in `{rel_path}` can disable protected tests"),
+                "remove inner `#![cfg]` / `#![cfg_attr]` attributes from test module files",
+            )
+            .with_file(rel_path),
+        );
+    }
+}
+
+fn verify_parent_mod_for_tests(
+    root: &Path,
+    rel_path: &str,
+    member_src_roots: &BTreeSet<String>,
+    findings: &mut Vec<Finding>,
+) {
     let Some(parent_dir) = strip_tests_suffix(rel_path) else {
         return;
     };
-    let candidate_rels = resolve_parent_candidates(root, parent_dir);
+    let candidate_rels = resolve_parent_candidates(root, parent_dir, member_src_roots);
     let existing: Vec<String> = candidate_rels
         .into_iter()
         .filter(|rel| root.join(rel).is_file())
@@ -188,11 +214,11 @@ struct AncestorCheckReq<'a> {
     parent_dir: &'a str,
     child_mod: &'a str,
     orig_rel: &'a str,
-    parent_is_src_root: bool,
+    member_src_roots: &'a BTreeSet<String>,
 }
 
 fn verify_single_ancestor_mod(req: &AncestorCheckReq<'_>, findings: &mut Vec<Finding>) {
-    let candidates = resolve_parent_candidates(req.root, req.parent_dir);
+    let candidates = resolve_parent_candidates(req.root, req.parent_dir, req.member_src_roots);
     let existing: Vec<String> = candidates
         .into_iter()
         .filter(|rel| req.root.join(rel).is_file())
@@ -201,7 +227,7 @@ fn verify_single_ancestor_mod(req: &AncestorCheckReq<'_>, findings: &mut Vec<Fin
         findings.push(Finding::error("SR-T-NAMES", format!("ancestor module for `{}` is missing in `{}`", req.orig_rel, req.parent_dir), "restore the ancestor module declaration leading to the test module").with_file(req.orig_rel));
         return;
     }
-    let allow_exact_cfg_test = eq_fs_path(req.child_mod, "tests") && req.parent_is_src_root;
+    let allow_exact_cfg_test = eq_fs_path(req.child_mod, "tests");
     let mut found_external = false;
     for parent_rel in &existing {
         let inspect_req = ModInspectReq {
@@ -229,20 +255,35 @@ struct ManifestEntryReq<'a> {
     manifest: &'a toml::Value,
 }
 
-fn resolve_parent_candidates(root: &Path, parent_dir: &str) -> Vec<String> {
-    let is_src_root = eq_fs_path(parent_dir, "src")
-        || parent_dir.len() >= 4
-            && eq_fs_path(
-                parent_dir.get(parent_dir.len().saturating_sub(4)..).unwrap_or(""),
-                "/src",
-            );
-    if !is_src_root {
-        return vec![format!("{parent_dir}/mod.rs"), format!("{parent_dir}.rs")];
+fn resolve_parent_candidates(
+    root: &Path,
+    parent_dir: &str,
+    member_src_roots: &BTreeSet<String>,
+) -> Vec<String> {
+    if !is_crate_src_root(member_src_roots, parent_dir) {
+        let mut cands = vec![format!("{parent_dir}/mod.rs"), format!("{parent_dir}.rs")];
+        if parent_dir.contains("/src/bin/") || parent_dir.starts_with("src/bin/") {
+            cands.push(format!("{parent_dir}/main.rs"));
+        }
+        return cands;
     }
-    let member_dir = parent_dir
-        .strip_suffix("/src")
-        .or_else(|| parent_dir.strip_suffix("/SRC"))
-        .map_or_else(|| root.to_path_buf(), |rel| root.join(rel));
+    let member_dir = if eq_fs_path(parent_dir, "src") {
+        root.to_path_buf()
+    } else if parent_dir.len() >= 4
+        && eq_fs_path(
+            parent_dir
+                .get(parent_dir.len().saturating_sub(4)..)
+                .unwrap_or(""),
+            "/src",
+        )
+    {
+        let prefix = parent_dir
+            .get(..parent_dir.len().saturating_sub(4))
+            .unwrap_or("");
+        root.join(prefix)
+    } else {
+        root.join(parent_dir).parent().map_or_else(|| root.to_path_buf(), Path::to_path_buf)
+    };
     let mut cands = Vec::new();
     if let Ok(content) = fs::read_to_string(member_dir.join("Cargo.toml"))
         && let Ok(manifest) = toml::from_str::<toml::Value>(&content)
@@ -256,8 +297,12 @@ fn resolve_parent_candidates(root: &Path, parent_dir: &str) -> Vec<String> {
         collect_manifest_entry_candidates(&req, &mut cands);
     }
     if cands.is_empty() {
-        cands.push(format!("{parent_dir}/lib.rs"));
-        cands.push(format!("{parent_dir}/main.rs"));
+        let lib_rel = format!("{parent_dir}/lib.rs");
+        if root.join(&lib_rel).is_file() {
+            cands.push(lib_rel);
+        } else {
+            cands.push(format!("{parent_dir}/main.rs"));
+        }
     }
     cands
 }
@@ -270,10 +315,13 @@ fn collect_manifest_entry_candidates(req: &ManifestEntryReq<'_>, out: &mut Vec<S
         .and_then(toml::Value::as_str)
     {
         push_member_rel(req.root, req.member_dir, lib_path, out);
-    } else if req.root.join(format!("{}/lib.rs", req.parent_dir)).is_file() {
-        out.push(format!("{}/lib.rs", req.parent_dir));
+        return;
     }
-
+    let lib_rel = format!("{}/lib.rs", req.parent_dir);
+    if req.root.join(&lib_rel).is_file() {
+        out.push(lib_rel);
+        return;
+    }
     if let Some(bins) = req.manifest.get("bin").and_then(toml::Value::as_array) {
         let bin_paths: Vec<&str> = bins
             .iter()
@@ -412,10 +460,19 @@ fn macro_declares_mod(root_tokens: &TokenStream, target_mod: &str) -> bool {
 }
 
 fn has_only_exact_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    if attrs.len() != 1 {
+    let non_doc: Vec<&syn::Attribute> = attrs
+        .iter()
+        .filter(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_none_or(|seg| strip_raw_ident(&seg.ident) != "doc")
+        })
+        .collect();
+    if non_doc.len() != 1 {
         return false;
     }
-    let Some(attr) = attrs.first() else {
+    let Some(attr) = non_doc.first() else {
         return false;
     };
     let syn::Meta::List(list) = &attr.meta else {
@@ -434,6 +491,13 @@ fn has_only_exact_cfg_test(attrs: &[syn::Attribute]) -> bool {
 fn strip_raw_ident(ident: &proc_macro2::Ident) -> String {
     let raw = ident.to_string();
     raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+}
+
+fn is_crate_src_root(member_src_roots: &BTreeSet<String>, cur_dir: &str) -> bool {
+    if member_src_roots.is_empty() {
+        return eq_fs_path(cur_dir, "src");
+    }
+    member_src_roots.iter().any(|root| eq_fs_path(root, cur_dir))
 }
 
 fn eq_fs_path(left: &str, right: &str) -> bool {

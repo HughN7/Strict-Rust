@@ -18,11 +18,13 @@ pub mod receipt;
 pub mod scanner;
 mod sparse_index;
 pub mod spec_lint;
+mod spec_md;
 mod spec_vague;
 pub mod verify;
 mod verify_diff;
 mod verify_git;
 mod verify_mods;
+mod verify_mods_roots;
 mod waiver;
 
 use std::env;

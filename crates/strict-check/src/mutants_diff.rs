@@ -44,10 +44,15 @@ pub(crate) fn diff_has_code_lines(diff: &str) -> bool {
             return false;
         };
         let trimmed = content.trim();
-        !trimmed.is_empty()
-            && !trimmed.starts_with("//")
-            && !trimmed.starts_with("/*")
-            && !trimmed.starts_with('*')
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed == "*" || trimmed.starts_with("* ") {
+            return false;
+        }
+        if trimmed.starts_with("/*") {
+            return trimmed
+                .split_once("*/")
+                .is_some_and(|(_, rest)| !rest.trim().is_empty());
+        }
+        true
     })
 }
 
@@ -55,6 +60,7 @@ fn run_git_src_diff(root: &Path, env: &ScrubbedEnv, rev: &str) -> Result<String,
     let pathspecs = build_member_src_pathspecs(root);
     let mut args = vec![
         String::from("diff"),
+        String::from("--relative"),
         String::from("--no-ext-diff"),
         String::from("--no-color"),
         rev.to_owned(),
@@ -152,10 +158,7 @@ fn collect_untracked_rs_in_dir(member_dir: &Path, src_dir: &Path, ctx: &mut Untr
     let walker = WalkDir::new(src_dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        });
+        .filter_entry(|entry| !crate::config::is_pruned_build_dir(ctx.root, entry.path()));
     for entry in walker.filter_map(Result::ok) {
         if !entry.file_type().is_file() {
             continue;

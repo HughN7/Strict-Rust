@@ -139,7 +139,10 @@ pub(super) fn collect_macro_include_target(
     cfg_blocked: bool,
     out: &mut Vec<super::IncludedTarget>,
 ) {
-    let Some(last) = mac.path.segments.last().map(|seg| seg.ident.to_string()) else {
+    let Some(last) = mac.path.segments.last().map(|seg| {
+        let raw = seg.ident.to_string();
+        raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+    }) else {
         return;
     };
     if last == "include"

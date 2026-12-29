@@ -293,6 +293,7 @@ impl<'a, 'ast> FnBodyChecker<'a, 'ast> {
             in_kani: self.in_kani,
             scope,
             is_macro_def: false,
+            helpers: Some(self.helpers),
             findings: self.findings,
         };
         scan_macro_stream(&mut mac_ctx, tokens);

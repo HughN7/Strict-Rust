@@ -62,9 +62,56 @@ pub(crate) fn collect_touched_paths(
         if is_ignored_noise_path(&rel) {
             continue;
         }
-        paths.insert(rel);
+        if rel.ends_with('/') {
+            expand_ignored_dir(root, &rel, &mut paths);
+        } else {
+            paths.insert(rel);
+        }
     }
     Ok(paths)
+}
+
+fn expand_ignored_dir(root: &Path, rel_dir: &str, out: &mut BTreeSet<String>) {
+    let dir_path = root.join(rel_dir.trim_end_matches('/'));
+    if !dir_path.is_dir() {
+        out.insert(rel_dir.to_owned());
+        return;
+    }
+    let walker = walkdir::WalkDir::new(&dir_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !crate::config::is_pruned_build_dir(root, entry.path()));
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+            continue;
+        }
+        if let Some(rel) = crate::config::normalize_rel_path(root, entry.path())
+            && !is_ignored_noise_path(&rel)
+        {
+            out.insert(rel);
+        }
+    }
+}
+
+pub(crate) fn list_files_at_base(
+    root: &Path,
+    base: &str,
+    env: &ScrubbedEnv,
+) -> Result<Vec<String>, String> {
+    let merge_base = resolve_merge_base(root, base, env)?;
+    let prefix = resolve_repo_prefix(root, env)?;
+    let stdout = run_git_stdout_result(
+        root,
+        env,
+        &["ls-tree", "-r", "--full-tree", "-z", "--name-only", &merge_base],
+    )?;
+    let mut out = Vec::new();
+    for raw in stdout.split('\0').filter(|entry| !entry.is_empty()) {
+        if let Some(rel) = strip_repo_prefix(raw, &prefix) {
+            out.push(rel);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn read_file_at_base(

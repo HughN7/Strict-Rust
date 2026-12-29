@@ -104,7 +104,20 @@ fn write_added_dependency(spec: &DepWriteSpec<'_>, findings: &mut Vec<Finding>) 
     } else {
         "[dependencies]"
     };
-    let updated = insert_dependency_line(&content, section, spec.crate_name, spec.selected_version);
+    let updated = match insert_dependency_line(&content, section, spec.crate_name, spec.selected_version) {
+        Ok(text) => text,
+        Err(msg) => {
+            findings.push(
+                Finding::error(
+                    "SR-D-CATALOG",
+                    msg,
+                    "update the existing dependency entry instead of duplicating it",
+                )
+                .with_file(spec.rel_manifest),
+            );
+            return;
+        }
+    };
     if let Err(err) = fs::write(spec.target_manifest, updated) {
         findings.push(
             Finding::error(
@@ -201,15 +214,18 @@ fn parse_stable_semver(vers: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn insert_dependency_line(content: &str, section: &str, crate_name: &str, version: &str) -> String {
+fn insert_dependency_line(
+    content: &str,
+    section: &str,
+    crate_name: &str,
+    version: &str,
+) -> Result<String, String> {
     let entry = format!("{crate_name} = \"={version}\"");
     let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
-    if let Some(idx) = lines.iter().position(|line| line.trim() == section) {
-        lines.insert(idx.saturating_add(1), entry);
-        let mut out = lines.join("\n");
-        out.push('\n');
-        out
-    } else {
+    let Some(idx) = lines.iter().position(|line| {
+        let bare = line.split('#').next().unwrap_or("").trim();
+        bare == section
+    }) else {
         let mut out = content.to_owned();
         if !out.ends_with('\n') {
             out.push('\n');
@@ -219,8 +235,30 @@ fn insert_dependency_line(content: &str, section: &str, crate_name: &str, versio
         out.push('\n');
         out.push_str(&entry);
         out.push('\n');
-        out
+        return Ok(out);
+    };
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(idx.saturating_add(1))
+        .find(|(_, line)| line.trim().starts_with('['))
+        .map_or(lines.len(), |(pos, _)| pos);
+    let already_present = lines
+        .get(idx.saturating_add(1)..end)
+        .unwrap_or(&[])
+        .iter()
+        .any(|line| {
+            let bare = line.split('#').next().unwrap_or("").trim();
+            bare.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == crate_name)
+        });
+    if already_present {
+        return Err(format!("dependency `{crate_name}` already exists in {section}"));
     }
+    lines.insert(idx.saturating_add(1), entry);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -236,9 +274,11 @@ mod tests {
 
     #[test]
     fn inserts_into_existing_or_new_section() {
-        let base = "[package]\nname = \"a\"\n\n[dependencies]\nthiserror = \"=2.0.21\"\n";
+        let base = "[package]\nname = \"a\"\n\n[dependencies] # runtime\nthiserror = \"=2.0.21\"\n";
         let updated = insert_dependency_line(base, "[dependencies]", "serde", "1.0.228");
-        assert!(updated.contains("serde = \"=1.0.228\""));
+        assert!(updated.is_ok_and(|text| text.contains("[dependencies] # runtime\nserde = \"=1.0.228\"")));
+        let dup = insert_dependency_line(base, "[dependencies]", "thiserror", "2.0.21");
+        assert!(dup.is_err());
 
         let added_sec = insert_dependency_line(
             "[package]\nname = \"a\"\n",
@@ -246,6 +286,6 @@ mod tests {
             "proptest",
             "1.12.0",
         );
-        assert!(added_sec.contains("[dev-dependencies]\nproptest = \"=1.12.0\""));
+        assert!(added_sec.is_ok_and(|text| text.contains("[dev-dependencies]\nproptest = \"=1.12.0\"")));
     }
 }

@@ -207,6 +207,7 @@ fn invoke_cargo_mutants(
     cmd.current_dir(req.root).args([
         "mutants", "--workspace", "--all-features", "--no-config", "--in-diff", "target/strict-rust/sr.diff",
         "--test-tool", "nextest", "--timeout", "60", "--no-shuffle", "-o", "target/strict-rust",
+        "--", "--ignore-default-filter",
     ]);
     req.env.apply_to_command(&mut cmd);
 
@@ -390,12 +391,27 @@ fn is_specific_exclude_pattern(raw: &str) -> bool {
     if trimmed.len() < 8 {
         return false;
     }
-    let Some((left, right)) = trimmed.split_once(':') else {
+    let Some((left, right)) = trimmed.split_once(": ") else {
         return false;
     };
     let lhs = left.trim();
     let rhs = right.trim();
-    lhs.len() >= 3 && rhs.len() >= 3
+    if lhs.starts_with('.') || rhs.len() < 4 {
+        return false;
+    }
+    if let Some(stem) = lhs.strip_suffix(".rs") {
+        if stem.len() < 2 {
+            return false;
+        }
+        return if rhs.starts_with("in ") {
+            rhs.split_once(": ").is_some_and(|(fn_part, repl)| {
+                fn_part.trim().len() >= 5 && repl.trim().len() >= 2
+            })
+        } else {
+            true
+        };
+    }
+    lhs.starts_with("in ") && lhs.len() >= 5
 }
 
 fn check_mutation_score(killed: usize, denom: usize, soft_floor: f64, findings: &mut Vec<Finding>) {
@@ -429,7 +445,18 @@ mod tests {
     #[test]
     fn approved_equivalent_rejects_empty_and_broad_patterns() {
         assert!(!is_approved_equivalent("crates/a/src/lib.rs: in foo: 1", &[String::new()]));
-        for broad in ["0", "return", "true", ": true", "Some(", "in a", "Ok(())"] {
+        for broad in [
+            "0",
+            "return",
+            "true",
+            ": true",
+            "Some(",
+            "in a",
+            "Ok(())",
+            "Default::default()",
+            ".rs: in a",
+            "crates/a/src/lib.rs: in foo",
+        ] {
             assert!(
                 !is_approved_equivalent("crates/a/src/lib.rs: in alpha: Some(true)", &[String::from(broad)]),
                 "expected `{broad}` to be rejected"

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::ensure_no_symlink_components;
-use crate::output::Finding;
+use crate::spec_md::{FenceState, HtmlCommentState, strip_up_to_three_spaces};
 use crate::spec_vague::{check_vague_terms, check_vague_terms_joined, lint_extra_spec_markdown};
 
 #[derive(Debug, Clone)]
@@ -67,71 +67,7 @@ struct SpecParseState {
     findings: Vec<Finding>,
 }
 
-#[derive(Default)]
-pub(crate) struct FenceState {
-    active: Option<(char, usize)>,
-}
-
-impl FenceState {
-    pub(crate) fn advance(&mut self, raw_line: &str) -> bool {
-        let stripped = strip_up_to_three_spaces(raw_line);
-        if let Some((open_char, open_len)) = self.active {
-            if let Some((run_char, run_len, rest)) = parse_fence_run(stripped)
-                && run_char == open_char
-                && run_len >= open_len
-                && rest.trim().is_empty()
-            {
-                self.active = None;
-            }
-            return true;
-        }
-        if let Some((fence_char, fence_len, rest)) = parse_fence_run(stripped)
-            && (fence_char != '`' || !rest.contains('`'))
-        {
-            self.active = Some((fence_char, fence_len));
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.active.is_some()
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct HtmlCommentState {
-    in_comment: bool,
-}
-
-impl HtmlCommentState {
-    pub(crate) fn strip_line(&mut self, line: &str) -> String {
-        let mut out = String::new();
-        let mut rest = line;
-        while !rest.is_empty() {
-            if self.in_comment {
-                let Some(end_idx) = rest.find("-->") else {
-                    return out;
-                };
-                self.in_comment = false;
-                rest = rest.get(end_idx.saturating_add(3)..).unwrap_or("");
-                continue;
-            }
-            let Some(start_idx) = rest.find("<!--") else {
-                out.push_str(rest);
-                return out;
-            };
-            out.push_str(rest.get(..start_idx).unwrap_or(""));
-            self.in_comment = true;
-            rest = rest.get(start_idx.saturating_add(4)..).unwrap_or("");
-        }
-        out
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.in_comment
-    }
-}
+use crate::output::Finding;
 
 #[must_use]
 pub fn lint_spec_file(root: &Path) -> SpecLintResult {
@@ -184,12 +120,19 @@ pub fn lint_spec_content(content: &str) -> SpecLintResult {
 
     for (line_idx, raw_line) in content.lines().enumerate() {
         let line_num = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
-        if fence.advance(raw_line) {
+        if fence.is_open() {
+            let _ = fence.advance(raw_line);
+            continue;
+        }
+        if !comments.is_open() && fence.advance(raw_line) {
             continue;
         }
         let clean_line = comments.strip_line(raw_line);
-        let trimmed_start = strip_up_to_three_spaces(&clean_line).trim_start_matches('\t');
-        if trimmed_start.starts_with("## ") || trimmed_start.trim_end() == "##" {
+        let trimmed_start = strip_up_to_three_spaces(&clean_line);
+        if trimmed_start.starts_with("## ")
+            || trimmed_start.starts_with("##\t")
+            || trimmed_start.trim_end() == "##"
+        {
             handle_h2_heading(trimmed_start, line_num, &mut state);
             continue;
         }
@@ -284,7 +227,9 @@ fn handle_h2_heading(raw_line: &str, line_num: u32, state: &mut SpecParseState) 
 }
 
 fn parse_scenario_heading(raw_line: &str) -> Option<(String, u128)> {
-    let rest = raw_line.strip_prefix("## ")?;
+    let rest = raw_line
+        .strip_prefix("## ")
+        .or_else(|| raw_line.strip_prefix("##\t"))?;
     let after_sr = rest.strip_prefix("SR-")?;
     let (digits, after_colon) = after_sr.split_once(':')?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -483,33 +428,6 @@ fn finalize_scenario_block(block: &ScenarioBlock, findings: &mut Vec<Finding>) {
             .with_span(Some(block.heading_line), None),
         );
     }
-}
-
-fn strip_up_to_three_spaces(raw_line: &str) -> &str {
-    let mut spaces: usize = 0;
-    let mut byte_offset: usize = 0;
-    for ch in raw_line.chars() {
-        if ch == ' ' && spaces < 3 {
-            spaces = spaces.saturating_add(1);
-            byte_offset = byte_offset.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-    raw_line.get(byte_offset..).unwrap_or(raw_line)
-}
-
-fn parse_fence_run(line: &str) -> Option<(char, usize, &str)> {
-    let first = line.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let run_len = line.chars().take_while(|ch| *ch == first).count();
-    if run_len < 3 {
-        return None;
-    }
-    let rest = line.get(run_len..).unwrap_or("");
-    Some((first, run_len, rest))
 }
 
 #[cfg(test)]

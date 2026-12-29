@@ -2,6 +2,7 @@ mod attrs;
 pub(crate) mod macros;
 mod targets;
 mod tests_guard;
+mod use_guard;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
@@ -18,6 +19,7 @@ use crate::output::Finding;
 struct ScanQueueItem {
     path: PathBuf,
     member_dir: PathBuf,
+    member_rel_path: String,
     is_in_src: bool,
 }
 
@@ -84,13 +86,14 @@ pub fn scan_workspace(root: &Path, waivers: &[Waiver], today_ymd: &str) -> Vec<F
             ctx.queue.push_back(ScanQueueItem {
                 path,
                 member_dir,
+                member_rel_path: member_rel,
                 is_in_src,
             });
         }
     }
 
     while let Some(item) = ctx.queue.pop_front() {
-        let included = scan_single_rs_file(&mut ctx, &item.path, item.is_in_src);
+        let included = scan_single_rs_file(&mut ctx, &item);
         queue_included_files(&mut ctx, &item, included);
     }
 
@@ -113,10 +116,7 @@ fn collect_initial_rs_files(
         let walker = WalkDir::new(member)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                name != ".git" && name != "target"
-            });
+            .filter_entry(|entry| !crate::config::is_pruned_build_dir(ctx.root, entry.path()));
 
         for entry_result in walker {
             inspect_member_entry(ctx, member, entry_result, &mut initial_files);
@@ -166,10 +166,10 @@ fn inspect_member_entry(
     }
 }
 
-fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, path: &Path, is_in_src: bool) -> Vec<IncludedRef> {
-    let rel = display_rel_path(ctx.root, &ctx.canonical_root, path);
+fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, item: &ScanQueueItem) -> Vec<IncludedRef> {
+    let rel = display_rel_path(ctx.root, &ctx.canonical_root, &item.path);
 
-    let source = match fs::read_to_string(path) {
+    let source = match fs::read_to_string(&item.path) {
         Ok(text) => text,
         Err(err) => {
             ctx.findings.push(
@@ -203,7 +203,9 @@ fn scan_single_rs_file(ctx: &mut ScanCtx<'_>, path: &Path, is_in_src: bool) -> V
 
     let mut visitor = FileScanner {
         rel_path: rel,
-        is_in_src,
+        member_rel_path: item.member_rel_path.clone(),
+        is_in_src: item.is_in_src,
+        in_external_mod_attr: false,
         waivers: ctx.waivers,
         today_ymd: ctx.today_ymd,
         findings: &mut ctx.findings,
@@ -261,9 +263,11 @@ fn queue_included_files(
         }
         attrs::check_non_src_include(ctx, item, &source_rel, span, &canon);
         if ctx.visited.insert((canon.clone(), item.is_in_src)) {
+            let child_member_rel = display_rel_path(&item.member_dir, &canon_member, &canon);
             ctx.queue.push_back(ScanQueueItem {
                 path: canon,
                 member_dir: item.member_dir.clone(),
+                member_rel_path: child_member_rel,
                 is_in_src: item.is_in_src,
             });
         }
@@ -315,7 +319,9 @@ fn path_inside_root(canonical_root: &Path, candidate: &Path) -> bool {
 
 pub(super) struct FileScanner<'a> {
     pub rel_path: String,
+    pub member_rel_path: String,
     pub is_in_src: bool,
+    pub in_external_mod_attr: bool,
     pub waivers: &'a [Waiver],
     pub today_ymd: &'a str,
     pub findings: &'a mut Vec<Finding>,
@@ -330,15 +336,29 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
         visit::visit_attribute(self, node);
     }
 
-    fn visit_item(&mut self, node: &'ast syn::Item) {
-        if self.is_in_src && !tests_guard::is_protected_test_file(&self.rel_path) {
-            tests_guard::check_disallowed_cfg_test_item(self, node);
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        let orig = ident_name(&node.ident);
+        if self.is_in_src && matches!(orig.as_str(), "mutants" | "cargo_mutants") {
+            self.emit(
+                "SR-S-MUTANTS-SKIP",
+                node.ident.span(),
+                "`extern crate mutants` is forbidden in src/",
+                "remove the extern crate mutants declaration",
+            );
         }
-        visit::visit_item(self, node);
+        visit::visit_item_extern_crate(self, node);
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         let is_inline = node.content.is_some();
+        let has_path_attr = node
+            .attrs
+            .iter()
+            .any(|attr| last_segment_name(attr.path()).as_deref() == Some("path"));
+        let is_plain_ext_tests =
+            !is_inline && ident_name(&node.ident) == "tests" && !has_path_attr;
+        let prev_ext = self.in_external_mod_attr;
+        self.in_external_mod_attr = !is_inline;
         for attr in &node.attrs {
             let is_plain_inline_path = is_inline
                 && matches!(
@@ -347,12 +367,13 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
                         if path_to_string(&nv.path) == "path"
                             && matches!(&nv.value, syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_)))
                 );
-            if is_plain_inline_path {
+            if is_plain_inline_path || (is_plain_ext_tests && tests_guard::is_exact_cfg_test_attr(attr)) {
                 continue;
             }
             let is_inner = matches!(attr.style, syn::AttrStyle::Inner(_));
             attrs::check_meta_tree(self, attr.meta.clone(), is_inner);
         }
+        self.in_external_mod_attr = prev_ext;
         if let Some((_, items)) = &node.content {
             let pushed_dir = attrs::resolve_inline_mod_dir(self, node);
             self.mod_dir_stack.push(pushed_dir);
@@ -374,7 +395,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        macros::check_forbidden_use_alias(self, &node.tree);
+        use_guard::check_forbidden_use_alias(self, &node.tree);
         visit::visit_item_use(self, node);
     }
 
@@ -384,44 +405,32 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if let Some(tok) = node.sig.unsafety {
-            self.emit("SR-S-UNSAFE", tok.span, "unsafe fn is forbidden", "remove `unsafe` from the function signature");
-        }
+        self.emit_if_unsafe(node.sig.unsafety, "unsafe fn is forbidden", "remove `unsafe` from the function signature");
         visit::visit_item_fn(self, node);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if let Some(tok) = node.sig.unsafety {
-            self.emit("SR-S-UNSAFE", tok.span, "unsafe method is forbidden", "remove `unsafe` from the method signature");
-        }
+        self.emit_if_unsafe(node.sig.unsafety, "unsafe method is forbidden", "remove `unsafe` from the method signature");
         visit::visit_impl_item_fn(self, node);
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
-        if let Some(tok) = node.sig.unsafety {
-            self.emit("SR-S-UNSAFE", tok.span, "unsafe trait method is forbidden", "remove `unsafe` from the trait method signature");
-        }
+        self.emit_if_unsafe(node.sig.unsafety, "unsafe trait method is forbidden", "remove `unsafe` from the trait method signature");
         visit::visit_trait_item_fn(self, node);
     }
 
     fn visit_type_bare_fn(&mut self, node: &'ast syn::TypeBareFn) {
-        if let Some(tok) = node.unsafety {
-            self.emit("SR-S-UNSAFE", tok.span, "unsafe fn pointer type is forbidden", "use a safe function pointer type instead");
-        }
+        self.emit_if_unsafe(node.unsafety, "unsafe fn pointer type is forbidden", "use a safe function pointer type instead");
         visit::visit_type_bare_fn(self, node);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if let Some(tok) = node.unsafety {
-            self.emit("SR-S-UNSAFE", tok.span, "unsafe impl is forbidden", "remove `unsafe impl`; workspace source must be safe Rust");
-        }
+        self.emit_if_unsafe(node.unsafety, "unsafe impl is forbidden", "remove `unsafe impl`; workspace source must be safe Rust");
         visit::visit_item_impl(self, node);
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        if let Some(tok) = node.unsafety {
-            self.emit("SR-S-UNSAFE", tok.span, "unsafe trait is forbidden", "remove `unsafe trait`; workspace source must be safe Rust");
-        }
+        self.emit_if_unsafe(node.unsafety, "unsafe trait is forbidden", "remove `unsafe trait`; workspace source must be safe Rust");
         visit::visit_item_trait(self, node);
     }
 
@@ -484,6 +493,12 @@ impl FileScanner<'_> {
         path
     }
 
+    pub(super) fn emit_if_unsafe(&mut self, tok: Option<syn::token::Unsafe>, msg: &str, hint: &str) {
+        if let Some(unsafe_tok) = tok {
+            self.emit("SR-S-UNSAFE", unsafe_tok.span, msg, hint);
+        }
+    }
+
     pub(super) fn emit(
         &mut self,
         rule: &str,
@@ -534,7 +549,11 @@ mod tests {
         let is_in_src = rel_path.starts_with("src/") || rel_path.contains("/src/");
         let mut scanner = FileScanner {
             rel_path: rel_path.to_owned(),
+            member_rel_path: rel_path
+                .split_once("/src/")
+                .map_or_else(|| rel_path.to_owned(), |(_, rest)| format!("src/{rest}")),
             is_in_src,
+            in_external_mod_attr: false,
             waivers,
             today_ymd: today,
             findings: &mut findings,

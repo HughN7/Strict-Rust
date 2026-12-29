@@ -1,8 +1,12 @@
 mod bolero;
 mod bolero_ast;
+mod bolero_checks;
+mod const_eval;
 mod no_panic;
 mod no_panic_ast;
 mod profiles;
+
+pub(super) use const_eval::{eval_small_int, is_const_false_cond, is_zero_duration_expr, is_zero_int_expr};
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -10,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::TokenTree;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, Lit};
+use syn::Attribute;
 
 use crate::config::{StrictRustConfig, discover_workspace_members, normalize_rel_path};
 use crate::env_scrub::ScrubbedEnv;
@@ -350,73 +354,6 @@ pub(super) fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
         }
     }
     false
-}
-
-pub(super) fn is_const_false_cond(mut expr: &Expr) -> bool {
-    while let Expr::Paren(paren) = expr {
-        expr = &paren.expr;
-    }
-    if let Expr::Lit(expr_lit) = expr {
-        return matches!(expr_lit.lit, Lit::Bool(ref b_lit) if !b_lit.value);
-    }
-    if let Expr::Binary(bin) = expr
-        && matches!(bin.op, syn::BinOp::Eq(_))
-    {
-        return matches!(
-            (eval_small_int(&bin.left), eval_small_int(&bin.right)),
-            (Some(lv), Some(rv)) if lv != rv
-        );
-    }
-    false
-}
-
-pub(super) fn is_zero_int_expr(expr: &Expr) -> bool {
-    eval_small_int(expr) == Some(0)
-}
-
-pub(super) fn is_zero_duration_expr(expr: &Expr) -> bool {
-    if let Expr::Path(ep) = expr {
-        return path_segments_string(&ep.path).ends_with("Duration::ZERO");
-    }
-    if let Expr::Call(call) = expr {
-        return call.args.first().is_some_and(is_zero_int_expr)
-            && matches!(call.func.as_ref(), Expr::Path(ep) if path_segments_string(&ep.path).contains("Duration::from_"));
-    }
-    false
-}
-
-fn eval_small_int(mut expr: &Expr) -> Option<i128> {
-    while let Expr::Paren(paren) = expr {
-        expr = &paren.expr;
-    }
-    if let Expr::Lit(expr_lit) = expr {
-        if let Lit::Int(int_lit) = &expr_lit.lit {
-            return int_lit.base10_parse::<i128>().ok();
-        }
-        return None;
-    }
-    let Expr::Binary(bin) = expr else {
-        return None;
-    };
-    if !matches!(bin.op, syn::BinOp::Sub(_)) {
-        return None;
-    }
-    let (Expr::Lit(ll), Expr::Lit(rl)) = (unwrap_parens(&bin.left), unwrap_parens(&bin.right)) else {
-        return None;
-    };
-    let (Lit::Int(li), Lit::Int(ri)) = (&ll.lit, &rl.lit) else {
-        return None;
-    };
-    li.base10_parse::<i128>()
-        .ok()?
-        .checked_sub(ri.base10_parse::<i128>().ok()?)
-}
-
-fn unwrap_parens(mut expr: &Expr) -> &Expr {
-    while let Expr::Paren(paren) = expr {
-        expr = &paren.expr;
-    }
-    expr
 }
 
 pub(super) fn bolero_output_proves_execution(stdout: &[u8], stderr: &[u8]) -> bool {

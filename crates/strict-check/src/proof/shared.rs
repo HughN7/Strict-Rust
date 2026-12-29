@@ -368,6 +368,40 @@ fn step_attr_fallback_token(
     pos.saturating_add(1)
 }
 
+pub(super) fn token_stream_has_ident_pub(
+    root: &proc_macro2::TokenStream,
+    needles: &[&str],
+) -> bool {
+    let mut stack = vec![root.clone()];
+    while let Some(stream) = stack.pop() {
+        if stream_chunk_has_ident(stream, needles, &mut stack) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stream_chunk_has_ident(
+    stream: proc_macro2::TokenStream,
+    needles: &[&str],
+    stack: &mut Vec<proc_macro2::TokenStream>,
+) -> bool {
+    for tree in stream {
+        match tree {
+            proc_macro2::TokenTree::Ident(ident)
+                if needles.contains(&ident_unraw(&ident).as_str()) =>
+            {
+                return true;
+            }
+            proc_macro2::TokenTree::Group(group) => stack.push(group.stream()),
+            proc_macro2::TokenTree::Ident(_)
+            | proc_macro2::TokenTree::Punct(_)
+            | proc_macro2::TokenTree::Literal(_) => {}
+        }
+    }
+    false
+}
+
 pub(super) fn read_colon_path(
     trees: &[TokenTree],
     start: usize,

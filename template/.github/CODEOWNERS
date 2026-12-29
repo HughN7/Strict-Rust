@@ -9,11 +9,12 @@
 /crates/*/src/**/tests/ @OWNER
 /crates/*/benches/ @OWNER
 /crates/*/examples/ @OWNER
-/proptest-regressions/ @OWNER
+proptest-regressions/ @OWNER
 clippy.toml @OWNER
 .clippy.toml @OWNER
 /deny.toml @OWNER
-/rust-toolchain.toml @OWNER
+rust-toolchain @OWNER
+rust-toolchain.toml @OWNER
 /spec/ @OWNER
 .cargo/ @OWNER
 /.config/ @OWNER

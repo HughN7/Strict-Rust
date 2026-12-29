@@ -642,6 +642,8 @@ jobs:
           assert receipt.get("proof_cheats_found") == 0, receipt
           print("kani PASS verified:", receipt["proof_status"], receipt["proofs_checked"])
           PY
+      - name: Verify strict-check own Kani proofs
+        run: cargo kani --lib -p strict-check
 
   real-verus:
     name: real-verus

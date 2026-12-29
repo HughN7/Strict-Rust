@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use walkdir::WalkDir;
 
@@ -257,7 +257,12 @@ pub fn unix_secs_to_ymd(secs: u64) -> String {
     let Ok(days) = i64::try_from(secs / 86_400) else {
         return String::from("1970-01-01");
     };
-    // Howard Hinnant's civil_from_days algorithm using checked integer math.
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Howard Hinnant's `civil_from_days` algorithm using checked integer math.
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let shifted_days = days.saturating_add(719_468);
     let era = if shifted_days >= 0 {
         shifted_days
@@ -290,7 +295,7 @@ pub fn unix_secs_to_ymd(secs: u64) -> String {
     } else {
         year_base
     };
-    format!("{year:04}-{month:02}-{day:02}")
+    (year, month, day)
 }
 
 #[must_use]
@@ -370,25 +375,42 @@ fn parse_workspace_globs(value: &toml::Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_member_glob(raw: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
-    while let Some(stripped) = normalized.strip_prefix("./") {
-        normalized = stripped.to_owned();
+pub(crate) fn normalize_member_glob(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    let trimmed = normalized.trim_end_matches('/');
-    if trimmed.is_empty() && !raw.trim().is_empty() {
-        String::from(".")
+    let replaced = trimmed.replace('\\', "/");
+    let has_leading_slash = replaced.starts_with('/');
+    let parts: Vec<&str> = replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.is_empty() {
+        return if has_leading_slash {
+            String::from("/")
+        } else {
+            String::from(".")
+        };
+    }
+    let joined = parts.join("/");
+    if has_leading_slash {
+        format!("/{joined}")
     } else {
-        trimmed.to_owned()
+        joined
     }
 }
 
 fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, StrictCheckError> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        let glob = Glob::new(pattern).map_err(|err| {
-            StrictCheckError::Config(format!("invalid workspace {label} glob `{pattern}`: {err}"))
-        })?;
+        let glob = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .case_insensitive(cfg!(any(windows, target_os = "macos")))
+            .build()
+            .map_err(|err| {
+                StrictCheckError::Config(format!("invalid workspace {label} glob `{pattern}`: {err}"))
+            })?;
         let _ = builder.add(glob);
     }
     builder
@@ -404,10 +426,7 @@ fn collect_matching_members(
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        });
+        .filter_entry(|entry| !is_pruned_build_dir(root, entry.path()));
 
     for entry_result in walker {
         let Ok(entry) = entry_result else {
@@ -419,6 +438,13 @@ fn collect_matching_members(
     }
 
     Ok(members.into_iter().collect())
+}
+
+pub(crate) fn is_pruned_build_dir(root: &Path, entry_path: &Path) -> bool {
+    if entry_path.file_name().and_then(|name| name.to_str()) == Some(".git") {
+        return true;
+    }
+    entry_path == root.join("target")
 }
 
 fn classify_member_entry(
@@ -487,7 +513,26 @@ mod tests {
     fn normalize_member_glob_handles_dot_slash_and_trailing_slash() {
         assert_eq!(normalize_member_glob("./crates/*"), "crates/*");
         assert_eq!(normalize_member_glob("crates/app-core/"), "crates/app-core");
+        assert_eq!(normalize_member_glob("crates/./app-core"), "crates/app-core");
+        assert_eq!(normalize_member_glob("crates//app-core"), "crates/app-core");
+        assert_eq!(normalize_member_glob("/tmp/evil"), "/tmp/evil");
         assert_eq!(normalize_member_glob("./"), ".");
         assert_eq!(normalize_member_glob("."), ".");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::civil_from_days;
+
+    #[kani::proof]
+    fn prove_civil_from_days_bounds_and_monotonicity() {
+        let day: i64 = kani::any();
+        kani::assume((0..=2_932_895).contains(&day));
+        let (y1, m1, d1) = civil_from_days(day);
+        let (y2, m2, d2) = civil_from_days(day.saturating_add(1));
+        assert!((1..=12).contains(&m1));
+        assert!((1..=31).contains(&d1));
+        assert!((y1, m1, d1) < (y2, m2, d2));
     }
 }

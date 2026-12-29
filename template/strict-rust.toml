@@ -10,8 +10,8 @@ score_soft_floor = 0.80        # warns only
 protected = [
   "crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/benches/**", "crates/*/examples/**",
   "crates/*/build.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml",
-  "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**",
-  "proptest-regressions/**", ".cargo/**", "**/.cargo/**", ".config/**", ".gitignore", "**/.gitignore", ".github/**",
+  "**/clippy.toml", "**/.clippy.toml", "deny.toml", "rust-toolchain", "rust-toolchain.toml", "**/rust-toolchain", "**/rust-toolchain.toml", "strict-rust.*", "spec/**",
+  "proptest-regressions/**", "**/proptest-regressions/**", ".cargo/**", "**/.cargo/**", ".config/**", ".gitignore", "**/.gitignore", ".github/**",
 ]
 
 [catalog]

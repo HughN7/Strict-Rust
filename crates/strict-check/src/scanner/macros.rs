@@ -140,75 +140,6 @@ fn raw_cfg_attr_has_path_assign(tokens: &TokenStream) -> bool {
     })
 }
 
-pub(super) fn check_forbidden_use_alias(scanner: &mut FileScanner<'_>, root_tree: &syn::UseTree) {
-    let mut stack = vec![(String::new(), root_tree)];
-    while let Some((prefix, tree)) = stack.pop() {
-        match tree {
-            syn::UseTree::Path(use_path) => push_use_path(&prefix, use_path, &mut stack),
-            syn::UseTree::Group(use_group) => {
-                stack.extend(use_group.items.iter().map(|item| (prefix.clone(), item)));
-            }
-            syn::UseTree::Rename(use_rename) => {
-                emit_forbidden_use_alias(scanner, &prefix, &use_rename.ident);
-            }
-            syn::UseTree::Name(use_name) => {
-                check_use_name_import(scanner, &prefix, &use_name.ident);
-            }
-            syn::UseTree::Glob(_) => {}
-        }
-    }
-}
-
-fn push_use_path<'a>(
-    prefix: &str,
-    use_path: &'a syn::UsePath,
-    stack: &mut Vec<(String, &'a syn::UseTree)>,
-) {
-    let seg = ident_name(&use_path.ident);
-    let next_prefix = if prefix.is_empty() {
-        seg
-    } else {
-        format!("{prefix}::{seg}")
-    };
-    stack.push((next_prefix, &use_path.tree));
-}
-
-fn check_use_name_import(scanner: &mut FileScanner<'_>, prefix: &str, ident: &proc_macro2::Ident) {
-    let full_name = ident_name(ident);
-    if scanner.is_in_src
-        && (prefix == "mutants" || prefix == "cargo_mutants")
-        && full_name == "skip"
-    {
-        scanner.emit(
-            "SR-S-MUTANTS-SKIP",
-            ident.span(),
-            "importing `mutants::skip` is forbidden in src/",
-            "remove the mutants::skip import",
-        );
-    }
-}
-
-fn emit_forbidden_use_alias(scanner: &mut FileScanner<'_>, prefix: &str, ident: &proc_macro2::Ident) {
-    let ident_str = ident_name(ident);
-    let (rule_id, msg) = match ident_str.as_str() {
-        "include" => ("SR-S-PARSE", "aliasing `include` macro is forbidden"),
-        "asm" | "global_asm" | "naked_asm" => {
-            ("SR-S-NAKED", "aliasing inline assembly macro is forbidden")
-        }
-        "allow" => ("SR-S-ALLOW", "aliasing `allow` attribute is forbidden"),
-        "warn" => ("SR-S-WARN", "aliasing `warn` attribute is forbidden"),
-        "expect" => ("SR-S-EXPECT", "aliasing `expect` attribute is forbidden"),
-        "mutants" | "cargo_mutants" if scanner.is_in_src => {
-            ("SR-S-MUTANTS-SKIP", "aliasing `mutants` crate is forbidden in src/")
-        }
-        "skip" if scanner.is_in_src && (prefix == "mutants" || prefix == "cargo_mutants") => {
-            ("SR-S-MUTANTS-SKIP", "aliasing `mutants::skip` is forbidden in src/")
-        }
-        _ => return,
-    };
-    scanner.emit(rule_id, ident.span(), msg, "remove the alias import");
-}
-
 fn detect_dynamic_macro_attr(trees: &[TokenTree], idx: usize) -> Option<(usize, Span)> {
     let TokenTree::Punct(pound) = trees.get(idx)? else {
         return None;
@@ -216,10 +147,13 @@ fn detect_dynamic_macro_attr(trees: &[TokenTree], idx: usize) -> Option<(usize, 
     if pound.as_char() != '#' {
         return None;
     }
-    let (advance, stream, _) = extract_bracket_attr_stream(trees, idx)?;
+    let (advance, stream, is_inner) = extract_bracket_attr_stream(trees, idx)?;
     let mut attr_iter = stream.into_iter();
     if !matches!(attr_iter.next(), Some(TokenTree::Punct(punct)) if punct.as_char() == '$') {
         return None;
+    }
+    if is_inner {
+        return Some((advance, pound.span()));
     }
     let _ident_tok = attr_iter.next();
     let third = attr_iter.next()?;
@@ -279,10 +213,7 @@ fn try_scan_macro_keyword_or_call(
     trees: &[TokenTree],
     idx: usize,
 ) -> Option<usize> {
-    if matches!(trees.get(idx), Some(TokenTree::Punct(p)) if p.as_char() == '$')
-        && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Ident(_)))
-        && matches!(trees.get(idx.saturating_add(2)), Some(TokenTree::Punct(bang)) if bang.as_char() == '!')
-    {
+    if is_dynamic_macro_bang(trees, idx) {
         scanner.emit(
             "SR-S-PARSE",
             trees.get(idx).map_or_else(Span::call_site, TokenTree::span),
@@ -298,6 +229,9 @@ fn try_scan_macro_keyword_or_call(
     if name == "unsafe" {
         scanner.emit("SR-S-UNSAFE", ident.span(), "`unsafe` token inside macro is forbidden", "remove `unsafe`; workspace source must be safe Rust");
         return Some(1);
+    }
+    if name == "use" {
+        return scan_macro_use_stmt(scanner, trees, idx);
     }
     if let Some(advance) = scan_macro_attr_arg(scanner, trees, idx) {
         return Some(advance);
@@ -321,6 +255,49 @@ fn try_scan_macro_keyword_or_call(
     None
 }
 
+fn is_dynamic_macro_bang(trees: &[TokenTree], idx: usize) -> bool {
+    if !matches!(trees.get(idx), Some(TokenTree::Punct(p)) if p.as_char() == '$') {
+        return false;
+    }
+    if matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Ident(_)))
+        && matches!(trees.get(idx.saturating_add(2)), Some(TokenTree::Punct(bang)) if bang.as_char() == '!')
+    {
+        return true;
+    }
+    let is_rep_group = matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+    if !is_rep_group {
+        return false;
+    }
+    let after = trees.get(idx.saturating_add(2));
+    let is_direct_rep = matches!(after, Some(TokenTree::Punct(p)) if matches!(p.as_char(), '+' | '*'))
+        && matches!(trees.get(idx.saturating_add(3)), Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
+    let is_sep_rep = matches!(after, Some(TokenTree::Punct(p)) if p.as_char() == ':')
+        && matches!(trees.get(idx.saturating_add(3)), Some(TokenTree::Punct(p)) if matches!(p.as_char(), '+' | '*'))
+        && matches!(trees.get(idx.saturating_add(4)), Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
+    is_direct_rep || is_sep_rep
+}
+
+fn scan_macro_use_stmt(
+    scanner: &mut FileScanner<'_>,
+    trees: &[TokenTree],
+    idx: usize,
+) -> Option<usize> {
+    let mut end = idx.saturating_add(1);
+    while let Some(tok) = trees.get(end) {
+        if matches!(tok, TokenTree::Punct(p) if p.as_char() == ';') {
+            end = end.saturating_add(1);
+            break;
+        }
+        end = end.saturating_add(1);
+    }
+    let stream: TokenStream = trees.get(idx..end)?.iter().cloned().collect();
+    if let Ok(item_use) = syn::parse2::<syn::ItemUse>(stream) {
+        super::use_guard::check_forbidden_use_alias(scanner, &item_use.tree);
+        return Some(end.saturating_sub(idx));
+    }
+    None
+}
+
 fn scan_macro_attr_arg(
     scanner: &mut FileScanner<'_>,
     trees: &[TokenTree],
@@ -330,33 +307,83 @@ fn scan_macro_attr_arg(
         return None;
     };
     let name = ident_name(ident);
-    let prev_is_dot = idx > 0
-        && matches!(trees.get(idx.saturating_sub(1)), Some(TokenTree::Punct(punct)) if punct.as_char() == '.');
-    if !prev_is_dot && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis) {
-        let rule = match name.as_str() {
-            "allow" => Some(("SR-S-ALLOW", "lint suppression `allow(...)` passed to macro is forbidden")),
-            "warn" => Some(("SR-S-WARN", "lint downgrade `warn(...)` passed to macro is forbidden")),
-            "expect" => Some(("SR-S-EXPECT", "lint suppression `expect(...)` passed to macro is forbidden")),
-            _ => None,
-        };
-        if let Some((rule_id, msg)) = rule {
-            scanner.emit(rule_id, ident.span(), msg, "remove lint suppression or downgrade attributes from macro arguments");
-            return Some(1);
-        }
+    let is_method_dot = idx >= 2
+        && matches!(trees.get(idx.saturating_sub(1)), Some(TokenTree::Punct(punct)) if punct.as_char() == '.')
+        && matches!(
+            trees.get(idx.saturating_sub(2)),
+            Some(TokenTree::Ident(_) | TokenTree::Group(_) | TokenTree::Literal(_))
+        );
+    if let Some(advance) = check_macro_lint_or_test_arg(scanner, trees, idx, is_method_dot) {
+        return Some(advance);
     }
-    if scanner.is_in_src && matches!(name.as_str(), "mutants" | "cargo_mutants") && has_double_colon_skip_or_var(trees, idx) {
+    if scanner.is_in_src
+        && matches!(name.as_str(), "mutants" | "cargo_mutants")
+        && has_double_colon_skip_or_var(trees, idx)
+    {
         scanner.emit("SR-S-MUTANTS-SKIP", ident.span(), "`mutants::skip` passed to macro in src/ is forbidden", "remove mutants::skip from macro arguments");
         return Some(4);
     }
-    let prev_allows_path_attr = idx == 0
-        || matches!(
-            trees.get(idx.saturating_sub(1)),
-            Some(TokenTree::Punct(punct)) if matches!(punct.as_char(), ',' | '(' | '[')
-        );
-    if name == "path"
-        && prev_allows_path_attr
-        && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Punct(punct)) if punct.as_char() == '=')
-    {
+    check_macro_path_or_doc_arg(scanner, trees, idx, is_method_dot)
+}
+
+fn check_macro_lint_or_test_arg(
+    scanner: &mut FileScanner<'_>,
+    trees: &[TokenTree],
+    idx: usize,
+    is_method_dot: bool,
+) -> Option<usize> {
+    if is_method_dot {
+        return None;
+    }
+    let TokenTree::Ident(ident) = trees.get(idx)? else {
+        return None;
+    };
+    let name = ident_name(ident);
+    let unprotected_src =
+        scanner.is_in_src && !super::tests_guard::is_protected_test_file(&scanner.member_rel_path);
+    if unprotected_src && name == "test" {
+        scanner.emit("SR-T-NAMES", ident.span(), "`test` attribute passed to macro in unprotected src/ is forbidden", "move tests into external `src/**/tests.rs` or `tests/`");
+        return Some(1);
+    }
+    let Some(TokenTree::Group(group)) = trees.get(idx.saturating_add(1)) else {
+        return None;
+    };
+    if group.delimiter() != Delimiter::Parenthesis {
+        return None;
+    }
+    let (rule_id, msg) = match name.as_str() {
+        "allow" => ("SR-S-ALLOW", "lint suppression `allow(...)` passed to macro is forbidden"),
+        "warn" => ("SR-S-WARN", "lint downgrade `warn(...)` passed to macro is forbidden"),
+        "expect" => ("SR-S-EXPECT", "lint suppression `expect(...)` passed to macro is forbidden"),
+        "cfg" if unprotected_src && super::tests_guard::cfg_tokens_enable_test(&group.stream()) => {
+            ("SR-T-NAMES", "`cfg(test)` passed to macro in unprotected src/ is forbidden")
+        }
+        _ => return None,
+    };
+    scanner.emit(rule_id, ident.span(), msg, "remove forbidden attribute from macro arguments");
+    Some(1)
+}
+
+fn check_macro_path_or_doc_arg(
+    scanner: &mut FileScanner<'_>,
+    trees: &[TokenTree],
+    idx: usize,
+    is_method_dot: bool,
+) -> Option<usize> {
+    let TokenTree::Ident(ident) = trees.get(idx)? else {
+        return None;
+    };
+    let name = ident_name(ident);
+    let is_assign = matches!(
+        trees.get(idx.saturating_add(1)),
+        Some(TokenTree::Punct(punct)) if punct.as_char() == '='
+    );
+    if !is_assign {
+        return None;
+    }
+    let is_let_lhs = idx > 0
+        && matches!(trees.get(idx.saturating_sub(1)), Some(TokenTree::Ident(prev)) if ident_name(prev) == "let");
+    if name == "path" && !is_method_dot && !is_let_lhs {
         scanner.emit(
             "SR-S-PARSE",
             ident.span(),
@@ -365,11 +392,8 @@ fn scan_macro_attr_arg(
         );
         return Some(2);
     }
-    if name == "doc"
-        && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Punct(punct)) if punct.as_char() == '=')
-        && matches!(trees.get(idx.saturating_add(2)), Some(TokenTree::Ident(rhs)) if matches!(ident_name(rhs).as_str(), "include_str" | "concat"))
-    {
-        scanner.emit("SR-S-DOCTEST", ident.span(), "`doc = include_str!/concat!` passed to macro is forbidden", "keep doc comments inline without code blocks or dynamic macros");
+    if name == "doc" {
+        scanner.emit("SR-S-DOCTEST", ident.span(), "macro-generated or dynamic `doc = ...` attribute is forbidden", "keep static doc comments inline without code blocks or macros");
         return Some(3);
     }
     None

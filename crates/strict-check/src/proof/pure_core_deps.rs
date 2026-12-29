@@ -91,10 +91,7 @@ pub(super) fn enqueue_member_src_files(
     let walker = WalkDir::new(&src_dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        })
+        .filter_entry(|entry| entry.file_name().to_string_lossy() != ".git")
         .flatten();
 
     for entry in walker {

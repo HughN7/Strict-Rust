@@ -234,7 +234,9 @@ fn extract_manifest_dep_tables<'a>(
     let sections = [
         ("dependencies", &catalog.runtime_allowed),
         ("build-dependencies", &catalog.runtime_allowed),
+        ("build_dependencies", &catalog.runtime_allowed),
         ("dev-dependencies", &catalog.dev_allowed),
+        ("dev_dependencies", &catalog.dev_allowed),
     ];
     for (section, allowed) in sections {
         if let Some(deps) = value.get(section).and_then(toml::Value::as_table) {

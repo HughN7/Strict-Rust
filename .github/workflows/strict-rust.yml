@@ -56,7 +56,7 @@ jobs:
 
       - name: Run harness and red-team tests (Windows/macOS)
         if: runner.os != 'Linux'
-        run: cargo test --lib --test cli_skeleton --test redteam_m2 --test redteam_m3 --test audit_regressions --test audit_round2_b --test audit_round2_c --test audit_round3_c --test audit_round2_s4 --test audit_lean_core --test milestone_a_spec --test milestone_b_hardened --test milestone_c_critical --no-fail-fast
+        run: cargo test --lib --test cli_skeleton --test redteam_m2 --test redteam_m3 --test audit_regressions --test audit_round2_b --test audit_round2_c --test audit_round3_c --test audit_round2_s4 --test audit_lean_core --test audit_round4_lean --test fuzz_and_properties --test milestone_a_spec --test milestone_b_hardened --test milestone_c_critical --no-fail-fast
 
       - name: Check template workspace
         working-directory: template

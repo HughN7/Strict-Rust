@@ -14,8 +14,10 @@ use super::anti_cheat_assume::{
     ScopeState, check_standalone_call_cheat, collect_kani_any_aliases_from_use,
     remove_shadowed_use_names, seed_fn_scope,
 };
+use super::anti_cheat_collect::{collect_file_helpers, use_tree_shadows_kani};
+pub(super) use super::anti_cheat_collect::{HelperRegCtx, register_trait_helpers};
 use super::anti_cheat_helpers::{
-    HelperFnInput, HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
+    HelperTable, check_forbidden_use_admit_assume, is_admit_or_assume_path,
 };
 use super::anti_cheat_macros::{
     MacroScanCtx, check_meta_for_cheat, collect_all_includes, has_kani_context_attr,
@@ -39,7 +41,7 @@ struct AntiCheatCtx<'a> {
     findings: &'a mut Vec<Finding>,
     kani_depth: usize,
     kani_any_aliases: BTreeSet<String>,
-    helpers: HelperTable,
+    helpers: &'a mut HelperTable,
 }
 
 #[must_use]
@@ -71,9 +73,31 @@ pub fn scan_anti_cheat(root: &Path) -> Vec<Finding> {
         enqueue_member_rs_files(member, &mut state);
     }
 
+    let mut parsed_files: Vec<(String, syn::File)> = Vec::new();
     while let Some(path) = state.queue.pop_front() {
-        scan_rs_file(&mut state, &path);
+        if let Some(parsed) = parse_rs_file(&mut state, &path) {
+            parsed_files.push(parsed);
+        }
     }
+
+    let mut helpers = HelperTable::new();
+    for (rel_file, syntax) in &parsed_files {
+        collect_file_helpers(rel_file, syntax, &mut helpers, &mut findings);
+    }
+    helpers.propagate_transitive_helpers();
+
+    for (rel_file, syntax) in &parsed_files {
+        let mut ctx = AntiCheatCtx {
+            rel_file,
+            findings: &mut findings,
+            kani_depth: 0,
+            kani_any_aliases: BTreeSet::new(),
+            helpers: &mut helpers,
+        };
+        collect_item_use_aliases(&syntax.items, &mut ctx.kani_any_aliases);
+        visit::visit_file(&mut ctx, syntax);
+    }
+    helpers.finalize("<workspace>", &mut findings);
 
     findings
 }
@@ -82,10 +106,7 @@ fn enqueue_member_rs_files(member: &Path, state: &mut AntiCheatScanState<'_>) {
     let walker = WalkDir::new(member)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        })
+        .filter_entry(|entry| !crate::config::is_pruned_build_dir(state.root, entry.path()))
         .flatten();
 
     for entry in walker {
@@ -100,7 +121,7 @@ fn enqueue_member_rs_files(member: &Path, state: &mut AntiCheatScanState<'_>) {
     }
 }
 
-fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
+fn parse_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) -> Option<(String, syn::File)> {
     let rel_file = display_rel_path(state.root, path);
     let Ok(source) = fs::read_to_string(path) else {
         state.findings.push(
@@ -111,7 +132,7 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
             )
             .with_file(rel_file),
         );
-        return;
+        return None;
     };
     let syntax = match syn::parse_file(&source) {
         Ok(parsed) => parsed,
@@ -122,10 +143,9 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
                 err.span(),
                 format!("failed to parse Rust source file `{rel_file}` for anti-cheat scan: {err}"),
             );
-            return;
+            return None;
         }
     };
-
     for inc in collect_all_includes(&syntax) {
         if let Some(resolved) = resolve_included_file(state.root, path, &inc)
             && insert_canon(&mut state.visited, &resolved)
@@ -133,73 +153,54 @@ fn scan_rs_file(state: &mut AntiCheatScanState<'_>, path: &Path) {
             state.queue.push_back(resolved);
         }
     }
-
-    let mut ctx = AntiCheatCtx {
-        rel_file: &rel_file,
-        findings: state.findings,
-        kani_depth: 0,
-        kani_any_aliases: BTreeSet::new(),
-        helpers: HelperTable::new(),
-    };
-    ctx.visit_file(&syntax);
-    ctx.helpers.finalize(&rel_file, ctx.findings);
+    Some((rel_file, syntax))
 }
 
 impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
-    fn visit_file(&mut self, node: &'ast syn::File) {
-        struct FileHelperCollector<'a> {
-            kani_depth: usize,
-            rel_file: &'a str,
-            helpers: &'a mut HelperTable,
-            findings: &'a mut Vec<Finding>,
-        }
-
-        impl<'a> Visit<'a> for FileHelperCollector<'_> {
-            fn visit_item_use(&mut self, item_use: &'a syn::ItemUse) {
-                self.helpers.record_use_tree(&item_use.tree);
-                visit::visit_item_use(self, item_use);
-            }
-            fn visit_item_mod(&mut self, item_mod: &'a syn::ItemMod) {
-                let pushed = has_kani_context_attr(&item_mod.attrs);
-                if pushed { self.kani_depth = self.kani_depth.saturating_add(1); }
-                visit::visit_item_mod(self, item_mod);
-                if pushed { self.kani_depth = self.kani_depth.saturating_sub(1); }
-            }
-            fn visit_item_fn(&mut self, item_fn: &'a syn::ItemFn) {
-                let mut reg = HelperRegCtx { parent_in_kani: self.kani_depth > 0, rel_file: self.rel_file, helpers: self.helpers, findings: self.findings };
-                register_free_fn_or_root(item_fn, &mut reg);
-            }
-            fn visit_item_trait(&mut self, item_trait: &'a syn::ItemTrait) {
-                let mut reg = HelperRegCtx { parent_in_kani: self.kani_depth > 0, rel_file: self.rel_file, helpers: self.helpers, findings: self.findings };
-                register_trait_helpers(item_trait, &mut reg);
-            }
-        }
-
-        let mut collector = FileHelperCollector {
-            kani_depth: usize::from(self.kani_depth > 0),
-            rel_file: self.rel_file,
-            helpers: &mut self.helpers,
-            findings: self.findings,
-        };
-        collector.visit_file(node);
-        self.helpers.propagate_transitive_helpers();
-        collect_item_use_aliases(&node.items, &mut self.kani_any_aliases);
-        visit::visit_file(self, node);
-    }
-
     fn visit_attribute(&mut self, node: &'ast Attribute) {
         check_meta_for_cheat(self.rel_file, node.meta.clone(), self.findings);
         visit::visit_attribute(self, node);
     }
 
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if let Some((_, alias)) = &node.rename
+            && ident_unraw(alias) == "kani"
+            && ident_unraw(&node.ident) != "kani"
+        {
+            emit_cheat(
+                self.findings,
+                self.rel_file,
+                alias.span(),
+                "aliasing another crate as `kani` shadows the Kani verifier crate",
+            );
+        }
+        visit::visit_item_extern_crate(self, node);
+    }
+
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         check_forbidden_use_admit_assume(self.rel_file, &node.tree, self.findings);
+        if use_tree_shadows_kani(&node.tree) {
+            emit_cheat(
+                self.findings,
+                self.rel_file,
+                proc_macro2::Span::call_site(),
+                "aliasing or shadowing `kani` via `use` is forbidden",
+            );
+        }
         remove_shadowed_use_names(&node.tree, &mut self.kani_any_aliases);
         collect_kani_any_aliases_from_use(&node.tree, &mut self.kani_any_aliases);
         visit::visit_item_use(self, node);
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if ident_unraw(&node.ident) == "kani" {
+            emit_cheat(
+                self.findings,
+                self.rel_file,
+                node.ident.span(),
+                "local `mod kani` shadows the Kani verifier crate and can forge vacuous proofs",
+            );
+        }
         let pushed = has_kani_context_attr(&node.attrs);
         if pushed {
             self.kani_depth = self.kani_depth.saturating_add(1);
@@ -256,6 +257,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
                 in_kani: self.kani_depth > 0,
                 scope: &empty_scope,
                 is_macro_def: false,
+                helpers: Some(self.helpers),
                 findings: self.findings,
             };
             scan_macro_stream(&mut mac_ctx, &mac.tokens);
@@ -321,6 +323,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             in_kani,
             scope: &scope,
             is_macro_def: node.ident.is_some(),
+            helpers: Some(self.helpers),
             findings: self.findings,
         };
         scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
@@ -346,6 +349,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             in_kani: self.kani_depth > 0,
             scope: &scope,
             is_macro_def: false,
+            helpers: Some(self.helpers),
             findings: self.findings,
         };
         scan_macro_stream(&mut mac_ctx, &node.mac.tokens);
@@ -359,6 +363,7 @@ impl<'ast> Visit<'ast> for AntiCheatCtx<'_> {
             in_kani: self.kani_depth > 0,
             scope: &scope,
             is_macro_def: false,
+            helpers: Some(self.helpers),
             findings: self.findings,
         };
         scan_macro_stream(&mut mac_ctx, &node.tokens);
@@ -399,6 +404,7 @@ impl AntiCheatCtx<'_> {
             in_kani: self.kani_depth > 0,
             scope: &scope,
             is_macro_def: false,
+            helpers: Some(self.helpers),
             findings: self.findings,
         };
         scan_macro_stream(&mut mac_ctx, &mac.tokens);
@@ -408,67 +414,6 @@ impl AntiCheatCtx<'_> {
 fn collect_item_use_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>) {
     for item in items {
         super::anti_cheat_helpers::apply_single_item_alias(item, aliases);
-    }
-}
-
-pub(super) struct HelperRegCtx<'a> {
-    pub parent_in_kani: bool,
-    pub rel_file: &'a str,
-    pub helpers: &'a mut HelperTable,
-    pub findings: &'a mut Vec<Finding>,
-}
-
-fn register_free_fn_or_root(item_fn: &syn::ItemFn, reg: &mut HelperRegCtx<'_>) {
-    let fn_name = ident_unraw(&item_fn.sig.ident);
-    let is_proof = item_fn
-        .attrs
-        .iter()
-        .any(|attr| syn_path_normalized(attr.path()) == "kani::proof");
-    if is_proof {
-        reg.helpers.record_proof_root(fn_name);
-        return;
-    }
-    if !reg.parent_in_kani && !has_kani_context_attr(&item_fn.attrs) {
-        return;
-    }
-    reg.helpers.register_fn(
-        HelperFnInput {
-            name: fn_name,
-            vis: &item_fn.vis,
-            inputs: &item_fn.sig.inputs,
-            block: &item_fn.block,
-            is_trait_method: false,
-            rel_file: reg.rel_file,
-            span: item_fn.sig.ident.span(),
-        },
-        reg.findings,
-    );
-}
-
-pub(super) fn register_trait_helpers(item_trait: &syn::ItemTrait, reg: &mut HelperRegCtx<'_>) {
-    let trait_in_kani = reg.parent_in_kani || has_kani_context_attr(&item_trait.attrs);
-    for trait_item in &item_trait.items {
-        let syn::TraitItem::Fn(method) = trait_item else {
-            continue;
-        };
-        let Some(default_block) = &method.default else {
-            continue;
-        };
-        if !trait_in_kani && !has_kani_context_attr(&method.attrs) {
-            continue;
-        }
-        reg.helpers.register_fn(
-            HelperFnInput {
-                name: ident_unraw(&method.sig.ident),
-                vis: &item_trait.vis,
-                inputs: &method.sig.inputs,
-                block: default_block,
-                is_trait_method: true,
-                rel_file: reg.rel_file,
-                span: method.sig.ident.span(),
-            },
-            reg.findings,
-        );
     }
 }
 
@@ -503,7 +448,7 @@ fn check_fn_body_with_nested(ctx: &mut AntiCheatCtx<'_>, req: &FnBodyReq<'_>) {
         caller_name: req.fn_name.to_owned(),
         in_kani,
         kani_any_aliases: aliases,
-        helpers: &mut ctx.helpers,
+        helpers: ctx.helpers,
         findings: ctx.findings,
         nested_items: Vec::new(),
     };

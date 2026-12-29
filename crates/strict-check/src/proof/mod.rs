@@ -1,5 +1,6 @@
 pub mod anti_cheat;
 mod anti_cheat_assume;
+mod anti_cheat_collect;
 mod anti_cheat_contradict;
 mod anti_cheat_eval;
 mod anti_cheat_helpers;

@@ -1,33 +1,134 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use syn::{BinOp, Expr, UnOp};
 
 use super::anti_cheat_eval::{EvalInt, eval_lit_int};
 use super::shared::{ident_unraw, unwrap_expr_wrappers};
 
-pub(super) fn has_contradiction(conjuncts: &[&Expr]) -> bool {
-    let mut bounds: BTreeMap<String, VarBounds> = BTreeMap::new();
-    let mut bool_pos: BTreeSet<String> = BTreeSet::new();
-    let mut bool_neg: BTreeSet<String> = BTreeSet::new();
-    let mut rels = VarRelations::default();
+#[derive(Debug, Clone, Default)]
+pub(super) struct AssumeConstraintState {
+    bounds: BTreeMap<String, VarBounds>,
+    bool_pos: BTreeSet<String>,
+    bool_neg: BTreeSet<String>,
+    rels: VarRelations,
+}
 
-    for expr in conjuncts {
-        if record_bool_polarity(expr, &mut bool_pos, &mut bool_neg) {
+impl AssumeConstraintState {
+    pub(super) fn apply_and_check(&mut self, conjuncts: &[&Expr]) -> bool {
+        for expr in conjuncts {
+            if record_bool_polarity(expr, &mut self.bool_pos, &mut self.bool_neg) {
+                return true;
+            }
+            if let Some(cmp) = normalize_var_int_cmp(expr)
+                && apply_int_bound(cmp, &mut self.bounds)
+            {
+                return true;
+            }
+            if record_var_relation(expr, &mut self.rels) {
+                return true;
+            }
+        }
+        has_rel_contradiction(&self.rels)
+    }
+
+    pub(super) fn clear_var(&mut self, name: &str) {
+        let prefix = format!("{name}.");
+        let matches_var = |key: &String| key == name || key.starts_with(&prefix);
+        self.bounds.retain(|key, _| !matches_var(key));
+        self.bool_pos.retain(|key| !matches_var(key));
+        self.bool_neg.retain(|key| !matches_var(key));
+        self.rels
+            .eq_pairs
+            .retain(|(lhs, rhs)| !matches_var(lhs) && !matches_var(rhs));
+        self.rels
+            .ne_pairs
+            .retain(|(lhs, rhs)| !matches_var(lhs) && !matches_var(rhs));
+        self.rels
+            .lt_pairs
+            .retain(|(lhs, rhs)| !matches_var(lhs) && !matches_var(rhs));
+        self.rels
+            .le_pairs
+            .retain(|(lhs, rhs)| !matches_var(lhs) && !matches_var(rhs));
+    }
+}
+
+pub(super) fn has_contradiction(conjuncts: &[&Expr]) -> bool {
+    let mut state = AssumeConstraintState::default();
+    state.apply_and_check(conjuncts)
+}
+
+fn has_rel_contradiction(rels: &VarRelations) -> bool {
+    let mut ord_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut eq_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (lhs, rhs) in &rels.lt_pairs {
+        ord_adj.entry(lhs.as_str()).or_default().push(rhs.as_str());
+    }
+    for (lhs, rhs) in &rels.le_pairs {
+        ord_adj.entry(lhs.as_str()).or_default().push(rhs.as_str());
+    }
+    for (lhs, rhs) in &rels.eq_pairs {
+        ord_adj.entry(lhs.as_str()).or_default().push(rhs.as_str());
+        ord_adj.entry(rhs.as_str()).or_default().push(lhs.as_str());
+        eq_adj.entry(lhs.as_str()).or_default().push(rhs.as_str());
+        eq_adj.entry(rhs.as_str()).or_default().push(lhs.as_str());
+    }
+    for (lhs, rhs) in &rels.lt_pairs {
+        if bfs_reaches(&ord_adj, rhs.as_str(), lhs.as_str()) {
             return true;
         }
-        if let Some(cmp) = normalize_var_int_cmp(expr)
-            && apply_int_bound(cmp, &mut bounds)
-        {
-            return true;
-        }
-        if record_var_relation(expr, &mut rels) {
+    }
+    for (lhs, rhs) in &rels.ne_pairs {
+        if bfs_reaches(&eq_adj, lhs.as_str(), rhs.as_str()) {
             return true;
         }
     }
     false
 }
 
-#[derive(Default)]
+struct BfsState<'a> {
+    seen: BTreeSet<&'a str>,
+    queue: VecDeque<&'a str>,
+}
+
+fn bfs_reaches<'a>(adj: &BTreeMap<&str, Vec<&'a str>>, start: &'a str, target: &str) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut state = BfsState {
+        seen: BTreeSet::new(),
+        queue: VecDeque::new(),
+    };
+    state.seen.insert(start);
+    state.queue.push_back(start);
+    while let Some(cur) = state.queue.pop_front() {
+        if enqueue_neighbors(adj, cur, target, &mut state) {
+            return true;
+        }
+    }
+    false
+}
+
+fn enqueue_neighbors<'a>(
+    adj: &BTreeMap<&str, Vec<&'a str>>,
+    cur: &str,
+    target: &str,
+    state: &mut BfsState<'a>,
+) -> bool {
+    let Some(nexts) = adj.get(cur) else {
+        return false;
+    };
+    for &next in nexts {
+        if next == target {
+            return true;
+        }
+        if state.seen.insert(next) {
+            state.queue.push_back(next);
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Default)]
 struct VarBounds {
     min_inclusive: Option<i128>,
     max_inclusive: Option<i128>,
@@ -35,7 +136,7 @@ struct VarBounds {
     ne_vals: BTreeSet<i128>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct VarRelations {
     eq_pairs: BTreeSet<(String, String)>,
     ne_pairs: BTreeSet<(String, String)>,
@@ -78,14 +179,15 @@ fn apply_int_bound(
     bounds: &mut BTreeMap<String, VarBounds>,
 ) -> bool {
     let slot = bounds.entry(var).or_default();
+    let (next_min, next_max) = update_interval_bounds(slot.min_inclusive, slot.max_inclusive, op, val);
+    slot.min_inclusive = next_min;
+    slot.max_inclusive = next_max;
     match op {
         CmpKind::Eq => {
             if slot.eq_val.is_some_and(|prev| prev != val) || slot.ne_vals.contains(&val) {
                 return true;
             }
             slot.eq_val = Some(val);
-            slot.min_inclusive = Some(slot.min_inclusive.map_or(val, |prev| prev.max(val)));
-            slot.max_inclusive = Some(slot.max_inclusive.map_or(val, |prev| prev.min(val)));
         }
         CmpKind::Ne => {
             slot.ne_vals.insert(val);
@@ -93,24 +195,48 @@ fn apply_int_bound(
                 return true;
             }
         }
-        CmpKind::Gt => {
-            let bound = val.saturating_add(1);
-            slot.min_inclusive = Some(slot.min_inclusive.map_or(bound, |prev| prev.max(bound)));
-        }
-        CmpKind::Ge => {
-            slot.min_inclusive = Some(slot.min_inclusive.map_or(val, |prev| prev.max(val)));
-        }
-        CmpKind::Lt => {
-            let bound = val.saturating_sub(1);
-            slot.max_inclusive = Some(slot.max_inclusive.map_or(bound, |prev| prev.min(bound)));
-        }
-        CmpKind::Le => {
-            slot.max_inclusive = Some(slot.max_inclusive.map_or(val, |prev| prev.min(val)));
-        }
+        CmpKind::Gt | CmpKind::Ge | CmpKind::Lt | CmpKind::Le => {}
     }
     match (slot.min_inclusive, slot.max_inclusive) {
         (Some(lo), Some(hi)) => lo > hi || (lo == hi && slot.ne_vals.contains(&lo)),
         _ => false,
+    }
+}
+
+fn update_interval_bounds(
+    min_inclusive: Option<i128>,
+    max_inclusive: Option<i128>,
+    op: CmpKind,
+    val: i128,
+) -> (Option<i128>, Option<i128>) {
+    match op {
+        CmpKind::Eq => (
+            Some(min_inclusive.map_or(val, |prev| prev.max(val))),
+            Some(max_inclusive.map_or(val, |prev| prev.min(val))),
+        ),
+        CmpKind::Ne => (min_inclusive, max_inclusive),
+        CmpKind::Gt => {
+            let bound = val.saturating_add(1);
+            (
+                Some(min_inclusive.map_or(bound, |prev| prev.max(bound))),
+                max_inclusive,
+            )
+        }
+        CmpKind::Ge => (
+            Some(min_inclusive.map_or(val, |prev| prev.max(val))),
+            max_inclusive,
+        ),
+        CmpKind::Lt => {
+            let bound = val.saturating_sub(1);
+            (
+                min_inclusive,
+                Some(max_inclusive.map_or(bound, |prev| prev.min(bound))),
+            )
+        }
+        CmpKind::Le => (
+            min_inclusive,
+            Some(max_inclusive.map_or(val, |prev| prev.min(val))),
+        ),
     }
 }
 
@@ -260,6 +386,51 @@ fn unwrap_cast_and_wrappers(mut expr: &Expr) -> &Expr {
             expr = &cast.expr;
         } else {
             return inner;
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{CmpKind, update_interval_bounds};
+
+    #[kani::proof]
+    fn prove_interval_bound_soundness() {
+        let tag1: u8 = kani::any();
+        let tag2: u8 = kani::any();
+        kani::assume(tag1 < 6 && tag2 < 6);
+        let op1 = symbolic_cmp(tag1);
+        let op2 = symbolic_cmp(tag2);
+        let val1 = i128::from(kani::any::<i64>());
+        let val2 = i128::from(kani::any::<i64>());
+        let x: i128 = kani::any();
+        let (lo1, hi1) = update_interval_bounds(None, None, op1, val1);
+        let (lo2, hi2) = update_interval_bounds(lo1, hi1, op2, val2);
+        if eval_cmp(x, op1, val1) && eval_cmp(x, op2, val2) {
+            assert!(lo2.is_none_or(|lo| x >= lo));
+            assert!(hi2.is_none_or(|hi| x <= hi));
+        }
+    }
+
+    fn symbolic_cmp(tag: u8) -> CmpKind {
+        match tag {
+            0 => CmpKind::Eq,
+            1 => CmpKind::Ne,
+            2 => CmpKind::Gt,
+            3 => CmpKind::Ge,
+            4 => CmpKind::Lt,
+            _ => CmpKind::Le,
+        }
+    }
+
+    fn eval_cmp(x: i128, op: CmpKind, val: i128) -> bool {
+        match op {
+            CmpKind::Eq => x == val,
+            CmpKind::Ne => x != val,
+            CmpKind::Gt => x > val,
+            CmpKind::Ge => x >= val,
+            CmpKind::Lt => x < val,
+            CmpKind::Le => x <= val,
         }
     }
 }

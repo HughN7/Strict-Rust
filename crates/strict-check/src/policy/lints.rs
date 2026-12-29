@@ -122,12 +122,18 @@ fn check_workspace_member_rules(value: &toml::Value, findings: &mut Vec<Finding>
         return;
     };
     for pattern in members.iter().filter_map(toml::Value::as_str) {
-        if pattern.split(['/', '\\']).any(|seg| seg == "..") {
+        let is_windows_drive = pattern.len() >= 2
+            && pattern.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && pattern.as_bytes().get(1) == Some(&b':');
+        let is_abs = Path::new(pattern).is_absolute()
+            || pattern.starts_with(['/', '\\'])
+            || is_windows_drive;
+        if is_abs || pattern.split(['/', '\\']).any(|seg| seg == "..") {
             findings.push(
                 Finding::error(
                     "SR-P-LINTS-INHERIT",
-                    format!("workspace member pattern `{pattern}` escapes the repository via `..`"),
-                    "keep all workspace members inside the repository root",
+                    format!("workspace member pattern `{pattern}` escapes the repository root"),
+                    "keep all workspace members as relative paths inside the repository root",
                 )
                 .with_file("Cargo.toml"),
             );
