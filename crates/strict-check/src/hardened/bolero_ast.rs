@@ -12,10 +12,19 @@ use super::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum BoleroTargetKind {
+    Lib,
+    Test(String),
+    Bin(String),
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct DiscoveredHarness {
     pub pkg_name: String,
     pub mod_qualified: String,
     pub fn_name: String,
+    pub target: BoleroTargetKind,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +46,7 @@ pub(super) struct BoleroAstInput<'a> {
     pub has_bolero_dep: bool,
     pub file_mod: Option<String>,
     pub initial_blocked: bool,
+    pub target: &'a BoleroTargetKind,
     pub syntax: &'a syn::File,
 }
 
@@ -57,6 +67,7 @@ pub(super) fn inspect_bolero_ast(
         current_fn_has_runner: false,
         current_fn_has_harness: false,
         mod_blocked_depth: usize::from(input.initial_blocked),
+        target: input.target,
         discovery,
         findings,
     };
@@ -141,6 +152,7 @@ struct BoleroAstVisitor<'a> {
     current_fn_has_runner: bool,
     current_fn_has_harness: bool,
     mod_blocked_depth: usize,
+    target: &'a BoleroTargetKind,
     discovery: &'a mut BoleroDiscovery,
     findings: &'a mut Vec<Finding>,
 }
@@ -378,6 +390,7 @@ fn record_bolero_macro_site(visitor: &mut BoleroAstVisitor<'_>, node: &syn::Macr
             pkg_name: visitor.pkg_name.to_owned(),
             mod_qualified,
             fn_name: fn_name.clone(),
+            target: visitor.target.clone(),
         });
         return;
     }

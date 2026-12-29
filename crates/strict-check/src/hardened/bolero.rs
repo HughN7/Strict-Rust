@@ -11,7 +11,7 @@ use crate::output::Finding;
 use crate::scanner::span_pos;
 
 use super::bolero_ast::{
-    BoleroAstInput, BoleroDiscovery, DiscoveredHarness, inspect_bolero_ast,
+    BoleroAstInput, BoleroDiscovery, BoleroTargetKind, DiscoveredHarness, inspect_bolero_ast,
 };
 use super::{
     HardenedGateReq, MemberPackage, bolero_output_proves_execution, collect_rs_includes,
@@ -19,11 +19,18 @@ use super::{
     verify_lock_package_is_crates_io,
 };
 
+struct BoleroQueueItem<'a> {
+    member: &'a MemberPackage,
+    path: PathBuf,
+    target: BoleroTargetKind,
+    blocked_by_cfg: bool,
+}
+
 struct BoleroScanState<'a> {
     root: &'a Path,
     ws_bolero_keys: BTreeSet<String>,
-    visited: BTreeSet<(PathBuf, bool)>,
-    queue: VecDeque<(&'a MemberPackage, PathBuf, bool)>,
+    visited: BTreeSet<(PathBuf, BoleroTargetKind, bool)>,
+    queue: VecDeque<BoleroQueueItem<'a>>,
     discovery: BoleroDiscovery,
     findings: Vec<Finding>,
 }
@@ -47,8 +54,8 @@ pub(super) fn check_bolero_gate(req: &HardenedGateReq<'_>) -> (&'static str, Vec
         verify_bolero_lock_source(req.root, &mut state.findings);
     }
     enqueue_member_test_files(req.root, req.env, req.members, &mut state);
-    while let Some((member, path, blocked_by_cfg)) = state.queue.pop_front() {
-        scan_bolero_file(&mut state, member, &path, blocked_by_cfg);
+    while let Some(item) = state.queue.pop_front() {
+        scan_bolero_file(&mut state, item);
     }
 
     let explicit_targets = &req.config.hardened.bolero_harnesses;
@@ -125,84 +132,73 @@ fn enqueue_member_test_files<'a>(
 fn query_bolero_target_roots(
     root: &Path,
     env: &ScrubbedEnv,
-) -> std::collections::BTreeMap<String, Vec<PathBuf>> {
-    let mut map: std::collections::BTreeMap<String, Vec<PathBuf>> =
-        std::collections::BTreeMap::new();
+) -> std::collections::BTreeMap<String, Vec<(PathBuf, BoleroTargetKind)>> {
+    let mut map = std::collections::BTreeMap::new();
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        .args(["metadata", "--offline", "--no-deps", "--format-version", "1"]);
+    cmd.current_dir(root).args(["metadata", "--offline", "--no-deps", "--format-version", "1"]);
     env.apply_to_command(&mut cmd);
-    let Ok(output) = cmd.output() else {
-        return map;
-    };
-    if !output.status.success() {
-        return map;
-    }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return map;
-    };
-    let Some(packages) = val.get("packages").and_then(serde_json::Value::as_array) else {
-        return map;
-    };
+    let Ok(output) = cmd.output() else { return map };
+    if !output.status.success() { return map; }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else { return map };
+    let Some(packages) = val.get("packages").and_then(serde_json::Value::as_array) else { return map };
     for pkg in packages {
-        let Some(name) = pkg.get("name").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(targets) = pkg.get("targets").and_then(serde_json::Value::as_array) else {
-            continue;
-        };
-        let paths: Vec<PathBuf> = targets
-            .iter()
-            .filter(is_testable_target)
-            .filter_map(|tgt| tgt.get("src_path").and_then(serde_json::Value::as_str))
-            .map(PathBuf::from)
-            .collect();
+        let Some(name) = pkg.get("name").and_then(serde_json::Value::as_str) else { continue };
+        let Some(targets) = pkg.get("targets").and_then(serde_json::Value::as_array) else { continue };
+        let paths = targets.iter().filter_map(classify_testable_target).collect();
         map.insert(name.to_owned(), paths);
     }
     map
 }
 
-fn is_testable_target(target: &&serde_json::Value) -> bool {
-    target
-        .get("kind")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|kinds| {
-            kinds.iter().filter_map(serde_json::Value::as_str).any(|kind| {
-                matches!(
-                    kind,
-                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin" | "test"
-                )
-            })
-        })
+fn classify_testable_target(target: &serde_json::Value) -> Option<(PathBuf, BoleroTargetKind)> {
+    let src_path = PathBuf::from(target.get("src_path").and_then(serde_json::Value::as_str)?);
+    let tgt_name = target.get("name").and_then(serde_json::Value::as_str);
+    let kinds = target.get("kind").and_then(serde_json::Value::as_array)?;
+    for kind in kinds.iter().filter_map(serde_json::Value::as_str) {
+        if kind == "test" {
+            return Some((src_path, tgt_name.map_or(BoleroTargetKind::Any, |target_name| BoleroTargetKind::Test(target_name.to_owned()))));
+        }
+        if kind == "bin" {
+            return Some((src_path, tgt_name.map_or(BoleroTargetKind::Any, |target_name| BoleroTargetKind::Bin(target_name.to_owned()))));
+        }
+        if matches!(kind, "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro") {
+            return Some((src_path, BoleroTargetKind::Lib));
+        }
+    }
+    None
 }
 
 fn enqueue_single_member_default_roots<'a>(
     member: &'a MemberPackage,
     state: &mut BoleroScanState<'a>,
 ) {
-    let mut roots = vec![member.dir.join("src/lib.rs"), member.dir.join("src/main.rs")];
+    let mut roots = vec![
+        (member.dir.join("src/lib.rs"), BoleroTargetKind::Lib),
+        (member.dir.join("src/main.rs"), BoleroTargetKind::Bin(member.pkg_name.clone())),
+    ];
     let tests_dir = member.dir.join("tests");
     if tests_dir.is_dir() {
-        roots.extend(collect_direct_rs_files(&tests_dir));
+        roots.extend(collect_direct_rs_files(&tests_dir).into_iter().map(|path| {
+            let kind = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map_or(BoleroTargetKind::Any, |stem| BoleroTargetKind::Test(stem.to_owned()));
+            (path, kind)
+        }));
     }
     queue_unique_member_roots(member, &roots, state);
 }
 
 fn queue_unique_member_roots<'a>(
     member: &'a MemberPackage,
-    roots: &[PathBuf],
+    roots: &[(PathBuf, BoleroTargetKind)],
     state: &mut BoleroScanState<'a>,
 ) {
-    for target_root in roots {
-        if !target_root.is_file() {
-            continue;
-        }
-        let key = match fs::canonicalize(target_root) {
-            Ok(canon) => canon,
-            Err(_) => target_root.clone(),
-        };
-        if state.visited.insert((key, false)) {
-            state.queue.push_back((member, target_root.clone(), false));
+    for (target_root, kind) in roots {
+        if !target_root.is_file() { continue; }
+        let key = match fs::canonicalize(target_root) { Ok(canon) => canon, Err(_) => target_root.clone() };
+        if state.visited.insert((key, kind.clone(), false)) {
+            state.queue.push_back(BoleroQueueItem { member, path: target_root.clone(), target: kind.clone(), blocked_by_cfg: false });
         }
     }
 }
@@ -222,14 +218,10 @@ fn collect_direct_rs_files(tests_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn scan_bolero_file<'a>(
-    state: &mut BoleroScanState<'a>,
-    member: &'a MemberPackage,
-    path: &Path,
-    blocked_by_cfg: bool,
-) {
-    let rel_file = display_rel_path(state.root, path);
-    let Ok(source) = fs::read_to_string(path) else {
+fn scan_bolero_file<'a>(state: &mut BoleroScanState<'a>, item: BoleroQueueItem<'a>) {
+    let BoleroQueueItem { member, path, target, blocked_by_cfg } = item;
+    let rel_file = display_rel_path(state.root, &path);
+    let Ok(source) = fs::read_to_string(&path) else {
         state.findings.push(
             Finding::error(
                 "SR-H-BOLERO",
@@ -258,7 +250,7 @@ fn scan_bolero_file<'a>(
     };
 
     for inc in collect_rs_includes(&syntax, false) {
-        let Some(resolved) = resolve_include_target(path, &member.dir, &inc) else {
+        let Some(resolved) = resolve_include_target(&path, &member.dir, &inc) else {
             continue;
         };
         let child_blocked = blocked_by_cfg || inc.blocked_by_cfg;
@@ -266,8 +258,8 @@ fn scan_bolero_file<'a>(
             Ok(canon) => canon,
             Err(_) => resolved.clone(),
         };
-        if state.visited.insert((key, child_blocked)) {
-            state.queue.push_back((member, resolved, child_blocked));
+        if state.visited.insert((key, target.clone(), child_blocked)) {
+            state.queue.push_back(BoleroQueueItem { member, path: resolved, target: target.clone(), blocked_by_cfg: child_blocked });
         }
     }
 
@@ -276,8 +268,9 @@ fn scan_bolero_file<'a>(
         pkg_name: &member.pkg_name,
         rel_file: &rel_file,
         has_bolero_dep: has_dep,
-        file_mod: file_module_prefix(path),
+        file_mod: file_module_prefix(&path),
         initial_blocked: blocked_by_cfg,
+        target: &target,
         syntax: &syntax,
     };
     inspect_bolero_ast(input, &mut state.discovery, &mut state.findings);
@@ -415,8 +408,10 @@ fn run_bolero_harnesses(
 
     for harness in discovered {
         let mut args = BOLERO_TEST_FLAGS.to_vec();
-        args.extend(["-p", harness.pkg_name.as_str(), harness.fn_name.as_str()]);
-        let label = format!("cargo {} -p {} {}", BOLERO_TEST_FLAGS.join(" "), harness.pkg_name, harness.fn_name);
+        args.extend(["-p", harness.pkg_name.as_str()]);
+        push_target_args(&mut args, &harness.target);
+        args.push(harness.fn_name.as_str());
+        let label = format!("cargo {}", args.join(" "));
         run_single_bolero_cmd(ctx, &args, &label);
     }
 }
@@ -427,18 +422,22 @@ fn run_explicit_bolero_target(
     discovered: &BTreeSet<DiscoveredHarness>,
 ) {
     let mut args = BOLERO_TEST_FLAGS.to_vec();
-    let pkg = discovered
-        .iter()
-        .find(|harness| harness_matches_target(harness, target))
-        .map(|harness| harness.pkg_name.as_str());
-    let label = if let Some(pkg_name) = pkg {
-        args.extend(["-p", pkg_name, target]);
-        format!("cargo {} -p {pkg_name} {target}", BOLERO_TEST_FLAGS.join(" "))
-    } else {
-        args.push(target);
-        format!("cargo {} {target}", BOLERO_TEST_FLAGS.join(" "))
-    };
+    if let Some(harness) = discovered.iter().find(|item| harness_matches_target(item, target)) {
+        args.extend(["-p", harness.pkg_name.as_str()]);
+        push_target_args(&mut args, &harness.target);
+    }
+    args.push(target);
+    let label = format!("cargo {}", args.join(" "));
     run_single_bolero_cmd(ctx, &args, &label);
+}
+
+fn push_target_args<'a>(args: &mut Vec<&'a str>, target: &'a BoleroTargetKind) {
+    match target {
+        BoleroTargetKind::Lib => args.push("--lib"),
+        BoleroTargetKind::Test(name) => args.extend(["--test", name.as_str()]),
+        BoleroTargetKind::Bin(name) => args.extend(["--bin", name.as_str()]),
+        BoleroTargetKind::Any => {}
+    }
 }
 
 fn harness_matches_target(harness: &DiscoveredHarness, target: &str) -> bool {
