@@ -243,10 +243,16 @@ impl<'ast> Visit<'ast> for IncludeCollector {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if self.skip_cfg_test && has_cfg_test_attr(&node.attrs) {
-            return;
-        }
+        if self.skip_cfg_test && has_cfg_test_attr(&node.attrs) { return; }
+        let before = self.targets.len();
         profiles::collect_attr_included_targets(&node.attrs, self.cfg_depth > 0, &mut self.targets);
+        if !self.skip_cfg_test && node.content.is_none() && self.targets.len() == before {
+            let name = node.ident.to_string();
+            let clean = name.strip_prefix("r#").unwrap_or(&name);
+            let blocked = self.cfg_depth > 0;
+            self.targets.push(IncludedTarget { rel_path: PathBuf::from(format!("{clean}.rs")), is_mod_path: true, blocked_by_cfg: blocked });
+            self.targets.push(IncludedTarget { rel_path: PathBuf::from(format!("{clean}/mod.rs")), is_mod_path: true, blocked_by_cfg: blocked });
+        }
         visit::visit_item_mod(self, node);
     }
 
