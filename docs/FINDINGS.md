@@ -384,3 +384,8 @@ The single confirmed Round 11 finding (0 Critical, 1 High) was remediated, added
 - **Surface 4:** `0 confirmed issues` (verified clean at `20fbb55`, untouched since).
 - **Surface 3 (`R11-S3-01`, 1 High):**
   - `R11-S3-01` (`proof/anti_cheat_wrap.rs`): added `visit_expr_let` and `visit_expr_match` to `AssignEdgeCollector` (flattened for Topdown nesting depth <= 2) so `match x { y => kani::assume(y > 0) }` and `if let Some(y) = x { kani::assume(y > 0); }` propagate parameter taint into `HelperTable`.
+
+## Host Container Check & CI Integration (2026-12-28)
+- **Windows host `docker info`:** Docker daemon is not running (`open //./pipe/docker_engine: The system cannot find the file specified`).
+- **WSL2 `Ubuntu` (`6.18.58.1-microsoft-standard-WSL2`):** Neither `bwrap`, `podman`, `rustc`, nor `cargo` is installed (only `/mnt/c/Program Files/Docker/Docker/resources/bin/docker`).
+- **Resolution:** Added `.github/workflows/external-tools.yml` with `real-container-r19`, `real-no-panic`, `real-bolero`, `real-kani`, and `real-verus` jobs on `ubuntu-latest` so live Linux container isolation (R19) and all four real external verification/hardening tools are verified in GitHub Actions.

@@ -1,0 +1,861 @@
+name: External Proof & Hardened Tools CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  GIT_AUTHOR_NAME: Strict Rust CI
+  GIT_AUTHOR_EMAIL: ci@strict-rust.local
+  GIT_COMMITTER_NAME: Strict Rust CI
+  GIT_COMMITTER_EMAIL: ci@strict-rust.local
+
+jobs:
+  real-container-r19:
+    name: real-container-r19
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - name: Build strict-check
+        run: cargo build --release --bin strict-check
+      - name: Prepare Linux container image tagged rust:1.99.1
+        run: |
+          docker pull rust:1.99.1 || (docker pull debian:bookworm-slim && docker tag debian:bookworm-slim rust:1.99.1)
+      - name: Run live R19 container mount and review isolation checks
+        run: |
+          set -euo pipefail
+          SC="$PWD/target/release/strict-check"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          cd "$TMP"
+          git init -b main
+          "$SC" init --agents claude
+          mkdir -p review
+          touch review/2026-12-28-001.json review/spec-2026-12-28-001.json
+          "$SC" run --role builder --engine docker -- sh -eu -c '
+            echo "// ok" >> /workspace/crates/app-core/src/lib.rs
+            ! (echo "# bad" >> /workspace/Cargo.toml) 2>/dev/null
+            ! (echo "# bad" >> /workspace/strict-rust.toml) 2>/dev/null
+            ! (echo "// bad" >> /workspace/crates/app-core/tests/behaviour.rs) 2>/dev/null
+            ! (echo "// bad" >> /workspace/crates/app-core/src/tests.rs) 2>/dev/null
+            ! (mkdir /workspace/crates/evil) 2>/dev/null
+            echo "builder mount isolation ok"
+          '
+          set +e
+          "$SC" run --role reviewer --engine docker -- sh -eu -c 'touch /workspace/review/spec-bad.json'
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          test ! -e review/spec-bad.json
+          echo "reviewer sibling isolation ok"
+
+  real-no-panic:
+    name: real-no-panic
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-deny,cargo-mutants
+      - name: Build strict-check
+        run: cargo build --release --bin strict-check
+      - name: Verify real crates.io no-panic pass and panic-failure detection
+        run: |
+          set -euo pipefail
+          SC="$PWD/target/release/strict-check"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          python3 - "$TMP" "$SC" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys, textwrap
+          root = pathlib.Path(sys.argv[1])
+          sc = sys.argv[2]
+          def write(rel, content):
+              lines = content.splitlines()
+              if len(lines) > 1:
+                  content = lines[0] + "\n" + textwrap.dedent("\n".join(lines[1:])) + "\n"
+              p = root / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content, encoding="utf-8")
+          def sha(rel):
+              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
+              return "sha256:" + hashlib.sha256(data).hexdigest()
+          def run(cmd, check=True):
+              print(">", " ".join(cmd), flush=True)
+              r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+              if r.stdout: print(r.stdout)
+              if r.stderr: print(r.stderr, file=sys.stderr)
+              if check and r.returncode != 0:
+                  raise SystemExit(r.returncode)
+              return r
+          run(["git", "init", "-b", "main"])
+          write("rust-toolchain.toml", '[toolchain]\nchannel = "1.99.1"\ncomponents = ["clippy", "rustfmt"]\n')
+          write("clippy.toml", 'allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\n')
+          write("Cargo.toml", '''[workspace]
+          resolver = "3"
+          members = ["crates/app-core"]
+          [workspace.package]
+          edition = "2024"
+          rust-version = "1.97"
+          license = "MIT OR Apache-2.0"
+          [workspace.lints.rust]
+          unsafe_code = "forbid"
+          unsafe_op_in_unsafe_fn = "forbid"
+          static_mut_refs = "forbid"
+          unused_must_use = "deny"
+          [workspace.lints.clippy]
+          unwrap_used = "deny"
+          expect_used = "deny"
+          panic = "deny"
+          indexing_slicing = "deny"
+          arithmetic_side_effects = "deny"
+          as_conversions = "deny"
+          cast_possible_truncation = "deny"
+          cast_sign_loss = "deny"
+          cast_possible_wrap = "deny"
+          allow_attributes = "deny"
+          allow_attributes_without_reason = "deny"
+          unreachable = "deny"
+          todo = "deny"
+          unimplemented = "deny"
+          exit = "deny"
+          mem_forget = "deny"
+          dbg_macro = "deny"
+          string_slice = "deny"
+          get_unwrap = "deny"
+          unwrap_in_result = "deny"
+          panic_in_result_fn = "deny"
+          wildcard_enum_match_arm = "deny"
+          let_underscore_must_use = "deny"
+          let_underscore_future = "deny"
+          unused_result_ok = "deny"
+          map_err_ignore = "deny"
+          large_futures = "deny"
+          disallowed_methods = "deny"
+          disallowed_types = "deny"
+          redundant_clone = "warn"
+          ''')
+          write("crates/app-core/Cargo.toml", '''[package]
+          name = "app-core"
+          version = "0.1.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          [lints]
+          workspace = true
+          [dependencies]
+          no-panic = "0.1"
+          ''')
+          write("crates/app-core/src/lib.rs", '''#[no_panic::no_panic]
+          #[must_use]
+          pub fn add_checked(a: u32, b: u32) -> Option<u32> {
+              a.checked_add(b)
+          }
+          #[cfg(test)]
+          mod tests;
+          ''')
+          write("crates/app-core/src/tests.rs", '''use super::add_checked;
+          #[test]
+          fn sr_001_adds_numbers() {
+              assert_eq!(add_checked(1, 2), Some(3));
+              assert_eq!(add_checked(u32::MAX, 1), None);
+          }
+          ''')
+          write("spec/behaviour.md", '''# Behaviour Specification
+
+          ## SR-001: Checked addition
+          Given two u32 values
+          When add_checked is called
+          Then it returns the checked sum or None on overflow
+          ''')
+          write("strict-rust.toml", '''schema = 1
+          assurance = "hardened"
+          min_publish_age_days = 7
+          [mutation]
+          unresolved_survivors_max = 0
+          score_soft_floor = 0.80
+          [spec]
+          require_review = true
+          [hardened]
+          no_panic_crates = ["app-core"]
+          require_no_panic = true
+          require_bolero = false
+          [paths]
+          builder_writable = ["crates/*/src/**"]
+          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          [catalog]
+          runtime = ["no-panic"]
+          dev = []
+          proc_macro = ["proc-macro2", "quote", "syn", "unicode-ident"]
+          [agents]
+          enabled = ["claude"]
+          ''')
+          write("deny.toml", '''[graph]
+          all-features = true
+          [advisories]
+          yanked = "deny"
+          [bans]
+          wildcards = "deny"
+          multiple-versions = "warn"
+          [bans.build]
+          allow-build-scripts = ["quote", "proc-macro2", "syn", "no-panic"]
+          [sources]
+          unknown-registry = "deny"
+          unknown-git = "deny"
+          [licenses]
+          allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0"]
+          ''')
+          write("review/spec-2026-12-28-001.json", json.dumps({
+              "schema": 1, "kind": "spec", "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
+              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
+          }, indent=2))
+          write("review/2026-12-28-001.json", json.dumps({
+              "schema": 1, "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "files": {"crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs")},
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers"], "ok": True}],
+              "problems": [], "equivalent_mutants": []
+          }, indent=2))
+          run(["cargo", "generate-lockfile"])
+          run(["cargo", "deny", "fetch", "advisories"])
+          run([sc, "lock"])
+          run(["git", "add", "-A"])
+          run(["git", "commit", "-m", "baseline hardened no-panic"])
+          r_pass = run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
+          assert receipt.get("no_panic_status") == "pass", receipt
+          print("no-panic PASS verified:", receipt["no_panic_status"])
+          # Now inject a Clippy-clean allocation path (Vec::push can panic on OOM/overflow) to prove the release linker gate catches it.
+          write("crates/app-core/src/lib.rs", '''#[no_panic::no_panic]
+          #[must_use]
+          pub fn add_checked(a: u32, b: u32) -> Option<u32> {
+              let mut items = Vec::new();
+              items.push(a);
+              let first = items.first().copied()?;
+              first.checked_add(b)
+          }
+          #[cfg(test)]
+          mod tests;
+          ''')
+          r_fail = run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"], check=False)
+          assert r_fail.returncode != 0, "expected failure when panicking inside #[no_panic]"
+          assert "SR-H-NO-PANIC" in (r_fail.stdout + r_fail.stderr), r_fail.stdout + r_fail.stderr
+          print("no-panic FAIL detection verified")
+          PY
+
+  real-bolero:
+    name: real-bolero
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-deny,cargo-mutants
+      - name: Install cargo-bolero
+        run: cargo install --locked cargo-bolero
+      - name: Build strict-check
+        run: cargo build --release --bin strict-check
+      - name: Verify real cargo-bolero execution via strict-check
+        run: |
+          set -euo pipefail
+          SC="$PWD/target/release/strict-check"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          python3 - "$TMP" "$SC" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys, textwrap
+          root = pathlib.Path(sys.argv[1])
+          sc = sys.argv[2]
+          def write(rel, content):
+              lines = content.splitlines()
+              if len(lines) > 1:
+                  content = lines[0] + "\n" + textwrap.dedent("\n".join(lines[1:])) + "\n"
+              p = root / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content, encoding="utf-8")
+          def sha(rel):
+              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
+              return "sha256:" + hashlib.sha256(data).hexdigest()
+          def run(cmd, check=True):
+              print(">", " ".join(cmd), flush=True)
+              r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+              if r.stdout: print(r.stdout)
+              if r.stderr: print(r.stderr, file=sys.stderr)
+              if check and r.returncode != 0:
+                  raise SystemExit(r.returncode)
+              return r
+          run(["git", "init", "-b", "main"])
+          write("rust-toolchain.toml", '[toolchain]\nchannel = "1.99.1"\ncomponents = ["clippy", "rustfmt"]\n')
+          write("clippy.toml", 'allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\n')
+          write("Cargo.toml", '''[workspace]
+          resolver = "3"
+          members = ["crates/app-core"]
+          [workspace.package]
+          edition = "2024"
+          rust-version = "1.97"
+          license = "MIT OR Apache-2.0"
+          [workspace.lints.rust]
+          unsafe_code = "forbid"
+          unsafe_op_in_unsafe_fn = "forbid"
+          static_mut_refs = "forbid"
+          unused_must_use = "deny"
+          [workspace.lints.clippy]
+          unwrap_used = "deny"
+          expect_used = "deny"
+          panic = "deny"
+          indexing_slicing = "deny"
+          arithmetic_side_effects = "deny"
+          as_conversions = "deny"
+          cast_possible_truncation = "deny"
+          cast_sign_loss = "deny"
+          cast_possible_wrap = "deny"
+          allow_attributes = "deny"
+          allow_attributes_without_reason = "deny"
+          unreachable = "deny"
+          todo = "deny"
+          unimplemented = "deny"
+          exit = "deny"
+          mem_forget = "deny"
+          dbg_macro = "deny"
+          string_slice = "deny"
+          get_unwrap = "deny"
+          unwrap_in_result = "deny"
+          panic_in_result_fn = "deny"
+          wildcard_enum_match_arm = "deny"
+          let_underscore_must_use = "deny"
+          let_underscore_future = "deny"
+          unused_result_ok = "deny"
+          map_err_ignore = "deny"
+          large_futures = "deny"
+          disallowed_methods = "deny"
+          disallowed_types = "deny"
+          redundant_clone = "warn"
+          ''')
+          write("crates/app-core/Cargo.toml", '''[package]
+          name = "app-core"
+          version = "0.1.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          [lints]
+          workspace = true
+          [dev-dependencies]
+          bolero = "0.13"
+          ''')
+          write("crates/app-core/src/lib.rs", '''#[must_use]
+          pub fn add_checked(a: u32, b: u32) -> Option<u32> {
+              a.checked_add(b)
+          }
+          #[cfg(test)]
+          mod tests;
+          ''')
+          write("crates/app-core/src/tests.rs", '''use super::add_checked;
+          #[test]
+          fn sr_001_adds_numbers() {
+              assert_eq!(add_checked(1, 2), Some(3));
+              assert_eq!(add_checked(u32::MAX, 1), None);
+          }
+          ''')
+          write("crates/app-core/tests/bolero_add.rs", '''#[test]
+          fn sr_001_bolero_commutative() {
+              bolero::check!()
+                  .with_type::<(u32, u32)>()
+                  .for_each(|(a, b)| {
+                      assert_eq!(app_core::add_checked(*a, *b), app_core::add_checked(*b, *a));
+                  });
+          }
+          ''')
+          write("spec/behaviour.md", '''# Behaviour Specification
+
+          ## SR-001: Checked addition
+          Given two u32 values
+          When add_checked is called
+          Then it is commutative and returns None on overflow
+          ''')
+          write("strict-rust.toml", '''schema = 1
+          assurance = "hardened"
+          min_publish_age_days = 7
+          [mutation]
+          unresolved_survivors_max = 0
+          score_soft_floor = 0.80
+          [spec]
+          require_review = true
+          [hardened]
+          require_bolero = true
+          require_no_panic = false
+          [paths]
+          builder_writable = ["crates/*/src/**"]
+          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          [catalog]
+          runtime = []
+          dev = ["bolero"]
+          proc_macro = []
+          [agents]
+          enabled = ["claude"]
+          ''')
+          write("deny.toml", '''[graph]
+          all-features = true
+          [advisories]
+          yanked = "deny"
+          [bans]
+          wildcards = "deny"
+          multiple-versions = "warn"
+          [bans.build]
+          allow-build-scripts = ["libc", "quote", "proc-macro2", "syn", "serde", "serde_json", "serde_derive", "semver", "thiserror", "bolero-generator-derive", "bolero-engine", "bolero", "rustversion", "version_check", "anyhow", "getrandom", "zerocopy", "num-traits", "autocfg"]
+          [sources]
+          unknown-registry = "deny"
+          unknown-git = "deny"
+          [licenses]
+          allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "ISC", "Zlib", "MIT-0", "Unlicense", "CC0-1.0"]
+          ''')
+          write("review/spec-2026-12-28-001.json", json.dumps({
+              "schema": 1, "kind": "spec", "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
+              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
+          }, indent=2))
+          write("review/2026-12-28-001.json", json.dumps({
+              "schema": 1, "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "files": {
+                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
+                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
+              },
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_commutative"], "ok": True}],
+              "problems": [], "equivalent_mutants": []
+          }, indent=2))
+          run(["cargo", "generate-lockfile"])
+          run(["cargo", "deny", "fetch", "advisories"])
+          run([sc, "lock"])
+          run(["git", "add", "-A"])
+          run(["git", "commit", "-m", "baseline hardened bolero"])
+          run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
+          assert receipt.get("bolero_status") == "pass", receipt
+          print("bolero PASS verified:", receipt["bolero_status"])
+          PY
+
+  real-kani:
+    name: real-kani
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-deny,cargo-mutants
+      - name: Install Kani verifier
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+          cargo kani --version
+      - name: Build strict-check
+        run: cargo build --release --bin strict-check
+      - name: Verify real cargo-kani execution via strict-check
+        run: |
+          set -euo pipefail
+          SC="$PWD/target/release/strict-check"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          python3 - "$TMP" "$SC" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys, textwrap
+          root = pathlib.Path(sys.argv[1])
+          sc = sys.argv[2]
+          def write(rel, content):
+              lines = content.splitlines()
+              if len(lines) > 1:
+                  content = lines[0] + "\n" + textwrap.dedent("\n".join(lines[1:])) + "\n"
+              p = root / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content, encoding="utf-8")
+          def sha(rel):
+              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
+              return "sha256:" + hashlib.sha256(data).hexdigest()
+          def run(cmd, check=True):
+              print(">", " ".join(cmd), flush=True)
+              r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+              if r.stdout: print(r.stdout)
+              if r.stderr: print(r.stderr, file=sys.stderr)
+              if check and r.returncode != 0:
+                  raise SystemExit(r.returncode)
+              return r
+          run(["git", "init", "-b", "main"])
+          write("rust-toolchain.toml", '[toolchain]\nchannel = "1.99.1"\ncomponents = ["clippy", "rustfmt"]\n')
+          write("clippy.toml", 'allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\n')
+          write("Cargo.toml", '''[workspace]
+          resolver = "3"
+          members = ["crates/app-core"]
+          [workspace.package]
+          edition = "2024"
+          rust-version = "1.97"
+          license = "MIT OR Apache-2.0"
+          [workspace.lints.rust]
+          unsafe_code = "forbid"
+          unsafe_op_in_unsafe_fn = "forbid"
+          static_mut_refs = "forbid"
+          unused_must_use = "deny"
+          unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+          [workspace.lints.clippy]
+          unwrap_used = "deny"
+          expect_used = "deny"
+          panic = "deny"
+          indexing_slicing = "deny"
+          arithmetic_side_effects = "deny"
+          as_conversions = "deny"
+          cast_possible_truncation = "deny"
+          cast_sign_loss = "deny"
+          cast_possible_wrap = "deny"
+          allow_attributes = "deny"
+          allow_attributes_without_reason = "deny"
+          unreachable = "deny"
+          todo = "deny"
+          unimplemented = "deny"
+          exit = "deny"
+          mem_forget = "deny"
+          dbg_macro = "deny"
+          string_slice = "deny"
+          get_unwrap = "deny"
+          unwrap_in_result = "deny"
+          panic_in_result_fn = "deny"
+          wildcard_enum_match_arm = "deny"
+          let_underscore_must_use = "deny"
+          let_underscore_future = "deny"
+          unused_result_ok = "deny"
+          map_err_ignore = "deny"
+          large_futures = "deny"
+          disallowed_methods = "deny"
+          disallowed_types = "deny"
+          redundant_clone = "warn"
+          ''')
+          write("crates/app-core/Cargo.toml", '''[package]
+          name = "app-core"
+          version = "0.1.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          [lints]
+          workspace = true
+          ''')
+          write("crates/app-core/src/lib.rs", '''#[must_use]
+          pub fn add_checked(a: u32, b: u32) -> Option<u32> {
+              a.checked_add(b)
+          }
+          #[cfg(kani)]
+          mod proofs {
+              use super::add_checked;
+              #[kani::proof]
+              fn verify_add_commutative() {
+                  let a: u32 = kani::any();
+                  let b: u32 = kani::any();
+                  assert_eq!(add_checked(a, b), add_checked(b, a));
+              }
+          }
+          #[cfg(test)]
+          mod tests;
+          ''')
+          write("crates/app-core/src/tests.rs", '''use super::add_checked;
+          #[test]
+          fn sr_001_adds_numbers() {
+              assert_eq!(add_checked(1, 2), Some(3));
+              assert_eq!(add_checked(u32::MAX, 1), None);
+          }
+          ''')
+          write("spec/behaviour.md", '''# Behaviour Specification
+
+          ## SR-001: Checked addition
+          Given two u32 values
+          When add_checked is called
+          Then it is commutative and returns None on overflow
+          ''')
+          write("strict-rust.toml", '''schema = 1
+          assurance = "critical"
+          min_publish_age_days = 7
+          [mutation]
+          unresolved_survivors_max = 0
+          score_soft_floor = 0.80
+          [spec]
+          require_review = true
+          [hardened]
+          require_bolero = false
+          require_no_panic = false
+          [proof]
+          backend = "kani"
+          core_crates = ["app-core"]
+          allow_missing_tool = false
+          [paths]
+          builder_writable = ["crates/*/src/**"]
+          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          [catalog]
+          runtime = []
+          dev = []
+          proc_macro = []
+          [agents]
+          enabled = ["claude"]
+          ''')
+          write("deny.toml", '''[graph]
+          all-features = true
+          [advisories]
+          yanked = "deny"
+          [bans]
+          wildcards = "deny"
+          multiple-versions = "warn"
+          [bans.build]
+          allow-build-scripts = []
+          [sources]
+          unknown-registry = "deny"
+          unknown-git = "deny"
+          [licenses]
+          allow = ["MIT", "Apache-2.0"]
+          ''')
+          write("review/spec-2026-12-28-001.json", json.dumps({
+              "schema": 1, "kind": "spec", "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
+              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
+          }, indent=2))
+          write("review/2026-12-28-001.json", json.dumps({
+              "schema": 1, "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "files": {"crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs")},
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers"], "ok": True}],
+              "problems": [], "equivalent_mutants": []
+          }, indent=2))
+          run(["cargo", "generate-lockfile"])
+          run(["cargo", "deny", "fetch", "advisories"])
+          run([sc, "lock"])
+          run(["git", "add", "-A"])
+          run(["git", "commit", "-m", "baseline critical kani"])
+          run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
+          assert receipt.get("proof_status") == "pass", receipt
+          assert receipt.get("proofs_checked", 0) >= 1, receipt
+          print("kani PASS verified:", receipt["proof_status"], receipt["proofs_checked"])
+          PY
+
+  real-verus:
+    name: real-verus
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-deny,cargo-mutants
+      - name: Install latest Verus Linux release
+        run: |
+          set -euo pipefail
+          URL="$(curl -fsSL https://api.github.com/repos/verus-lang/verus/releases/latest | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for a in data["assets"]:
+              n = a["name"]
+              if "x86-linux" in n and n.endswith(".zip"):
+                  print(a["browser_download_url"])
+                  break
+          ')"
+          echo "Downloading $URL"
+          curl -fsSL "$URL" -o /tmp/verus.zip
+          unzip -q /tmp/verus.zip -d /tmp/verus-extract
+          VERUS_DIR="$(find /tmp/verus-extract -maxdepth 2 -type f -name verus -exec dirname {} \; | head -n 1)"
+          chmod +x "$VERUS_DIR/verus"
+          echo "$VERUS_DIR" >> "$GITHUB_PATH"
+          "$VERUS_DIR/verus" --version
+      - name: Build strict-check
+        run: cargo build --release --bin strict-check
+      - name: Verify real Verus execution via strict-check
+        run: |
+          set -euo pipefail
+          SC="$PWD/target/release/strict-check"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          python3 - "$TMP" "$SC" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys, textwrap
+          root = pathlib.Path(sys.argv[1])
+          sc = sys.argv[2]
+          def write(rel, content):
+              lines = content.splitlines()
+              if len(lines) > 1:
+                  content = lines[0] + "\n" + textwrap.dedent("\n".join(lines[1:])) + "\n"
+              p = root / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content, encoding="utf-8")
+          def sha(rel):
+              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
+              return "sha256:" + hashlib.sha256(data).hexdigest()
+          def run(cmd, check=True):
+              print(">", " ".join(cmd), flush=True)
+              r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+              if r.stdout: print(r.stdout)
+              if r.stderr: print(r.stderr, file=sys.stderr)
+              if check and r.returncode != 0:
+                  raise SystemExit(r.returncode)
+              return r
+          run(["git", "init", "-b", "main"])
+          write("rust-toolchain.toml", '[toolchain]\nchannel = "1.99.1"\ncomponents = ["clippy", "rustfmt"]\n')
+          write("clippy.toml", 'allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-panic-in-tests = true\n')
+          write("Cargo.toml", '''[workspace]
+          resolver = "3"
+          members = ["crates/app-core"]
+          [workspace.package]
+          edition = "2024"
+          rust-version = "1.97"
+          license = "MIT OR Apache-2.0"
+          [workspace.lints.rust]
+          unsafe_code = "forbid"
+          unsafe_op_in_unsafe_fn = "forbid"
+          static_mut_refs = "forbid"
+          unused_must_use = "deny"
+          [workspace.lints.clippy]
+          unwrap_used = "deny"
+          expect_used = "deny"
+          panic = "deny"
+          indexing_slicing = "deny"
+          arithmetic_side_effects = "deny"
+          as_conversions = "deny"
+          cast_possible_truncation = "deny"
+          cast_sign_loss = "deny"
+          cast_possible_wrap = "deny"
+          allow_attributes = "deny"
+          allow_attributes_without_reason = "deny"
+          unreachable = "deny"
+          todo = "deny"
+          unimplemented = "deny"
+          exit = "deny"
+          mem_forget = "deny"
+          dbg_macro = "deny"
+          string_slice = "deny"
+          get_unwrap = "deny"
+          unwrap_in_result = "deny"
+          panic_in_result_fn = "deny"
+          wildcard_enum_match_arm = "deny"
+          let_underscore_must_use = "deny"
+          let_underscore_future = "deny"
+          unused_result_ok = "deny"
+          map_err_ignore = "deny"
+          large_futures = "deny"
+          disallowed_methods = "deny"
+          disallowed_types = "deny"
+          redundant_clone = "warn"
+          ''')
+          write("crates/app-core/Cargo.toml", '''[package]
+          name = "app-core"
+          version = "0.1.0"
+          edition = "2024"
+          license = "MIT OR Apache-2.0"
+          [lints]
+          workspace = true
+          ''')
+          write("crates/app-core/src/lib.rs", '''#[must_use]
+          pub fn add_checked(a: u32, b: u32) -> Option<u32> {
+              a.checked_add(b)
+          }
+          #[cfg(verus_keep_ghost)]
+          use vstd::prelude::*;
+          #[cfg(verus_keep_ghost)]
+          verus! {
+              proof fn sr_001_add_commutative(a: int, b: int)
+                  ensures a + b == b + a,
+              {}
+          }
+          #[cfg(test)]
+          mod tests;
+          ''')
+          write("crates/app-core/src/tests.rs", '''use super::add_checked;
+          #[test]
+          fn sr_001_adds_numbers() {
+              assert_eq!(add_checked(1, 2), Some(3));
+              assert_eq!(add_checked(u32::MAX, 1), None);
+          }
+          ''')
+          write("spec/behaviour.md", '''# Behaviour Specification
+
+          ## SR-001: Checked addition
+          Given two u32 values
+          When add_checked is called
+          Then it is commutative and returns None on overflow
+          ''')
+          write("strict-rust.toml", '''schema = 1
+          assurance = "critical"
+          min_publish_age_days = 7
+          [mutation]
+          unresolved_survivors_max = 0
+          score_soft_floor = 0.80
+          [spec]
+          require_review = true
+          [hardened]
+          require_bolero = false
+          require_no_panic = false
+          [proof]
+          backend = "verus"
+          core_crates = ["app-core"]
+          allow_missing_tool = false
+          [paths]
+          builder_writable = ["crates/*/src/**"]
+          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          [catalog]
+          runtime = []
+          dev = []
+          proc_macro = []
+          [agents]
+          enabled = ["claude"]
+          ''')
+          write("deny.toml", '''[graph]
+          all-features = true
+          [advisories]
+          yanked = "deny"
+          [bans]
+          wildcards = "deny"
+          multiple-versions = "warn"
+          [bans.build]
+          allow-build-scripts = []
+          [sources]
+          unknown-registry = "deny"
+          unknown-git = "deny"
+          [licenses]
+          allow = ["MIT", "Apache-2.0"]
+          ''')
+          write("review/spec-2026-12-28-001.json", json.dumps({
+              "schema": 1, "kind": "spec", "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
+              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
+          }, indent=2))
+          write("review/2026-12-28-001.json", json.dumps({
+              "schema": 1, "verdict": "pass",
+              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
+              "files": {"crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs")},
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers"], "ok": True}],
+              "problems": [], "equivalent_mutants": []
+          }, indent=2))
+          run(["cargo", "generate-lockfile"])
+          run(["cargo", "deny", "fetch", "advisories"])
+          run([sc, "lock"])
+          run(["git", "add", "-A"])
+          run(["git", "commit", "-m", "baseline critical verus"])
+          run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"])
+          receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
+          assert receipt.get("proof_status") == "pass", receipt
+          assert receipt.get("proofs_checked", 0) >= 1, receipt
+          print("verus PASS verified:", receipt["proof_status"], receipt["proofs_checked"])
+          PY
