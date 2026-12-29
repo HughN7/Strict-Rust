@@ -156,7 +156,7 @@ jobs:
           [dependencies]
           no-panic = "0.1"
           [dev-dependencies]
-          bolero = { path = "../bolero" }
+          bolero = { version = "0.1.0", path = "../bolero" }
           ''')
           write("crates/bolero/Cargo.toml", '''[package]
           name = "bolero"
@@ -182,7 +182,8 @@ jobs:
               };
           }
           ''')
-          write("crates/app-core/src/lib.rs", '''#[no_panic::no_panic]
+          write("crates/app-core/src/lib.rs", '''#[expect(clippy::mem_forget, reason = "SR-W-0001")]
+          #[no_panic::no_panic]
           #[must_use]
           pub fn add_checked(a: u32, b: u32) -> Option<u32> {
               a.checked_add(b)
@@ -266,6 +267,13 @@ jobs:
               "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_add"], "ok": True}],
               "problems": [], "equivalent_mutants": []
           }, indent=2))
+          write("strict-rust.waivers.toml", '''[[waiver]]
+          id = "SR-W-0001"
+          file = "crates/app-core/src/lib.rs"
+          lint = "clippy::mem_forget"
+          reason = "no-panic proc-macro expands to core::mem::forget on its internal drop guard"
+          expires = "2099-12-31"
+          ''')
           run(["cargo", "generate-lockfile"])
           run(["cargo", "deny", "fetch", "db"])
           run([sc, "lock"])
@@ -276,7 +284,8 @@ jobs:
           assert receipt.get("no_panic_status") == "pass", receipt
           print("no-panic PASS verified:", receipt["no_panic_status"])
           # Now inject a Clippy-clean allocation path (Vec::push can panic on OOM/overflow) to prove the release linker gate catches it.
-          write("crates/app-core/src/lib.rs", '''#[no_panic::no_panic]
+          write("crates/app-core/src/lib.rs", '''#[expect(clippy::mem_forget, reason = "SR-W-0001")]
+          #[no_panic::no_panic]
           #[must_use]
           pub fn add_checked(a: u32, b: u32) -> Option<u32> {
               let mut items = Vec::new();
@@ -345,6 +354,11 @@ jobs:
           members = ["crates/app-core"]
           [profile.dev]
           opt-level = 1
+          [profile.fuzz]
+          inherits = "dev"
+          opt-level = 3
+          incremental = false
+          codegen-units = 1
           [workspace.package]
           edition = "2024"
           rust-version = "1.97"
@@ -398,7 +412,8 @@ jobs:
           [dev-dependencies]
           bolero = "0.13"
           ''')
-          write("crates/app-core/src/lib.rs", '''#[no_panic::no_panic]
+          write("crates/app-core/src/lib.rs", '''#[expect(clippy::mem_forget, reason = "SR-W-0001")]
+          #[no_panic::no_panic]
           #[must_use]
           pub fn add_checked(a: u32, b: u32) -> Option<u32> {
               a.checked_add(b)
@@ -460,7 +475,7 @@ jobs:
           wildcards = "deny"
           multiple-versions = "warn"
           [bans.build]
-          allow-build-scripts = ["libc", "quote", "proc-macro2", "syn", "serde", "serde_json", "serde_derive", "semver", "thiserror", "bolero-generator-derive", "bolero-engine", "bolero", "bolero-libfuzzer-sys", "libfuzzer-sys", "cc", "no-panic", "rustversion", "version_check", "anyhow", "getrandom", "zerocopy", "num-traits", "autocfg"]
+          allow-build-scripts = ["libc", "quote", "proc-macro2", "syn", "serde", "serde_json", "serde_derive", "semver", "thiserror", "bolero-generator-derive", "bolero-engine", "bolero", "bolero-afl", "bolero-honggfuzz", "bolero-libfuzzer", "bolero-libfuzzer-sys", "libfuzzer-sys", "wit-bindgen", "cc", "no-panic", "rustversion", "version_check", "anyhow", "getrandom", "zerocopy", "num-traits", "autocfg"]
           [sources]
           unknown-registry = "deny"
           unknown-git = "deny"
@@ -483,6 +498,13 @@ jobs:
               "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_commutative"], "ok": True}],
               "problems": [], "equivalent_mutants": []
           }, indent=2))
+          write("strict-rust.waivers.toml", '''[[waiver]]
+          id = "SR-W-0001"
+          file = "crates/app-core/src/lib.rs"
+          lint = "clippy::mem_forget"
+          reason = "no-panic proc-macro expands to core::mem::forget on its internal drop guard"
+          expires = "2099-12-31"
+          ''')
           run(["cargo", "generate-lockfile"])
           run(["cargo", "deny", "fetch", "db"])
           run(["cargo", "deny", "check", "--hide-inclusion-graph"], check=False)
@@ -599,7 +621,7 @@ jobs:
           [lints]
           workspace = true
           [dev-dependencies]
-          bolero = { path = "../bolero" }
+          bolero = { version = "0.1.0", path = "../bolero" }
           ''')
           write("crates/bolero/Cargo.toml", '''[package]
           name = "bolero"
@@ -858,7 +880,7 @@ jobs:
           [lints]
           workspace = true
           [dev-dependencies]
-          bolero = { path = "../bolero" }
+          bolero = { version = "0.1.0", path = "../bolero" }
           ''')
           write("crates/bolero/Cargo.toml", '''[package]
           name = "bolero"
