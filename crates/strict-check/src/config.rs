@@ -1,12 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::Deserialize;
 use walkdir::WalkDir;
 
 use crate::StrictCheckError;
@@ -60,13 +58,6 @@ impl ProofBackend {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct SpecConfig {
-    #[serde(default)]
-    pub require_review: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct HardenedConfig {
     #[serde(default)]
     pub bolero_harnesses: Vec<String>,
@@ -112,9 +103,6 @@ pub struct StrictRustConfig {
     pub mutation: MutationConfig,
     pub paths: PathsConfig,
     pub catalog: CatalogConfig,
-    pub agents: AgentsConfig,
-    #[serde(default)]
-    pub spec: SpecConfig,
     #[serde(default)]
     pub hardened: HardenedConfig,
     #[serde(default)]
@@ -131,14 +119,6 @@ impl StrictRustConfig {
     pub fn proof_backend(&self) -> Option<ProofBackend> {
         ProofBackend::parse(&self.proof.backend)
     }
-
-    #[must_use]
-    pub fn require_spec_review(&self) -> bool {
-        let tier = self.assurance_tier().unwrap_or(AssuranceTier::Standard);
-        self.spec
-            .require_review
-            .unwrap_or(tier != AssuranceTier::Standard)
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,8 +131,6 @@ pub struct MutationConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathsConfig {
-    pub builder_writable: Vec<String>,
-    pub builder_never: Vec<String>,
     pub protected: Vec<String>,
 }
 
@@ -165,13 +143,6 @@ pub struct CatalogConfig {
     pub dev: Vec<String>,
     #[serde(default)]
     pub proc_macro: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentsConfig {
-    #[serde(default)]
-    pub enabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -189,32 +160,6 @@ pub struct Waiver {
     pub lint: String,
     pub reason: String,
     pub expires: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct LockFile {
-    pub schema: u32,
-    pub strict_check_version: String,
-    pub locked_at: String,
-    pub review: String,
-    #[serde(default)]
-    pub files: BTreeMap<String, String>,
-    #[serde(default)]
-    pub tests: LockedTests,
-    #[serde(default)]
-    pub scenarios: LockedScenarios,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct LockedTests {
-    #[serde(default)]
-    pub names: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct LockedScenarios {
-    #[serde(default)]
-    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -240,16 +185,6 @@ pub fn load_config(root: &Path) -> Result<StrictRustConfig, StrictCheckError> {
     })?;
     toml::from_str(&content).map_err(|err| {
         StrictCheckError::Config(format!("failed to parse strict-rust.toml: {err}"))
-    })
-}
-
-pub fn load_lock(root: &Path) -> Result<LockFile, StrictCheckError> {
-    let path = root.join("strict-rust.lock");
-    let content = fs::read_to_string(&path).map_err(|err| {
-        StrictCheckError::Config(format!("failed to read strict-rust.lock: {err}"))
-    })?;
-    toml::from_str(&content).map_err(|err| {
-        StrictCheckError::Config(format!("failed to parse strict-rust.lock: {err}"))
     })
 }
 
@@ -281,58 +216,33 @@ pub fn load_waivers(root: &Path) -> Result<Vec<Waiver>, StrictCheckError> {
     Ok(parsed.waiver)
 }
 
-pub fn sha256_file_normalized(path: &Path) -> Result<String, io::Error> {
-    let bytes = fs::read(path)?;
-    Ok(sha256_bytes_normalized(&bytes))
-}
-
-#[must_use]
-pub fn sha256_bytes_normalized(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let normalized = normalize_line_endings(bytes);
-    let digest = Sha256::digest(normalized);
-    let mut out = String::with_capacity(71);
-    out.push_str("sha256:");
-    for byte in digest {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0f);
-        if let Some(ch) = HEX.get(hi) {
-            out.push(char::from(*ch));
-        }
-        if let Some(ch) = HEX.get(lo) {
-            out.push(char::from(*ch));
+pub(crate) fn ensure_no_symlink_components(
+    root: &Path,
+    rel_path: &str,
+) -> Result<(), StrictCheckError> {
+    let mut current = root.to_path_buf();
+    for component in Path::new(rel_path).components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(StrictCheckError::Config(format!(
+                "invalid path component in `{rel_path}`"
+            )));
+        };
+        current.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+        {
+            return Err(StrictCheckError::Config(format!(
+                "symlink component detected at `{}`",
+                normalize_rel_path(root, &current).unwrap_or_else(|| rel_path.to_owned())
+            )));
         }
     }
-    out
-}
-
-#[must_use]
-pub fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut iter = bytes.iter().copied().peekable();
-    while let Some(byte) = iter.next() {
-        if byte == b'\r' && iter.peek() == Some(&b'\n') {
-            continue;
-        }
-        out.push(byte);
-    }
-    out
+    Ok(())
 }
 
 #[must_use]
 pub fn today_utc_ymd() -> String {
     unix_secs_to_ymd(current_unix_secs())
-}
-
-#[must_use]
-pub fn utc_iso8601_now() -> String {
-    let secs = current_unix_secs();
-    let ymd = unix_secs_to_ymd(secs);
-    let day_secs = secs % 86_400;
-    let hour = day_secs / 3_600;
-    let minute = (day_secs % 3_600) / 60;
-    let second = day_secs % 60;
-    format!("{ymd}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn current_unix_secs() -> u64 {
@@ -347,7 +257,12 @@ pub fn unix_secs_to_ymd(secs: u64) -> String {
     let Ok(days) = i64::try_from(secs / 86_400) else {
         return String::from("1970-01-01");
     };
-    // Howard Hinnant's civil_from_days algorithm using checked integer math.
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Howard Hinnant's `civil_from_days` algorithm using checked integer math.
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let shifted_days = days.saturating_add(719_468);
     let era = if shifted_days >= 0 {
         shifted_days
@@ -380,7 +295,7 @@ pub fn unix_secs_to_ymd(secs: u64) -> String {
     } else {
         year_base
     };
-    format!("{year:04}-{month:02}-{day:02}")
+    (year, month, day)
 }
 
 #[must_use]
@@ -455,16 +370,47 @@ fn parse_workspace_globs(value: &toml::Value, key: &str) -> Vec<String> {
     entries
         .iter()
         .filter_map(toml::Value::as_str)
-        .map(str::to_owned)
+        .map(normalize_member_glob)
+        .filter(|pat| !pat.is_empty())
         .collect()
+}
+
+pub(crate) fn normalize_member_glob(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let has_leading_slash = replaced.starts_with('/');
+    let parts: Vec<&str> = replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.is_empty() {
+        return if has_leading_slash {
+            String::from("/")
+        } else {
+            String::from(".")
+        };
+    }
+    let joined = parts.join("/");
+    if has_leading_slash {
+        format!("/{joined}")
+    } else {
+        joined
+    }
 }
 
 fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, StrictCheckError> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        let glob = Glob::new(pattern).map_err(|err| {
-            StrictCheckError::Config(format!("invalid workspace {label} glob `{pattern}`: {err}"))
-        })?;
+        let glob = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .case_insensitive(cfg!(any(windows, target_os = "macos")))
+            .build()
+            .map_err(|err| {
+                StrictCheckError::Config(format!("invalid workspace {label} glob `{pattern}`: {err}"))
+            })?;
         let _ = builder.add(glob);
     }
     builder
@@ -480,10 +426,7 @@ fn collect_matching_members(
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        });
+        .filter_entry(|entry| !is_pruned_build_dir(root, entry.path()));
 
     for entry_result in walker {
         let Ok(entry) = entry_result else {
@@ -495,6 +438,13 @@ fn collect_matching_members(
     }
 
     Ok(members.into_iter().collect())
+}
+
+pub(crate) fn is_pruned_build_dir(root: &Path, entry_path: &Path) -> bool {
+    if entry_path.file_name().and_then(|name| name.to_str()) == Some(".git") {
+        return true;
+    }
+    entry_path == root.join("target")
 }
 
 fn classify_member_entry(
@@ -560,11 +510,29 @@ mod tests {
     }
 
     #[test]
-    fn sha256_normalizes_crlf_to_lf() {
-        let lf = sha256_bytes_normalized(b"line1\nline2\n");
-        let crlf = sha256_bytes_normalized(b"line1\r\nline2\r\n");
-        assert_eq!(lf, crlf);
-        assert!(lf.starts_with("sha256:"));
-        assert_eq!(lf.len(), 71);
+    fn normalize_member_glob_handles_dot_slash_and_trailing_slash() {
+        assert_eq!(normalize_member_glob("./crates/*"), "crates/*");
+        assert_eq!(normalize_member_glob("crates/app-core/"), "crates/app-core");
+        assert_eq!(normalize_member_glob("crates/./app-core"), "crates/app-core");
+        assert_eq!(normalize_member_glob("crates//app-core"), "crates/app-core");
+        assert_eq!(normalize_member_glob("/tmp/evil"), "/tmp/evil");
+        assert_eq!(normalize_member_glob("./"), ".");
+        assert_eq!(normalize_member_glob("."), ".");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::civil_from_days;
+
+    #[kani::proof]
+    fn prove_civil_from_days_bounds_and_monotonicity() {
+        let day: i64 = kani::any();
+        kani::assume((0..=2_932_895).contains(&day));
+        let (y1, m1, d1) = civil_from_days(day);
+        let (y2, m2, d2) = civil_from_days(day.saturating_add(1));
+        assert!((1..=12).contains(&m1));
+        assert!((1..=31).contains(&d1));
+        assert!((y1, m1, d1) < (y2, m2, d2));
     }
 }

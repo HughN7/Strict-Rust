@@ -5,8 +5,7 @@ use std::path::Path;
 use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
-use serde_json::{Value, json};
-use strict_check::config::sha256_file_normalized;
+use serde_json::Value;
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -128,7 +127,6 @@ struct FixtureOpts<'a> {
     app_core_uses_no_panic_dep: bool,
     app_core_lib: &'a str,
     app_core_behaviour_rs: &'a str,
-    app_core_test_name: &'a str,
     app_cli_bin: Option<(&'a str, bool)>,
 }
 
@@ -187,7 +185,6 @@ fn hardened_bolero_discovery_and_mock_execution() -> TestResult {
     let warn_dir = setup_hardened_fixture(&FixtureOpts {
         include_bolero_stub: true,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         ..default_opts()
     })?;
     let (warn_code, warn_rep) =
@@ -222,7 +219,6 @@ fn hardened_bolero_discovery_and_mock_execution() -> TestResult {
         require_bolero: true,
         include_bolero_stub: true,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         ..default_opts()
     })?;
     let (req_code, req_rep) = run_strict_json(req_dir.path(), &["verify", "--base", "HEAD"], None)?;
@@ -244,7 +240,6 @@ fn hardened_bolero_import_and_negative_ast_cases() -> TestResult {
     let imp_dir = setup_hardened_fixture(&FixtureOpts {
         include_bolero_stub: true,
         app_core_behaviour_rs: imported_behaviour,
-        app_core_test_name: "behaviour::sr_001_imported_check",
         ..default_opts()
     })?;
     let imp_mock = build_mock_cargo_bolero(0, "app-core", "sr_001_imported_check")?;
@@ -265,7 +260,6 @@ fn hardened_bolero_import_and_negative_ast_cases() -> TestResult {
     );
     let unrel_dir = setup_hardened_fixture(&FixtureOpts {
         app_core_behaviour_rs: unrelated_behaviour,
-        app_core_test_name: "behaviour::sr_001_unrelated_check",
         ..default_opts()
     })?;
     let (unrel_code, unrel_rep) = run_strict_json(
@@ -290,7 +284,6 @@ fn hardened_bolero_import_and_negative_ast_cases() -> TestResult {
     let out_dir = setup_hardened_fixture(&FixtureOpts {
         include_bolero_stub: true,
         app_core_behaviour_rs: outside_behaviour,
-        app_core_test_name: "behaviour::sr_001_plain",
         ..default_opts()
     })?;
     let (out_code, out_rep) =
@@ -310,7 +303,6 @@ fn hardened_no_panic_config_errors() -> TestResult {
         require_no_panic: true,
         include_bolero_stub: true,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         ..default_opts()
     })?;
     let (req_code, req_rep) = run_strict_json(
@@ -326,7 +318,6 @@ fn hardened_no_panic_config_errors() -> TestResult {
         no_panic_crates: &["app-core"],
         include_bolero_stub: true,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         ..default_opts()
     })?;
     let (no_attr_code, no_attr_rep) = run_strict_json(
@@ -358,7 +349,6 @@ fn hardened_no_panic_lib_gate() -> TestResult {
         app_core_uses_no_panic_dep: true,
         app_core_lib: lib_pass_src,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         ..default_opts()
     })?;
     let (pass_code, pass_rep) = run_strict_json(
@@ -384,7 +374,6 @@ fn hardened_no_panic_lib_gate() -> TestResult {
         app_core_uses_no_panic_dep: true,
         app_core_lib: lib_fail_src,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         ..default_opts()
     })?;
     let (fail_code, fail_rep) = run_strict_json(
@@ -414,7 +403,6 @@ fn hardened_no_panic_bin_only_gate() -> TestResult {
         include_bolero_stub: true,
         include_no_panic_stub: true,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         app_cli_bin: Some((bin_pass, true)),
         ..default_opts()
     })?;
@@ -438,7 +426,6 @@ fn hardened_no_panic_bin_only_gate() -> TestResult {
         include_bolero_stub: true,
         include_no_panic_stub: true,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         app_cli_bin: Some((bin_fail, true)),
         ..default_opts()
     })?;
@@ -463,14 +450,7 @@ fn hardened_nonexistent_bolero_harnesses_must_fail() -> TestResult {
     );
     fs::write(&toml_path, updated)?;
     run_ok_cmd(dir.path(), "cargo", &["generate-lockfile", "--offline"])?;
-    let lock_out = Command::cargo_bin("strict-check")?
-        .current_dir(dir.path())
-        .args(["lock", "--format", "json"])
-        .output()?;
-    if !lock_out.status.success() {
-        return Err("strict-check lock failed after setting bolero_harnesses".into());
-    }
-    run_ok_cmd(dir.path(), "git", &["add", "strict-rust.toml", "strict-rust.lock"])?;
+    run_ok_cmd(dir.path(), "git", &["add", "strict-rust.toml"])?;
     run_ok_cmd(dir.path(), "git", &["commit", "-m", "add nonexistent bolero_harnesses"])?;
 
     let (code, rep) = run_strict_json(dir.path(), &["verify", "--base", "HEAD"], None)?;
@@ -491,7 +471,6 @@ fn hardened_no_panic_renamed_dep_path_attr() -> TestResult {
         include_bolero_stub: true,
         include_no_panic_stub: true,
         app_core_behaviour_rs: BOLERO_BEHAVIOUR_RS,
-        app_core_test_name: "behaviour::sr_001_bolero_add",
         ..default_opts()
     })?;
     let manifest_path = dir.path().join("crates/app-core/Cargo.toml");
@@ -508,17 +487,6 @@ fn hardened_no_panic_renamed_dep_path_attr() -> TestResult {
     );
     write_file(dir.path(), "crates/app-core/src/lib.rs", renamed_lib)?;
     run_ok_cmd(dir.path(), "cargo", &["generate-lockfile", "--offline"])?;
-    let lock_out = Command::cargo_bin("strict-check")?
-        .current_dir(dir.path())
-        .args(["lock", "--format", "json"])
-        .output()?;
-    if !lock_out.status.success() {
-        return Err(format!(
-            "strict-check lock failed for renamed no-panic dep:\n{}",
-            String::from_utf8_lossy(&lock_out.stdout)
-        )
-        .into());
-    }
     run_ok_cmd(
         dir.path(),
         "git",
@@ -527,7 +495,6 @@ fn hardened_no_panic_renamed_dep_path_attr() -> TestResult {
             "crates/app-core/Cargo.toml",
             "crates/app-core/src/lib.rs",
             "Cargo.lock",
-            "strict-rust.lock",
         ],
     )?;
     run_ok_cmd(dir.path(), "git", &["commit", "-m", "rename no-panic dep to np"])?;
@@ -553,7 +520,6 @@ fn default_opts() -> FixtureOpts<'static> {
         app_core_uses_no_panic_dep: false,
         app_core_lib: "pub fn add_opt(left: u8, right: u8) -> Option<u8> {\n    left.checked_add(right)\n}\n",
         app_core_behaviour_rs: "#[test]\nfn sr_001_plain() {\n    assert_eq!(app_core::add_opt(1, 2), Some(3));\n}\n",
-        app_core_test_name: "behaviour::sr_001_plain",
         app_cli_bin: None,
     }
 }
@@ -568,7 +534,7 @@ fn setup_hardened_fixture(opts: &FixtureOpts<'_>) -> Result<TempDir, Box<dyn std
         .collect();
     let np_crates = format!("[{}]", quoted_crates.join(", "));
     let strict_toml = format!(
-        "schema = 1\nassurance = \"{}\"\nmin_publish_age_days = 7\n\n[hardened]\nrequire_bolero = {}\nrequire_no_panic = {}\nno_panic_crates = {np_crates}\n\n[mutation]\nunresolved_survivors_max = 0\nscore_soft_floor = 0.80\n\n[paths]\nbuilder_writable = [\"crates/*/src/**\"]\nbuilder_never = [\"crates/*/src/**/tests.rs\", \"crates/*/src/**/tests/**\", \"crates/shim-*/**\"]\nprotected = [\"crates/*/tests/**\", \"crates/*/src/**/tests.rs\", \"crates/*/Cargo.toml\", \"Cargo.toml\", \"Cargo.lock\", \"clippy.toml\", \"rust-toolchain.toml\", \"strict-rust.*\", \"spec/**\", \"review/**\"]\n\n[catalog]\nruntime = []\ndev = []\nproc_macro = []\n\n[agents]\nenabled = [\"claude\"]\n",
+        "schema = 1\nassurance = \"{}\"\nmin_publish_age_days = 7\n\n[hardened]\nrequire_bolero = {}\nrequire_no_panic = {}\nno_panic_crates = {np_crates}\n\n[mutation]\nunresolved_survivors_max = 0\nscore_soft_floor = 0.80\n\n[paths]\nprotected = [\"crates/*/tests/**\", \"crates/*/src/**/tests.rs\", \"crates/*/Cargo.toml\", \"Cargo.toml\", \"Cargo.lock\", \"clippy.toml\", \"rust-toolchain.toml\", \"strict-rust.*\", \"spec/**\"]\n\n[catalog]\nruntime = []\ndev = []\nproc_macro = []\n",
         opts.assurance, opts.require_bolero, opts.require_no_panic
     );
     write_file(dir, "Cargo.toml", ROOT_CARGO_TOML)?;
@@ -606,39 +572,13 @@ fn setup_hardened_fixture(opts: &FixtureOpts<'_>) -> Result<TempDir, Box<dyn std
         write_file(dir, "crates/app-cli/src/main.rs", main_rs)?;
     }
 
-    let spec_hash = sha256_file_normalized(&dir.join("spec/behaviour.md"))?;
-    let spec_rev = json!({
-        "schema": 1, "kind": "spec", "verdict": "pass",
-        "reviewer": { "tool": "claude", "model": "same-as-author", "fresh_session": true },
-        "spec_file": "spec/behaviour.md", "spec_hash": spec_hash,
-        "scenarios": [{ "id": "SR-001", "ok": true, "notes": "concrete postcondition" }], "problems": []
-    });
-    write_file(dir, "review/spec-001.json", &serde_json::to_string_pretty(&spec_rev)?)?;
-
-    let beh_hash = sha256_file_normalized(&dir.join("crates/app-core/tests/behaviour.rs"))?;
-    let test_rev = json!({
-        "schema": 1, "verdict": "pass",
-        "reviewer": { "tool": "claude", "model": "same-as-verifier", "fresh_session": true },
-        "files": { "crates/app-core/tests/behaviour.rs": beh_hash },
-        "scenarios": [{ "id": "SR-001", "tests": [opts.app_core_test_name], "ok": true }],
-        "problems": [], "equivalent_mutants": []
-    });
-    write_file(dir, "review/2026-12-25-001.json", &serde_json::to_string_pretty(&test_rev)?)?;
-
     run_ok_cmd(dir, "cargo", &["generate-lockfile", "--offline"])?;
-    let lock_out = Command::cargo_bin("strict-check")?
-        .current_dir(dir)
-        .args(["lock", "--format", "json"])
-        .output()?;
-    if !lock_out.status.success() {
-        return Err(format!("strict-check lock failed:\n{}", String::from_utf8_lossy(&lock_out.stdout)).into());
-    }
     run_ok_cmd(dir, "git", &["init"])?;
     run_ok_cmd(dir, "git", &["config", "user.name", "Hardened Tester"])?;
     run_ok_cmd(dir, "git", &["config", "user.email", "hardened@example.invalid"])?;
     run_ok_cmd(dir, "git", &["config", "core.autocrlf", "false"])?;
     run_ok_cmd(dir, "git", &["add", "."])?;
-    run_ok_cmd(dir, "git", &["commit", "-m", "locked hardened fixture"])?;
+    run_ok_cmd(dir, "git", &["commit", "-m", "clean hardened fixture"])?;
     Ok(tmp)
 }
 

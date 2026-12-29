@@ -27,11 +27,6 @@ const RULES: &[(&str, &str, &str)] = &[
         "Set `[toolchain]\\nchannel = \"MAJOR.MINOR.PATCH\"` in `rust-toolchain.toml`.",
     ),
     (
-        "SR-P-LOCK",
-        "A protected file does not match `strict-rust.lock` (warning in `fast`, error `SR-T-HASH` in `verify`).",
-        "Revert changes to locked files, or ask the human to re-run `strict-check lock` after a passing test review.",
-    ),
-    (
         "SR-P-ENV",
         "A dangerous compiler or cargo environment variable was set and neutralized by the env scrub.",
         "Unset RUSTFLAGS, CARGO_*_RUSTFLAGS, RUSTC_WRAPPER, CLIPPY_CONF_DIR, or mismatched RUSTUP_TOOLCHAIN.",
@@ -182,34 +177,24 @@ const RULES: &[(&str, &str, &str)] = &[
         "Read the diagnostic message and fix the underlying error or warning.",
     ),
     (
-        "SR-T-HASH",
-        "A file listed in `strict-rust.lock` is missing or its CRLF-normalized SHA-256 hash does not match.",
-        "Revert edits to locked files; only reviewed Verifier PRs locked by the human may update them.",
-    ),
-    (
-        "SR-T-NEW-PROTECTED",
-        "A protected path was added, modified, deleted, or renamed relative to the base ref without an authorized lock update.",
-        "Revert changes to protected paths or run a reviewed Verifier PR and `strict-check lock`.",
-    ),
-    (
-        "SR-T-LOCK-CHANGED",
-        "`strict-rust.lock` changed relative to the base ref (or `lock` was invoked) without a matching passing fresh-session review.",
-        "Produce a passing `review/<id>.json` in a fresh test-reviewer session matching all test hashes, then run `strict-check lock`.",
+        "SR-T-PROTECTED",
+        "A protected policy, config, spec, or test file matched by `[paths].protected` was changed relative to `--base` without `--allow-protected-changes`.",
+        "Revert changes to protected paths, or pass `--allow-protected-changes` in a reviewed spec/test/policy PR.",
     ),
     (
         "SR-T-NAMES",
-        "A test recorded in `strict-rust.lock` is missing from `cargo nextest list` output.",
-        "Restore the deleted test or `#[cfg(test)] mod tests;` declaration.",
+        "A test module under `src/**/tests.rs` or `src/**/tests/mod.rs` is disconnected, redirected, or macro-generated, or `cargo nextest list` failed.",
+        "Restore plain `#[cfg(test)] mod tests;` (and plain ancestor `mod` declarations) so all tests compile and run.",
     ),
     (
         "SR-T-SCENARIOS",
-        "Scenarios in `spec/behaviour.md` and locked tests must cover each other bidirectionally.",
-        "Ensure every `SR-NNN` scenario has a locked test named with `sr_nnn`, and every locked test names at least one scenario.",
+        "Scenarios in `spec/behaviour.md` and workspace tests must cover each other bidirectionally.",
+        "Ensure every `SR-NNN` scenario has a test named with `sr_nnn`, and every test names at least one scenario.",
     ),
     (
         "SR-T-FAIL",
         "One or more tests failed under `cargo nextest run`.",
-        "Fix the implementation so the locked tests pass; do not alter locked tests.",
+        "Fix the implementation so the tests pass; avoid altering tests without review.",
     ),
     (
         "SR-D-CATALOG",
@@ -238,8 +223,8 @@ const RULES: &[(&str, &str, &str)] = &[
     ),
     (
         "SR-M-SURVIVOR",
-        "A mutant in changed code survived all locked tests and is not listed as a reviewer-approved equivalent mutant.",
-        "Strengthen locked tests (through Verifier + Test-reviewer + human lock) to kill the mutant, or record an approved equivalent mutant.",
+        "A mutant in changed code survived all tests and is not listed as an equivalent mutant in `.cargo/mutants.toml`.",
+        "Strengthen tests to kill the mutant, or record an approved equivalent mutant in `.cargo/mutants.toml`.",
     ),
     (
         "SR-M-SCORE",
@@ -260,11 +245,6 @@ const RULES: &[(&str, &str, &str)] = &[
         "SR-SPEC-VAGUE",
         "Scenarios in `spec/behaviour.md` may not use ambiguous or untestable weasel words such as `properly`, `gracefully`, `as expected`, `fast`, `etc.`, or `TBD`.",
         "Replace vague qualifiers with concrete, measurable postconditions and boundary values.",
-    ),
-    (
-        "SR-SPEC-REVIEW",
-        "Spec review `review/spec-<id>.json` must be produced in a fresh `spec-reviewer` session matching the current `spec/behaviour.md` hash and scenarios.",
-        "Run a fresh `spec-reviewer` session to write a passing `review/spec-<id>.json` matching `spec/behaviour.md`.",
     ),
     (
         "SR-P-ASSURANCE",
@@ -301,6 +281,26 @@ const RULES: &[(&str, &str, &str)] = &[
         "Formal verification with `cargo kani` or `verus` failed or verified zero proofs for `[proof].core_crates`.",
         "Fix failing proof harnesses or add verified `#[kani::proof]` / `proof fn` items for the pure-core crates.",
     ),
+    (
+        "SR-INIT-EXISTS",
+        "`strict-check init` refuses to overwrite a directory that already contains `Cargo.toml`.",
+        "Run `strict-check init` inside a new empty directory.",
+    ),
+    (
+        "SR-INIT-IO",
+        "`strict-check init` failed to create a directory or write a template file.",
+        "Check write permissions and available disk space in the target directory.",
+    ),
+    (
+        "SR-INIT-LOCKFILE",
+        "`strict-check init` could not generate `Cargo.lock` automatically.",
+        "Run `cargo generate-lockfile` once dependencies are accessible.",
+    ),
+    (
+        "SR-INIT-DENY",
+        "`strict-check init` failed to update `deny.toml` `allow-build-scripts`.",
+        "Check write permissions on `deny.toml` and update `allow-build-scripts` manually if needed.",
+    ),
 ];
 
 #[must_use]
@@ -311,7 +311,7 @@ pub fn run_explain(rule_id: &str) -> Report {
         Finding::error(
             "SR-UNKNOWN-RULE",
             format!("unknown rule ID `{rule_id}`"),
-            "use a rule ID reported by `strict-check` (for example `SR-L-UNWRAP` or `SR-T-HASH`)",
+            "use a rule ID reported by `strict-check` (for example `SR-L-UNWRAP` or `SR-T-PROTECTED`)",
         )
     };
     Report::from_findings("explain", vec![finding], 0)

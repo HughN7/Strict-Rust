@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::config::normalize_line_endings;
 use crate::env_scrub::ScrubbedEnv;
 
 pub(crate) fn resolve_short_sha(root: &Path, base: &str, env: &ScrubbedEnv) -> String {
@@ -19,45 +17,127 @@ pub(crate) fn resolve_short_sha(root: &Path, base: &str, env: &ScrubbedEnv) -> S
     base.to_owned()
 }
 
-pub(crate) fn is_lock_changed_vs_base(
-    root: &Path,
-    base: &str,
-    env: &ScrubbedEnv,
-) -> Result<bool, String> {
-    let merge_base = resolve_merge_base(root, base, env)?;
-    is_file_changed_vs_rev(root, &merge_base, "strict-rust.lock", env)
-}
-
 pub(crate) fn collect_touched_paths(
     root: &Path,
     base: &str,
     env: &ScrubbedEnv,
 ) -> Result<BTreeSet<String>, String> {
     let merge_base = resolve_merge_base(root, base, env)?;
-    let mut paths = BTreeSet::new();
+    let prefix = resolve_repo_prefix(root, env)?;
+    let mut raw_paths = BTreeSet::new();
 
     let stdout_head = run_git_stdout_result(
         root,
         env,
         &["diff", "--no-ext-diff", "--no-color", "--name-status", "-z", &merge_base, "HEAD"],
     )?;
-    parse_name_status_z(&stdout_head, &mut paths);
+    parse_name_status_z(&stdout_head, &mut raw_paths);
 
     let stdout_work = run_git_stdout_result(
         root,
         env,
         &["diff", "--no-ext-diff", "--no-color", "--name-status", "-z", &merge_base],
     )?;
-    parse_name_status_z(&stdout_work, &mut paths);
+    parse_name_status_z(&stdout_work, &mut raw_paths);
 
     let stdout_status = run_git_stdout_result(
         root,
         env,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
     )?;
-    parse_porcelain_z(&stdout_status, &mut paths);
+    parse_porcelain_z(&stdout_status, &mut raw_paths);
 
+    let stdout_ignored = run_git_stdout_result(
+        root,
+        env,
+        &["status", "--porcelain", "-z", "--ignored=matching"],
+    )?;
+    parse_porcelain_z(&stdout_ignored, &mut raw_paths);
+
+    let mut paths = BTreeSet::new();
+    for raw in raw_paths {
+        let Some(rel) = strip_repo_prefix(&raw, &prefix) else {
+            continue;
+        };
+        if is_ignored_noise_path(&rel) {
+            continue;
+        }
+        if rel.ends_with('/') {
+            expand_ignored_dir(root, &rel, &mut paths);
+        } else {
+            paths.insert(rel);
+        }
+    }
     Ok(paths)
+}
+
+fn expand_ignored_dir(root: &Path, rel_dir: &str, out: &mut BTreeSet<String>) {
+    let dir_path = root.join(rel_dir.trim_end_matches('/'));
+    if !dir_path.is_dir() {
+        out.insert(rel_dir.to_owned());
+        return;
+    }
+    let walker = walkdir::WalkDir::new(&dir_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !crate::config::is_pruned_build_dir(root, entry.path()));
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+            continue;
+        }
+        if let Some(rel) = crate::config::normalize_rel_path(root, entry.path())
+            && !is_ignored_noise_path(&rel)
+        {
+            out.insert(rel);
+        }
+    }
+}
+
+pub(crate) fn list_files_at_base(
+    root: &Path,
+    base: &str,
+    env: &ScrubbedEnv,
+) -> Result<Vec<String>, String> {
+    let merge_base = resolve_merge_base(root, base, env)?;
+    let prefix = resolve_repo_prefix(root, env)?;
+    let stdout = run_git_stdout_result(
+        root,
+        env,
+        &["ls-tree", "-r", "--full-tree", "-z", "--name-only", &merge_base],
+    )?;
+    let mut out = Vec::new();
+    for raw in stdout.split('\0').filter(|entry| !entry.is_empty()) {
+        if let Some(rel) = strip_repo_prefix(raw, &prefix) {
+            out.push(rel);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_file_at_base(
+    root: &Path,
+    base: &str,
+    rel_path: &str,
+    env: &ScrubbedEnv,
+) -> Result<Option<String>, String> {
+    let merge_base = resolve_merge_base(root, base, env)?;
+    let prefix = resolve_repo_prefix(root, env)?;
+    let cleaned = rel_path.replace('\\', "/");
+    if cleaned.trim().is_empty() || cleaned.starts_with('/') || cleaned.contains("..") {
+        return Err(format!("invalid relative path `{rel_path}`"));
+    }
+    let repo_rel = format!("{prefix}{cleaned}");
+    let ls_stdout = run_git_stdout_result(
+        root,
+        env,
+        &["ls-tree", "-z", "--name-only", &merge_base, "--", &repo_rel],
+    )?;
+    if ls_stdout.trim_matches('\0').is_empty() {
+        return Ok(None);
+    }
+    let spec = format!("{merge_base}:{repo_rel}");
+    let content = run_git_stdout_result(root, env, &["show", &spec])?;
+    Ok(Some(content))
 }
 
 pub(crate) fn resolve_merge_base(
@@ -76,36 +156,14 @@ pub(crate) fn resolve_merge_base(
     Ok(sha)
 }
 
-pub(crate) fn is_file_changed_vs_rev(
-    root: &Path,
-    rev: &str,
-    rel_path: &str,
-    env: &ScrubbedEnv,
-) -> Result<bool, String> {
-    if rev.trim().is_empty() || rev.starts_with('-') {
-        return Err(format!("invalid git revision `{rev}`"));
+fn resolve_repo_prefix(root: &Path, env: &ScrubbedEnv) -> Result<String, String> {
+    let stdout = run_git_stdout_result(root, env, &["rev-parse", "--show-prefix"])?;
+    let cleaned = stdout.trim_end_matches(['\r', '\n']).replace('\\', "/");
+    if cleaned.is_empty() || cleaned.ends_with('/') {
+        Ok(cleaned)
+    } else {
+        Ok(format!("{cleaned}/"))
     }
-    if rel_path.trim().is_empty() {
-        return Err(String::from("empty relative path"));
-    }
-    let commit_ref = format!("{rev}^{{commit}}");
-    let _ = run_git_stdout_result(root, env, &["rev-parse", "--verify", &commit_ref])?;
-
-    let spec = format!("{rev}:{rel_path}");
-    let show_output = run_git_output(root, env, &["show", &spec])?;
-    if show_output.status.success() {
-        let Ok(disk_bytes) = fs::read(root.join(rel_path)) else {
-            return Ok(true);
-        };
-        return Ok(normalize_line_endings(&show_output.stdout) != normalize_line_endings(&disk_bytes));
-    }
-
-    let ls_stdout = run_git_stdout_result(root, env, &["ls-tree", "-z", "--name-only", rev, "--", rel_path])?;
-    if ls_stdout.is_empty() {
-        return Ok(root.join(rel_path).exists());
-    }
-    let stderr = String::from_utf8_lossy(&show_output.stderr);
-    Err(format!("git show `{spec}` failed: {}", stderr.trim()))
 }
 
 pub(crate) fn run_git_stdout_result(
@@ -125,6 +183,21 @@ pub(crate) fn run_git_stdout_result(
         return Err(format!("git {:?} failed: {msg}", args));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn strip_repo_prefix(raw: &str, prefix: &str) -> Option<String> {
+    let cleaned = raw.replace('\\', "/");
+    if prefix.is_empty() {
+        return Some(cleaned);
+    }
+    cleaned.strip_prefix(prefix).map(str::to_owned)
+}
+
+fn is_ignored_noise_path(rel: &str) -> bool {
+    rel == "target"
+        || rel.starts_with("target/")
+        || rel == ".git"
+        || rel.starts_with(".git/")
 }
 
 fn run_git_output(
@@ -207,13 +280,29 @@ mod tests {
 
         let mut porcelain_out = BTreeSet::new();
         parse_porcelain_z(
-            "?? crates/a/tests/rogue.rs\0R  new.rs\0old.rs\0?? arrow -> file.rs\0",
+            "?? crates/a/tests/rogue.rs\0R  new.rs\0old.rs\0!! .config/nextest.toml\0",
             &mut porcelain_out,
         );
         assert!(porcelain_out.contains("crates/a/tests/rogue.rs"));
         assert!(porcelain_out.contains("old.rs"));
         assert!(porcelain_out.contains("new.rs"));
-        assert!(porcelain_out.contains("arrow -> file.rs"));
+        assert!(porcelain_out.contains(".config/nextest.toml"));
+    }
+
+    #[test]
+    fn strip_repo_prefix_scopes_to_workspace_subdir() {
+        assert_eq!(
+            strip_repo_prefix("sub/app/Cargo.toml", "sub/app/"),
+            Some(String::from("Cargo.toml"))
+        );
+        assert_eq!(strip_repo_prefix("other/Cargo.toml", "sub/app/"), None);
+        assert_eq!(
+            strip_repo_prefix("Cargo.toml", ""),
+            Some(String::from("Cargo.toml"))
+        );
+        assert!(is_ignored_noise_path("target/debug/foo"));
+        assert!(is_ignored_noise_path(".git/config"));
+        assert!(!is_ignored_noise_path(".config/nextest.toml"));
     }
 
     #[test]
@@ -225,6 +314,5 @@ mod tests {
         let env = crate::env_scrub::scrub_current_env(None);
         assert!(resolve_merge_base(tmp_dir.path(), "nonexistent-ref", &env).is_err());
         assert!(resolve_merge_base(tmp_dir.path(), "--evil-flag", &env).is_err());
-        assert!(is_lock_changed_vs_base(tmp_dir.path(), "HEAD", &env).is_err());
     }
 }

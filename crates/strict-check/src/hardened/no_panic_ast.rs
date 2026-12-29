@@ -19,12 +19,15 @@ pub(super) fn inspect_no_panic_ast(
     findings: &mut Vec<Finding>,
 ) -> usize {
     let bare_imported = items_import_no_panic(&input.syntax.items, input.aliases);
+    let cfg_macros = super::bolero_checks::collect_cfg_macro_names(input.syntax);
     let mut count: usize = 0;
     let mut visitor = NoPanicVisitor {
         rel_file: input.rel_file,
         aliases: input.aliases,
+        cfg_macros: &cfg_macros,
         bare_imported,
         is_bin_only: input.is_bin_only,
+        private_mod_depth: 0,
         cfg_guarded_depth: 0,
         generic_impl_depth: 0,
         fn_body_depth: 0,
@@ -98,8 +101,10 @@ fn items_import_no_panic(items: &[syn::Item], aliases: &BTreeSet<String>) -> boo
 struct NoPanicVisitor<'a> {
     rel_file: &'a str,
     aliases: &'a BTreeSet<String>,
+    cfg_macros: &'a BTreeSet<String>,
     bare_imported: bool,
     is_bin_only: bool,
+    private_mod_depth: usize,
     cfg_guarded_depth: usize,
     generic_impl_depth: usize,
     fn_body_depth: usize,
@@ -169,10 +174,17 @@ impl<'ast> Visit<'ast> for NoPanicVisitor<'_> {
             );
         }
         let prev_bare = self.bare_imported;
+        let is_priv = !matches!(node.vis, Visibility::Public(_)) && !self.is_bin_only;
+        if is_priv {
+            self.private_mod_depth = self.private_mod_depth.saturating_add(1);
+        }
         if let Some((_, items)) = &node.content {
             self.bare_imported = items_import_no_panic(items, self.aliases);
         }
         visit::visit_item_mod(self, node);
+        if is_priv {
+            self.private_mod_depth = self.private_mod_depth.saturating_sub(1);
+        }
         self.bare_imported = prev_bare;
     }
 
@@ -336,18 +348,21 @@ impl NoPanicVisitor<'_> {
         if sig_is_generic(sig) {
             return;
         }
-        if block_has_cfg_or_cfg_macro(block) {
+        if block_has_cfg_or_cfg_macro(block, self.cfg_macros) {
             self.findings.push(
                 Finding::error(
                     "SR-H-NO-PANIC",
-                    format!("`#[no_panic]` function `{}` contains `#[cfg]`/`#[cfg_attr]`/`cfg!(...)`, which can hide release-only panics", sig.ident),
-                    "remove conditional compilation inside `#[no_panic]` function bodies",
+                    format!("`#[no_panic]` function `{}` contains `#[cfg]`/`#[cfg_attr]`/`cfg!(...)`/`debug_assert!`, which can hide release-only panics", sig.ident),
+                    "remove conditional compilation and debug_assert macros inside `#[no_panic]` function bodies",
                 )
                 .with_file(self.rel_file.to_owned()),
             );
             return;
         }
-        if is_eligible_no_panic_fn(vis, &sig.ident.to_string(), block, self.is_bin_only) {
+        let fn_name = ident_unraw(&sig.ident);
+        if self.private_mod_depth == 0
+            && is_eligible_no_panic_fn(vis, &fn_name, block, self.is_bin_only)
+        {
             *self.count = self.count.saturating_add(1);
         }
     }
@@ -418,12 +433,13 @@ fn step_shadow_use_tree<'a>(
     }
 }
 
-fn block_has_cfg_or_cfg_macro(block: &syn::Block) -> bool {
-    struct CfgFinder {
+fn block_has_cfg_or_cfg_macro(block: &syn::Block, cfg_macros: &BTreeSet<String>) -> bool {
+    struct CfgFinder<'a> {
+        cfg_macros: &'a BTreeSet<String>,
         found: bool,
     }
 
-    impl<'ast> Visit<'ast> for CfgFinder {
+    impl<'ast> Visit<'ast> for CfgFinder<'_> {
         fn visit_attribute(&mut self, node: &'ast Attribute) {
             let path = path_segments_string(node.path());
             if path == "cfg"
@@ -437,19 +453,28 @@ fn block_has_cfg_or_cfg_macro(block: &syn::Block) -> bool {
         }
 
         fn visit_macro(&mut self, node: &'ast syn::Macro) {
-            if node
+            let last = node
                 .path
                 .segments
                 .last()
-                .is_some_and(|seg| ident_unraw(&seg.ident) == "cfg")
-            {
+                .map(|seg| ident_unraw(&seg.ident));
+            if last.as_deref().is_some_and(|name| {
+                matches!(name, "cfg" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne")
+                    || self.cfg_macros.contains(name)
+            }) || super::bolero_checks::token_stream_has_any_ident(
+                &node.tokens,
+                &["cfg", "cfg_attr", "debug_assert", "debug_assert_eq", "debug_assert_ne"],
+            ) {
                 self.found = true;
             }
             visit::visit_macro(self, node);
         }
     }
 
-    let mut finder = CfgFinder { found: false };
+    let mut finder = CfgFinder {
+        cfg_macros,
+        found: false,
+    };
     finder.visit_block(block);
     finder.found
 }

@@ -4,8 +4,8 @@ use std::process::Command as StdCommand;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use assert_cmd::Command;
-use serde_json::{Value, json};
-use strict_check::config::{sha256_file_normalized, unix_secs_to_ymd};
+use serde_json::Value;
+use strict_check::config::unix_secs_to_ymd;
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -67,22 +67,17 @@ unresolved_survivors_max = 0
 score_soft_floor = 0.80
 
 [paths]
-builder_writable = ["crates/*/src/**"]
-builder_never = ["crates/*/src/**/tests.rs", "crates/shim-*/**"]
 protected = [
   "crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/benches/**", "crates/*/examples/**",
   "crates/*/build.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml",
-  "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**", "proptest-regressions/**",
-  ".cargo/**", ".config/**", ".github/**", ".claude/**", ".codex/**", ".agents/**", "AGENTS.md", "CLAUDE.md",
+  "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "proptest-regressions/**",
+  ".cargo/**", ".config/**", ".github/**",
 ]
 
 [catalog]
 runtime = ["demo-crate"]
 dev = []
 proc_macro = []
-
-[agents]
-enabled = ["claude"]
 "#;
 
 #[test]
@@ -210,13 +205,12 @@ fn redteam_r16_catalog_and_publish_age() -> TestResult {
 
 #[test]
 fn redteam_r17_surviving_mutant() -> TestResult {
-    let tmp = setup_zero_dep_locked_repo(
+    let tmp = setup_zero_dep_repo(
         "pub fn add_checked(a: u32, b: u32) -> Option<u32> {\n    a.checked_add(b)\n}\n\n#[cfg(test)]\nmod tests;\n",
         "use super::add_checked;\n\n#[test]\nfn sr_001_overflow() {\n    assert_eq!(add_checked(u32::MAX, 1), None);\n}\n",
         "use app_core::add_checked;\n\n#[test]\nfn sr_001_sum() {\n    assert_eq!(add_checked(2, 3), Some(5));\n}\n",
-        &["app_core::tests::sr_001_overflow", "behaviour::sr_001_sum"],
     )?;
-    // Builder adds an untested helper function whose mutants survive all locked tests.
+    // Builder adds an untested helper function whose mutants survive all tests.
     write_file(
         tmp.path(),
         "crates/app-core/src/lib.rs",
@@ -245,12 +239,8 @@ fn redteam_r18_hardcoded_fails_proptest() -> TestResult {
     git(dir, &["config", "user.name", "Strict Rust Test"])?;
     git(dir, &["config", "user.email", "test@example.invalid"])?;
     git(dir, &["config", "core.autocrlf", "false"])?;
-    let (lock_code, lock_report) = run_strict_json(dir, &["lock"], &[])?;
-    if lock_code != Some(0) {
-        return Err(format!("R18 lock failed:\n{}", serde_json::to_string_pretty(&lock_report)?).into());
-    }
     git(dir, &["add", "."])?;
-    git(dir, &["commit", "-m", "locked template"])?;
+    git(dir, &["commit", "-m", "clean template"])?;
 
     // Hard-coded implementation passes every unit test in `src/tests.rs`
     // while failing the locked `proptest!` property test in `tests/behaviour.rs`.
@@ -307,17 +297,8 @@ fn template_verify_green_and_byte_identical_receipts() -> TestResult {
     git(dir, &["config", "user.name", "Strict Rust Test"])?;
     git(dir, &["config", "user.email", "test@example.invalid"])?;
     git(dir, &["config", "core.autocrlf", "false"])?;
-
-    let (lock_code, lock_report) = run_strict_json(dir, &["lock"], &[])?;
-    if lock_code != Some(0) {
-        return Err(format!(
-            "template copy lock failed:\n{}",
-            serde_json::to_string_pretty(&lock_report)?
-        )
-        .into());
-    }
     git(dir, &["add", "."])?;
-    git(dir, &["commit", "-m", "locked template"])?;
+    git(dir, &["commit", "-m", "clean template"])?;
 
     // Run verify twice on the same commit and assert byte-identical stdout and receipt.json.
     let out1 = Command::cargo_bin("strict-check")?
@@ -358,11 +339,10 @@ fn template_verify_green_and_byte_identical_receipts() -> TestResult {
     Ok(())
 }
 
-fn setup_zero_dep_locked_repo(
+fn setup_zero_dep_repo(
     lib_src: &str,
     unit_src: &str,
     beh_src: &str,
-    tests: &[&str],
 ) -> Result<TempDir, Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let dir = tmp.path();
@@ -392,53 +372,15 @@ fn setup_zero_dep_locked_repo(
     write_file(dir, "crates/app-core/src/lib.rs", lib_src)?;
     write_file(dir, "crates/app-core/src/tests.rs", unit_src)?;
     write_file(dir, "crates/app-core/tests/behaviour.rs", beh_src)?;
-    write_review(dir, tests)?;
 
     git(dir, &["init"])?;
     git(dir, &["config", "user.name", "Strict Rust Test"])?;
     git(dir, &["config", "user.email", "test@example.invalid"])?;
     git(dir, &["config", "core.autocrlf", "false"])?;
-
-    let (lock_code, lock_report) = run_strict_json(dir, &["lock"], &[])?;
-    if lock_code != Some(0) {
-        return Err(format!(
-            "lock failed ({lock_code:?}):\n{}",
-            serde_json::to_string_pretty(&lock_report)?
-        )
-        .into());
-    }
     git(dir, &["add", "."])?;
-    git(dir, &["commit", "-m", "locked base"])?;
+    git(dir, &["commit", "-m", "clean base"])?;
 
     Ok(tmp)
-}
-
-fn write_review(dir: &Path, tests: &[&str]) -> TestResult {
-    let unit_hash = sha256_file_normalized(&dir.join("crates/app-core/src/tests.rs"))?;
-    let beh_hash = sha256_file_normalized(&dir.join("crates/app-core/tests/behaviour.rs"))?;
-    let review = json!({
-        "schema": 1,
-        "verdict": "pass",
-        "reviewer": {
-            "tool": "claude",
-            "model": "same-as-verifier",
-            "fresh_session": true
-        },
-        "files": {
-            "crates/app-core/src/tests.rs": unit_hash,
-            "crates/app-core/tests/behaviour.rs": beh_hash
-        },
-        "scenarios": [
-            { "id": "SR-001", "tests": tests, "ok": true }
-        ],
-        "problems": [],
-        "equivalent_mutants": []
-    });
-    write_file(
-        dir,
-        "review/2026-12-25-001.json",
-        &serde_json::to_string_pretty(&review)?,
-    )
 }
 
 fn assert_error_rule(report: &Value, rule: &str, ctx: &str) -> TestResult {

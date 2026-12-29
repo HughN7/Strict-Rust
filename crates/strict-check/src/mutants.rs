@@ -4,19 +4,16 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::config::{LockFile, StrictRustConfig};
+use crate::config::StrictRustConfig;
 use crate::env_scrub::ScrubbedEnv;
 use crate::mutants_diff::{collect_src_diff, diff_has_code_lines};
 use crate::output::{Finding, Severity};
-use crate::review::ReviewFile;
 
 pub struct MutationRequest<'a> {
     pub root: &'a Path,
     pub base: &'a str,
     pub env: &'a ScrubbedEnv,
     pub config: &'a StrictRustConfig,
-    pub lock_doc: &'a LockFile,
-    pub review_doc: Option<&'a ReviewFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +68,7 @@ struct Tally {
     killed: usize,
     equivalent: usize,
     unresolved: usize,
+    unviable: usize,
 }
 
 #[must_use]
@@ -106,7 +104,7 @@ pub fn run_mutation_gate(req: &MutationRequest<'_>) -> MutationSummary {
         .saturating_add(tally.equivalent)
         .saturating_add(tally.unresolved);
 
-    if found == 0 && diff_has_code_lines(&diff) {
+    if found == 0 && tally.unviable == 0 && diff_has_code_lines(&diff) {
         findings.push(Finding::error(
             "SR-M-NONE",
             "src/ changed, but cargo-mutants found zero mutants",
@@ -140,11 +138,11 @@ fn tally_outcomes(
     let mut unresolved_findings = Vec::new();
     let mut outcome_ctx = OutcomeCtx {
         config_excludes,
-        review_doc: req.review_doc,
         tally: Tally {
             killed: 0,
             equivalent: 0,
             unresolved: 0,
+            unviable: 0,
         },
         findings,
         unresolved_findings: &mut unresolved_findings,
@@ -205,15 +203,12 @@ fn invoke_cargo_mutants(
     mutants_out_dir: &Path,
     findings: &mut Vec<Finding>,
 ) -> Option<OutcomesFile> {
-    let filterset = build_nextest_filterset(&req.lock_doc.tests.names);
     let mut cmd = Command::new("cargo");
     cmd.current_dir(req.root).args([
-        "mutants", "--workspace", "--no-config", "--in-diff", "target/strict-rust/sr.diff",
+        "mutants", "--workspace", "--all-features", "--no-config", "--in-diff", "target/strict-rust/sr.diff",
         "--test-tool", "nextest", "--timeout", "60", "--no-shuffle", "-o", "target/strict-rust",
+        "--", "--ignore-default-filter",
     ]);
-    if !filterset.is_empty() {
-        cmd.args(["--", "-E", &filterset]);
-    }
     req.env.apply_to_command(&mut cmd);
 
     let output = match cmd.output() {
@@ -252,19 +247,6 @@ fn invoke_cargo_mutants(
         },
         Some,
     )
-}
-
-#[must_use]
-pub fn build_nextest_filterset(test_names: &[String]) -> String {
-    let mut clauses = Vec::new();
-    for name in test_names {
-        if let Some((bin, test)) = name.split_once("::") {
-            clauses.push(format!("(binary(={bin}) & test(={test}))"));
-        } else {
-            clauses.push(format!("test(={name})"));
-        }
-    }
-    clauses.join(" | ")
 }
 
 fn load_and_validate_mutants_excludes(root: &Path, findings: &mut Vec<Finding>) -> Vec<String> {
@@ -313,15 +295,15 @@ fn collect_valid_exclude_re(
     };
     for item in items {
         match item.as_str() {
-            Some(pat) if !pat.trim().is_empty() => excludes.push(pat.to_owned()),
-            _ => findings.push(Finding::error("SR-M-SURVIVOR", "`.cargo/mutants.toml` `exclude_re` entries must be non-empty strings", "remove empty or non-string entries from `exclude_re`").with_file(".cargo/mutants.toml")),
+            Some(pat) if is_specific_exclude_pattern(pat) => excludes.push(pat.trim().to_owned()),
+            Some(pat) => findings.push(Finding::error("SR-M-SURVIVOR", format!("overly broad or invalid `.cargo/mutants.toml` `exclude_re` entry `{pat}`"), "scope each entry to at least 8 chars containing `file: ...` or `in fn_name: <replacement>`").with_file(".cargo/mutants.toml")),
+            None => findings.push(Finding::error("SR-M-SURVIVOR", "`.cargo/mutants.toml` `exclude_re` entries must be non-empty strings", "remove empty or non-string entries from `exclude_re`").with_file(".cargo/mutants.toml")),
         }
     }
 }
 
 struct OutcomeCtx<'a> {
     config_excludes: &'a [String],
-    review_doc: Option<&'a ReviewFile>,
     tally: Tally,
     findings: &'a mut Vec<Finding>,
     unresolved_findings: &'a mut Vec<Finding>,
@@ -330,7 +312,7 @@ struct OutcomeCtx<'a> {
 fn record_mutant_outcome(ctx: &mut OutcomeCtx<'_>, outcome: MutantOutcome) {
     if outcome.scenario.as_str() == Some("Baseline") || outcome.scenario.get("Baseline").is_some() {
         if outcome.summary != "Success" {
-            ctx.findings.push(Finding::error("SR-T-FAIL", format!("cargo-mutants baseline run failed ({})", outcome.summary), "ensure all locked tests pass before mutation testing").with_file("target/strict-rust/mutants.out/outcomes.json"));
+            ctx.findings.push(Finding::error("SR-T-FAIL", format!("cargo-mutants baseline run failed ({})", outcome.summary), "ensure all tests pass before mutation testing").with_file("target/strict-rust/mutants.out/outcomes.json"));
         }
         return;
     }
@@ -338,8 +320,12 @@ fn record_mutant_outcome(ctx: &mut OutcomeCtx<'_>, outcome: MutantOutcome) {
     let Some(mutant_val) = outcome.scenario.get("Mutant") else {
         return;
     };
-    let Ok(mutant) = serde_json::from_value::<MutantInfo>(mutant_val.clone()) else {
-        return;
+    let mutant = match serde_json::from_value::<MutantInfo>(mutant_val.clone()) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            ctx.findings.push(Finding::error("SR-M-NONE", format!("failed to parse mutant record in outcomes.json: {err}"), "inspect target/strict-rust/mutants.out/outcomes.json").with_file("target/strict-rust/mutants.out/outcomes.json"));
+            return;
+        }
     };
     let file = mutant.file.replace('\\', "/");
     let line = mutant.span.as_ref().map(|span| span.start.line);
@@ -349,27 +335,27 @@ fn record_mutant_outcome(ctx: &mut OutcomeCtx<'_>, outcome: MutantOutcome) {
         .as_ref()
         .map_or("", |func| func.function_name.as_str());
     let desc = if fn_name.is_empty() {
-        mutant.replacement.clone()
+        format!("{file}: {}", mutant.replacement)
     } else {
-        format!("in {fn_name}: {}", mutant.replacement)
+        format!("{file}: in {fn_name}: {}", mutant.replacement)
     };
 
     match outcome.summary.as_str() {
         "CaughtMutant" => ctx.tally.killed = ctx.tally.killed.saturating_add(1),
         "MissedMutant"
-            if is_approved_equivalent(&desc, &mutant.replacement, ctx.config_excludes, ctx.review_doc) =>
+            if is_approved_equivalent(&desc, ctx.config_excludes) =>
         {
             ctx.tally.equivalent = ctx.tally.equivalent.saturating_add(1);
         }
         "MissedMutant" => {
             ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
-            ctx.unresolved_findings.push(Finding::error("SR-M-SURVIVOR", format!("surviving mutant: {desc}"), "strengthen locked tests (via Verifier + Test-reviewer + human lock) to kill this mutant").with_file(file).with_span(line, col));
+            ctx.unresolved_findings.push(Finding::error("SR-M-SURVIVOR", format!("surviving mutant: {desc}"), "strengthen tests to kill this mutant, or record an approved equivalent mutant in .cargo/mutants.toml").with_file(file).with_span(line, col));
         }
         "Timeout" => {
             ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
             ctx.unresolved_findings.push(Finding::error("SR-M-SURVIVOR", format!("mutant timed out before being killed: {desc}"), "investigate the timeout or tighten the test suite").with_file(file).with_span(line, col));
         }
-        "Unviable" => {}
+        "Unviable" => ctx.tally.unviable = ctx.tally.unviable.saturating_add(1),
         _ => {
             ctx.tally.unresolved = ctx.tally.unresolved.saturating_add(1);
             ctx.unresolved_findings.push(Finding::error("SR-M-SURVIVOR", format!("unresolved mutant ({}): {desc}", outcome.summary), "inspect target/strict-rust/mutants.out for details").with_file(file).with_span(line, col));
@@ -393,35 +379,39 @@ fn emit_unresolved_findings(
     }
 }
 
-fn is_approved_equivalent(
-    desc: &str,
-    replacement: &str,
-    config_excludes: &[String],
-    review_doc: Option<&ReviewFile>,
-) -> bool {
-    let Some(review) = review_doc else {
-        return false;
-    };
-    let is_specific = |pat: &str| {
-        pat.len() >= 4
-            && !matches!(pat, "true" | "false" | "None" | "Some" | "in " | "return")
-    };
-    let matching_review: Vec<&str> = review
-        .equivalent_mutants
-        .iter()
-        .map(|eq| eq.mutant.trim())
-        .filter(|pat| is_specific(pat) && (desc.contains(*pat) || replacement.contains(*pat)))
-        .collect();
-    let matching_config: Vec<&str> = config_excludes
+fn is_approved_equivalent(desc: &str, config_excludes: &[String]) -> bool {
+    config_excludes
         .iter()
         .map(|raw| raw.trim())
-        .filter(|pat| is_specific(pat) && (desc.contains(*pat) || replacement.contains(*pat)))
-        .collect();
-    matching_review.iter().any(|rev_pat| {
-        matching_config
-            .iter()
-            .any(|cfg_pat| *rev_pat == *cfg_pat || rev_pat.contains(*cfg_pat) || cfg_pat.contains(*rev_pat))
-    })
+        .any(|pat| is_specific_exclude_pattern(pat) && desc.contains(pat))
+}
+
+fn is_specific_exclude_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 8 {
+        return false;
+    }
+    let Some((left, right)) = trimmed.split_once(": ") else {
+        return false;
+    };
+    let lhs = left.trim();
+    let rhs = right.trim();
+    if lhs.starts_with('.') || rhs.len() < 4 {
+        return false;
+    }
+    if let Some(stem) = lhs.strip_suffix(".rs") {
+        if stem.len() < 2 {
+            return false;
+        }
+        return if rhs.starts_with("in ") {
+            rhs.split_once(": ").is_some_and(|(fn_part, repl)| {
+                fn_part.trim().len() >= 5 && repl.trim().len() >= 2
+            })
+        } else {
+            true
+        };
+    }
+    lhs.starts_with("in ") && lhs.len() >= 5
 }
 
 fn check_mutation_score(killed: usize, denom: usize, soft_floor: f64, findings: &mut Vec<Finding>) {
@@ -453,78 +443,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_nextest_filterset_from_locked_names() {
-        let names = vec![
-            String::from("app_core::tests::sr_001_a"),
-            String::from("behaviour::sr_002_b"),
-        ];
-        assert_eq!(
-            build_nextest_filterset(&names),
-            "(binary(=app_core) & test(=tests::sr_001_a)) | (binary(=behaviour) & test(=sr_002_b))"
-        );
-    }
-
-    #[test]
-    fn approved_equivalent_rejects_empty_and_reversed_patterns() {
-        let review = ReviewFile {
-            schema: 1,
-            verdict: String::from("pass"),
-            reviewer: crate::review::ReviewerMeta {
-                tool: String::from("claude"),
-                model: String::from("m"),
-                fresh_session: true,
-            },
-            files: std::collections::BTreeMap::new(),
-            scenarios: Vec::new(),
-            problems: Vec::new(),
-            equivalent_mutants: vec![crate::review::EquivalentMutant {
-                mutant: String::new(),
-                reason: String::from("empty"),
-            }],
-        };
-        assert!(!is_approved_equivalent(
-            "in foo: 1",
-            "1",
-            &[String::new()],
-            Some(&review),
-        ));
-
-        let review_rev = ReviewFile {
-            equivalent_mutants: vec![crate::review::EquivalentMutant {
-                mutant: String::from("replace bar with 1"),
-                reason: String::from("other fn"),
-            }],
-            ..review
-        };
-        assert!(!is_approved_equivalent(
-            "in foo: 1",
-            "1",
-            &[String::from("1")],
-            Some(&review_rev),
-        ));
-
-        let review_generic = ReviewFile {
-            equivalent_mutants: vec![
-                crate::review::EquivalentMutant {
-                    mutant: String::from("0"),
-                    reason: String::from("too short"),
-                },
-                crate::review::EquivalentMutant {
-                    mutant: String::from("return"),
-                    reason: String::from("generic keyword"),
-                },
-                crate::review::EquivalentMutant {
-                    mutant: String::from("true"),
-                    reason: String::from("generic bool"),
-                },
-            ],
-            ..review_rev
-        };
-        assert!(!is_approved_equivalent(
-            "in foo: return true",
-            "return true",
-            &[String::from("0"), String::from("return"), String::from("true")],
-            Some(&review_generic),
+    fn approved_equivalent_rejects_empty_and_broad_patterns() {
+        assert!(!is_approved_equivalent("crates/a/src/lib.rs: in foo: 1", &[String::new()]));
+        for broad in [
+            "0",
+            "return",
+            "true",
+            ": true",
+            "Some(",
+            "in a",
+            "Ok(())",
+            "Default::default()",
+            ".rs: in a",
+            "crates/a/src/lib.rs: in foo",
+        ] {
+            assert!(
+                !is_approved_equivalent("crates/a/src/lib.rs: in alpha: Some(true)", &[String::from(broad)]),
+                "expected `{broad}` to be rejected"
+            );
+        }
+        assert!(is_approved_equivalent(
+            "crates/a/src/lib.rs: in foo: replace foo with 0",
+            &[String::from("crates/a/src/lib.rs: in foo: replace foo with 0")],
         ));
     }
 

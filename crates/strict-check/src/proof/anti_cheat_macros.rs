@@ -9,6 +9,7 @@ use crate::output::Finding;
 use crate::scanner::macros::extract_macro_attr_stream;
 
 use super::anti_cheat_assume::{ScopeState, validate_kani_assume_tokens};
+use super::anti_cheat_collect::{has_metavar_cfg_attr, is_forbidden_macro_cheat_token};
 use super::shared::{
     IncludeRef, cfg_tokens_forbid_proof_skip, emit_cheat, extract_attr_mod_paths, ident_unraw,
     is_forbidden_cheat_attr, read_colon_path, scan_attr_tokens_fallback, syn_path_normalized,
@@ -19,6 +20,7 @@ pub(super) struct MacroScanCtx<'a> {
     pub in_kani: bool,
     pub scope: &'a ScopeState,
     pub is_macro_def: bool,
+    pub helpers: Option<&'a super::anti_cheat_helpers::HelperTable>,
     pub findings: &'a mut Vec<Finding>,
 }
 
@@ -40,6 +42,14 @@ fn step_macro_tree(
     stack: &mut Vec<TokenStream>,
 ) -> usize {
     if let Some((advance, attr_stream, _is_inner)) = extract_macro_attr_stream(trees, pos) {
+        if has_metavar_cfg_attr(&attr_stream) {
+            emit_cheat(
+                ctx.findings,
+                ctx.rel_file,
+                trees.get(pos).map_or_else(Span::call_site, TokenTree::span),
+                "macro-generated dynamic `#[cfg($...)]` or `#[cfg_attr($..., ...)]` can bypass verification",
+            );
+        }
         match syn::parse2::<Meta>(attr_stream.clone()) {
             Ok(meta) => check_meta_for_cheat(ctx.rel_file, meta, ctx.findings),
             Err(_) => scan_attr_tokens_fallback(ctx.rel_file, &attr_stream, ctx.findings),
@@ -121,6 +131,18 @@ fn check_macro_cheat_ident(ctx: &mut MacroScanCtx<'_>, ident: &proc_macro2::Iden
             ctx.rel_file,
             ident.span(),
             format!("suspicious proof-cheat token `{name}` inside macro invocation/definition is forbidden"),
+        );
+    }
+    if ctx.in_kani
+        && !ctx.is_macro_def
+        && let Some(helpers) = ctx.helpers
+        && !helpers.candidate_names(&name, false).is_empty()
+    {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            ident.span(),
+            format!("macro invocation references parameter-assuming Kani helper `{name}`"),
         );
     }
 }
@@ -416,6 +438,17 @@ fn check_macro_call_cheat(
         }
         return;
     }
+    if joined == "not"
+        && super::shared::token_stream_has_ident_pub(args_stream, &["kani", "verus_keep_ghost"])
+    {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            span,
+            "proof-bypassing `not(kani)` or `not(verus_keep_ghost)` inside macro is forbidden",
+        );
+        return;
+    }
     if joined == "admit" || joined.ends_with("::admit") {
         emit_cheat(
             ctx.findings,
@@ -426,20 +459,7 @@ fn check_macro_call_cheat(
         return;
     }
     if joined == "assume" || joined.ends_with("::assume") {
-        if joined != "kani::assume" {
-            emit_cheat(
-                ctx.findings,
-                ctx.rel_file,
-                span,
-                format!("bare or non-Kani `{joined}(...)` inside macro is forbidden"),
-            );
-            return;
-        }
-        if let Some(reason) =
-            validate_kani_assume_tokens(args_stream, ctx.in_kani, ctx.scope, ctx.is_macro_def)
-        {
-            emit_cheat(ctx.findings, ctx.rel_file, span, reason);
-        }
+        check_macro_assume_call(ctx, joined, span, args_stream);
         return;
     }
     let last = joined.rsplit("::").next().unwrap_or(joined);
@@ -460,26 +480,32 @@ fn check_macro_call_cheat(
     }
 }
 
+fn check_macro_assume_call(
+    ctx: &mut MacroScanCtx<'_>,
+    joined: &str,
+    span: Span,
+    args_stream: &TokenStream,
+) {
+    if joined != "kani::assume" {
+        emit_cheat(
+            ctx.findings,
+            ctx.rel_file,
+            span,
+            format!("bare or non-Kani `{joined}(...)` inside macro is forbidden"),
+        );
+        return;
+    }
+    if let Some(reason) =
+        validate_kani_assume_tokens(args_stream, ctx.in_kani, ctx.scope, ctx.is_macro_def)
+    {
+        emit_cheat(ctx.findings, ctx.rel_file, span, reason);
+    }
+}
+
 fn preceded_by_dot(trees: &[TokenTree], pos: usize) -> bool {
     pos > 0
         && matches!(
             trees.get(pos.saturating_sub(1)),
             Some(TokenTree::Punct(punct)) if punct.as_char() == '.'
         )
-}
-
-fn is_forbidden_macro_cheat_token(name: &str) -> bool {
-    matches!(
-        name,
-        "admit"
-            | "assume"
-            | "external_body"
-            | "assume_specification"
-            | "axiom"
-            | "stub"
-            | "stub_verified"
-            | "unwind"
-            | "should_panic"
-            | "external"
-    )
 }

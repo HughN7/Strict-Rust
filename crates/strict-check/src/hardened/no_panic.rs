@@ -328,10 +328,7 @@ fn collect_member_non_test_src_files(member_dir: &Path) -> BTreeSet<PathBuf> {
     let walker = WalkDir::new(src_dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        })
+        .filter_entry(|entry| entry.file_name().to_string_lossy() != ".git")
         .flatten();
     for entry in walker {
         if !entry.file_type().is_symlink()

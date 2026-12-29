@@ -17,7 +17,20 @@ const BASE_ALLOWLIST: &[&str] = &[
 ];
 
 #[cfg(windows)]
-const WINDOWS_ALLOWLIST: &[&str] = &["SYSTEMROOT", "PATHEXT", "COMSPEC", "LIB", "LIBPATH", "INCLUDE"];
+const WINDOWS_ALLOWLIST: &[&str] = &[
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "PATHEXT",
+    "COMSPEC",
+    "LIB",
+    "LIBPATH",
+    "INCLUDE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+];
 
 const DANGEROUS_EXACT: &[&str] = &[
     "RUSTFLAGS",

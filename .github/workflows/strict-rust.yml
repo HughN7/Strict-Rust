@@ -24,7 +24,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy, rustfmt
@@ -54,24 +54,9 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --all-features --no-fail-fast
 
-      - name: Run fast/lock/hook/audit tests (Windows/macOS)
+      - name: Run harness and red-team tests (Windows/macOS)
         if: runner.os != 'Linux'
-        run: |
-          cargo test --lib
-          cargo test --test cli_skeleton
-          cargo test --test hooks_claude
-          cargo test --test redteam_m2
-          cargo test --test redteam_m3
-          cargo test --test audit_regressions
-          cargo test --test audit_round2_s1
-          cargo test --test audit_round2_b
-          cargo test --test audit_round2_c
-          cargo test --test audit_round3_c
-          cargo test --test audit_round2_s4
-          cargo test --test milestone_a_spec
-          cargo test --test milestone_b_hardened
-          cargo test --test milestone_c_critical
-          cargo test -p strict-hook-fuzz --test hook_fuzz
+        run: cargo test --lib --test cli_skeleton --test redteam_m2 --test redteam_m3 --test audit_regressions --test audit_round2_b --test audit_round2_c --test audit_round3_c --test audit_round2_s4 --test audit_lean_core --test audit_round4_lean --test fuzz_and_properties --test milestone_a_spec --test milestone_b_hardened --test milestone_c_critical --no-fail-fast
 
       - name: Check template workspace
         working-directory: template

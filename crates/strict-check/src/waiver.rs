@@ -10,17 +10,12 @@ pub(crate) struct ExpectContext<'a> {
     pub waivers: &'a [Waiver],
     pub today_ymd: &'a str,
     pub is_inner: bool,
+    pub is_external_mod: bool,
     pub findings: &'a mut Vec<Finding>,
 }
 
 pub(crate) fn check_expect_attr(ctx: &mut ExpectContext<'_>, span: Span, tokens: &TokenStream) {
-    if ctx.is_inner {
-        emit_expect_error(
-            ctx,
-            span,
-            "inner `#![expect(...)]` attribute is forbidden because it widens a single-file waiver to child modules",
-            "use an outer `#[expect(...)]` attribute on the specific item covered by the waiver",
-        );
+    if emit_disallowed_expect_scope(ctx, span) {
         return;
     }
     let parsed = syn::parse::Parser::parse2(
@@ -73,6 +68,28 @@ pub(crate) fn check_expect_attr(ctx: &mut ExpectContext<'_>, span: Span, tokens:
     for lint in lints {
         verify_expect_waiver(ctx, span, &waiver_id, &lint);
     }
+}
+
+fn emit_disallowed_expect_scope(ctx: &mut ExpectContext<'_>, span: Span) -> bool {
+    if ctx.is_inner {
+        emit_expect_error(
+            ctx,
+            span,
+            "inner `#![expect(...)]` attribute is forbidden because it widens a single-file waiver to child modules",
+            "use an outer `#[expect(...)]` attribute on the specific item covered by the waiver",
+        );
+        return true;
+    }
+    if ctx.is_external_mod {
+        emit_expect_error(
+            ctx,
+            span,
+            "outer `#[expect(...)]` on an out-of-line `mod` declaration is forbidden because it widens a single-file waiver to child module files",
+            "place `#[expect(...)]` on the specific item inside the waived file",
+        );
+        return true;
+    }
+    false
 }
 
 fn parse_expect_args(

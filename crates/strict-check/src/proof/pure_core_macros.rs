@@ -152,28 +152,32 @@ fn try_scan_macro_extern_crate(
     trees: &[TokenTree],
     pos: usize,
 ) -> Option<usize> {
-    let (
-        Some(TokenTree::Ident(ext_kw)),
-        Some(TokenTree::Ident(crate_kw)),
-        Some(TokenTree::Ident(crate_ident)),
-    ) = (
+    let (Some(TokenTree::Ident(ext_kw)), Some(TokenTree::Ident(crate_kw)), Some(third)) = (
         trees.get(pos),
         trees.get(pos.saturating_add(1)),
         trees.get(pos.saturating_add(2)),
-    )
-    else {
+    ) else {
         return None;
     };
     if ident_unraw(ext_kw) != "extern" || ident_unraw(crate_kw) != "crate" {
         return None;
     }
-    check_extern_crate_name(
-        ctx.rel_file,
-        &ident_unraw(crate_ident),
-        crate_ident.span(),
-        ctx.findings,
-    );
-    Some(pos.saturating_add(3))
+    match third {
+        TokenTree::Ident(crate_ident) => {
+            check_extern_crate_name(
+                ctx.rel_file,
+                &ident_unraw(crate_ident),
+                crate_ident.span(),
+                ctx.findings,
+            );
+            Some(pos.saturating_add(3))
+        }
+        TokenTree::Punct(dollar) if dollar.as_char() == '$' => {
+            emit_pure_core_alias_error(ctx.rel_file, dollar.span(), "$crate_var", ctx.findings);
+            Some(pos.saturating_add(3))
+        }
+        TokenTree::Group(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => None,
+    }
 }
 
 fn try_scan_macro_path(
@@ -182,6 +186,20 @@ fn try_scan_macro_path(
     pos: usize,
     prefix: &[String],
 ) -> Option<usize> {
+    if matches!(trees.get(pos), Some(TokenTree::Punct(dollar)) if dollar.as_char() == '$')
+        && let Some(TokenTree::Ident(var_ident)) = trees.get(pos.saturating_add(1))
+        && ident_unraw(var_ident) != "crate"
+        && matches!(trees.get(pos.saturating_add(2)), Some(TokenTree::Punct(p1)) if p1.as_char() == ':')
+        && matches!(trees.get(pos.saturating_add(3)), Some(TokenTree::Punct(p2)) if p2.as_char() == ':')
+    {
+        emit_pure_core_alias_error(
+            ctx.rel_file,
+            var_ident.span(),
+            &format!("${}::...", ident_unraw(var_ident)),
+            ctx.findings,
+        );
+        return Some(pos.saturating_add(4));
+    }
     if !matches!(trees.get(pos), Some(TokenTree::Ident(_))) {
         return None;
     }
@@ -325,9 +343,6 @@ pub(super) fn is_isolated_macro_arg(trees: &[TokenTree], start: usize, end: usiz
                 | "static"
                 | "type"
                 | "trait"
-                | "pub"
-                | "mut"
-                | "ref"
         ),
         Some(TokenTree::Group(_) | TokenTree::Literal(_)) => true,
     };

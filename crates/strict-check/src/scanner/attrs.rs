@@ -6,7 +6,8 @@ use syn::{Lit, Meta, Token};
 
 use crate::waiver::{ExpectContext, check_expect_attr};
 
-use super::{FileScanner, IncludedRef, last_segment_name, path_to_string};
+use super::tests_guard::{check_cfg_attr_not_test_any_empty, check_cfg_meta_in_src, is_protected_test_file};
+use super::{FileScanner, IncludedRef, ident_name, last_segment_name, path_to_string};
 
 pub(super) fn check_meta_tree(scanner: &mut FileScanner<'_>, initial: Meta, is_inner: bool) {
     let mut pending = vec![initial];
@@ -39,7 +40,19 @@ fn check_path_meta(scanner: &mut FileScanner<'_>, path: &syn::Path) {
             "SR-S-MUTANTS-SKIP",
             span,
             "#[mutants::skip] is forbidden in src/",
-            "remove #[mutants::skip]; record reviewer-approved equivalents in .cargo/mutants.toml",
+            "remove #[mutants::skip]; record approved equivalents in .cargo/mutants.toml",
+        );
+        return;
+    }
+    if scanner.is_in_src
+        && !is_protected_test_file(&scanner.member_rel_path)
+        && last_segment_name(path).as_deref() == Some("test")
+    {
+        scanner.emit(
+            "SR-T-NAMES",
+            span,
+            "inline `#[test]` in unprotected source file is forbidden",
+            "move tests into external `src/**/tests.rs` or `tests/`",
         );
     }
 }
@@ -106,14 +119,17 @@ fn check_doc_expr(scanner: &mut FileScanner<'_>, expr: &syn::Expr, span: Span) {
         return;
     };
 
-    if doc_text.lines().any(|line| {
+    if doc_text.split(['\n', '\r']).any(|line| {
         let stripped = strip_doc_containers(line).trim_start();
         stripped.starts_with("```") || stripped.starts_with("~~~")
     }) {
         scanner.emit("SR-S-DOCTEST", doc_span, "fenced code block found in doc comment (doctests escape Clippy and unsafe checks)", "remove fenced code blocks from /// and //! comments and put examples in tests/");
         return;
     }
-    if doc_text.lines().any(|line| line_has_indented_code(strip_doc_containers(line))) {
+    if doc_text
+        .split(['\n', '\r'])
+        .any(|line| line_has_indented_code(strip_doc_containers(line)))
+    {
         scanner.emit("SR-S-DOCTEST", doc_span, "indented code block found in doc comment (doctests escape Clippy and unsafe checks)", "remove 4-space or tab-indented code blocks from /// and //! comments and put examples in tests/");
     }
 }
@@ -145,9 +161,13 @@ fn check_list_meta(
                 waivers: scanner.waivers,
                 today_ymd: scanner.today_ymd,
                 is_inner,
+                is_external_mod: scanner.in_external_mod_attr,
                 findings: scanner.findings,
             };
             check_expect_attr(&mut expect_ctx, span, &list.tokens);
+        }
+        Some("cfg") => {
+            check_cfg_meta_in_src(scanner, list);
         }
         Some(_) | None if full == "unsafe" => {
             scanner.emit("SR-S-UNSAFE", span, "#[unsafe(...)] attribute is forbidden", "remove the #[unsafe(...)] attribute; safe Rust only");
@@ -156,10 +176,18 @@ fn check_list_meta(
             }
         }
         Some(_) | None if full == "cfg_attr" => {
+            check_cfg_attr_not_test_any_empty(scanner, span, &list.tokens);
             queue_or_scan_cfg_attr(scanner, span, &list.tokens, pending);
         }
         Some(_) | None if scanner.is_in_src && is_mutants_skip_path(&full) => {
-            scanner.emit("SR-S-MUTANTS-SKIP", span, "#[mutants::skip] is forbidden in src/", "remove #[mutants::skip]; record reviewer-approved equivalents in .cargo/mutants.toml");
+            scanner.emit("SR-S-MUTANTS-SKIP", span, "#[mutants::skip] is forbidden in src/", "remove #[mutants::skip]; record approved equivalents in .cargo/mutants.toml");
+        }
+        Some(_) | None
+            if scanner.is_in_src
+                && !is_protected_test_file(&scanner.member_rel_path)
+                && last.as_deref() == Some("test") =>
+        {
+            scanner.emit("SR-T-NAMES", span, "inline `#[test]` attribute in unprotected source file is forbidden", "move tests into external `src/**/tests.rs` or `tests/`");
         }
         Some(_) | None => {}
     }
@@ -299,23 +327,40 @@ pub(super) fn check_non_src_include(
                 "source file includes or #[path]-loads non-src file `{target_rel}` excluded from mutation testing"
             ),
         );
+    } else if canon.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+        let target_rel = super::display_rel_path(ctx.root, &ctx.canonical_root, canon);
+        super::emit_parse_span(
+            &mut ctx.findings,
+            source_rel,
+            span,
+            &format!(
+                "source file includes non-`.rs` file `{target_rel}` excluded from diff-scoped mutation testing"
+            ),
+        );
     }
 }
 
 pub(super) fn is_non_src_member_path(member_rel: &str) -> bool {
-    member_rel == "build.rs"
-        || member_rel.starts_with("examples/")
-        || member_rel.starts_with("benches/")
-        || member_rel.starts_with("tests/")
-        || member_rel == "tests.rs"
-        || member_rel.ends_with("/tests.rs")
-        || member_rel.contains("/tests/")
+    let cmp = if cfg!(any(windows, target_os = "macos")) {
+        member_rel.to_ascii_lowercase()
+    } else {
+        member_rel.to_owned()
+    };
+    cmp == "build.rs"
+        || cmp == "target"
+        || cmp.starts_with("target/")
+        || cmp.starts_with("examples/")
+        || cmp.starts_with("benches/")
+        || cmp.starts_with("tests/")
+        || cmp == "tests.rs"
+        || cmp.ends_with("/tests.rs")
+        || cmp.contains("/tests/")
 }
 
 pub(super) fn resolve_inline_mod_dir(scanner: &mut FileScanner<'_>, node: &syn::ItemMod) -> String {
-    let mut pushed_dir = node.ident.to_string();
+    let mut pushed_dir = ident_name(&node.ident);
     for attr in &node.attrs {
-        let is_cfg_path = matches!(&attr.meta, Meta::List(list) if list.path.is_ident("cfg_attr") && super::macros::cfg_attr_has_path_meta(&list.tokens));
+        let is_cfg_path = matches!(&attr.meta, Meta::List(list) if path_to_string(&list.path) == "cfg_attr" && super::macros::cfg_attr_has_path_meta(&list.tokens));
         if is_cfg_path {
             scanner.emit(
                 "SR-S-PARSE",
@@ -325,7 +370,7 @@ pub(super) fn resolve_inline_mod_dir(scanner: &mut FileScanner<'_>, node: &syn::
             );
         }
         if let Meta::NameValue(nv) = &attr.meta
-            && nv.path.is_ident("path")
+            && path_to_string(&nv.path) == "path"
             && let syn::Expr::Lit(expr_lit) = &nv.value
             && let Lit::Str(lit_str) = &expr_lit.lit
         {
@@ -433,7 +478,7 @@ fn token_stream_contains_ident(tokens: &TokenStream, needle: &str) -> bool {
     let mut stack: Vec<TokenTree> = tokens.clone().into_iter().collect();
     while let Some(tree) = stack.pop() {
         match tree {
-            TokenTree::Ident(ident) if ident == needle => return true,
+            TokenTree::Ident(ident) if ident_name(&ident) == needle => return true,
             TokenTree::Group(group) => stack.extend(group.stream()),
             TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }

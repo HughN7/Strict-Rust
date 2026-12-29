@@ -103,16 +103,6 @@ pub struct Report {
 
 impl Report {
     #[must_use]
-    pub fn not_implemented(command: &str, duration_ms: u64) -> Self {
-        let finding = Finding::error(
-            "SR-NOT-IMPLEMENTED",
-            format!("command `{command}` is not implemented yet"),
-            "this subcommand will be implemented in a later milestone",
-        );
-        Self::from_findings(command, vec![finding], duration_ms)
-    }
-
-    #[must_use]
     pub fn from_findings(command: &str, mut findings: Vec<Finding>, duration_ms: u64) -> Self {
         findings.sort_by(|left, right| {
             (&left.file, left.line, left.col, &left.rule, &left.message).cmp(&(

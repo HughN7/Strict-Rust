@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 
 use proc_macro2::{Span, TokenStream};
 use syn::visit::{self, Visit};
-use syn::{Expr, Pat, UseTree};
+use syn::{Expr, Pat};
 
 use crate::output::Finding;
 
+use super::anti_cheat_contradict::AssumeConstraintState;
 use super::anti_cheat_eval::{
     collect_expr_field_chain, collect_expr_idents, expr_contains_call, expr_has_non_kani_call,
     has_trivial_self_comparison, is_constant_or_vacuous, is_kani_any_expr, member_to_string,
@@ -18,6 +19,7 @@ pub(super) struct ScopeState {
     pub symbolic_vars: BTreeSet<String>,
     pub call_bound_vars: BTreeSet<String>,
     pub local_declared: BTreeSet<String>,
+    pub constraints: AssumeConstraintState,
 }
 
 impl ScopeState {
@@ -26,6 +28,7 @@ impl ScopeState {
             symbolic_vars: self.symbolic_vars.clone(),
             call_bound_vars: self.call_bound_vars.clone(),
             local_declared: BTreeSet::new(),
+            constraints: self.constraints.clone(),
         }
     }
 
@@ -40,6 +43,7 @@ impl ScopeState {
         }
         for name in to_remove {
             self.symbolic_vars.remove(&name);
+            self.constraints.clear_var(&name);
         }
         for name in &child.call_bound_vars {
             if !is_declared_in_scope(name, &child.local_declared) {
@@ -64,11 +68,11 @@ pub(super) fn check_standalone_call_cheat(
     call: &syn::ExprCall,
     findings: &mut Vec<Finding>,
 ) {
-    let empty_scope = ScopeState::default();
+    let mut empty_scope = ScopeState::default();
     let mut call_ctx = CallCheckCtx {
         rel_file,
         in_kani,
-        scope: &empty_scope,
+        scope: &mut empty_scope,
         findings,
     };
     check_call_cheat(&mut call_ctx, call);
@@ -93,72 +97,14 @@ pub(super) fn seed_fn_scope(
     scope
 }
 
-pub(super) fn remove_shadowed_use_names(root_tree: &UseTree, aliases: &mut BTreeSet<String>) {
-    let mut stack = vec![root_tree];
-    while let Some(tree) = stack.pop() {
-        match tree {
-            UseTree::Path(path_node) => stack.push(&path_node.tree),
-            UseTree::Group(group) => stack.extend(group.items.iter()),
-            UseTree::Name(name_node) => {
-                aliases.remove(&ident_unraw(&name_node.ident));
-            }
-            UseTree::Rename(rename_node) if ident_unraw(&rename_node.rename) != "_" => {
-                aliases.remove(&ident_unraw(&rename_node.rename));
-            }
-            UseTree::Rename(_) | UseTree::Glob(_) => {}
-        }
-    }
-}
-
-pub(super) fn collect_kani_any_aliases_from_use(
-    root_tree: &UseTree,
-    aliases: &mut BTreeSet<String>,
-) {
-    let mut stack: Vec<(&UseTree, Vec<String>)> = vec![(root_tree, Vec::new())];
-    while let Some((tree, prefix)) = stack.pop() {
-        step_kani_any_use_tree(tree, prefix, &mut stack, aliases);
-    }
-}
-
-fn step_kani_any_use_tree<'a>(
-    tree: &'a UseTree,
-    mut prefix: Vec<String>,
-    stack: &mut Vec<(&'a UseTree, Vec<String>)>,
-    aliases: &mut BTreeSet<String>,
-) {
-    match tree {
-        UseTree::Path(path_node) => {
-            prefix.push(ident_unraw(&path_node.ident));
-            stack.push((&path_node.tree, prefix));
-        }
-        UseTree::Group(group) => {
-            for item in &group.items {
-                stack.push((item, prefix.clone()));
-            }
-        }
-        UseTree::Name(name_node) => {
-            if is_kani_any_use_leaf(&prefix, &ident_unraw(&name_node.ident)) {
-                aliases.insert(String::from("any"));
-            }
-        }
-        UseTree::Rename(rename_node) => {
-            let alias = ident_unraw(&rename_node.rename);
-            if is_kani_any_use_leaf(&prefix, &ident_unraw(&rename_node.ident)) && alias != "_" {
-                aliases.insert(alias);
-            }
-        }
-        UseTree::Glob(_) => {}
-    }
-}
-
-fn is_kani_any_use_leaf(prefix: &[String], ident: &str) -> bool {
-    (prefix == ["kani"] && ident == "any") || (prefix == ["kani", "any"] && ident == "self")
-}
+pub(super) use super::anti_cheat_collect::{
+    collect_kani_any_aliases_from_use, remove_shadowed_use_names,
+};
 
 pub(super) struct CallCheckCtx<'a> {
     pub rel_file: &'a str,
     pub in_kani: bool,
-    pub scope: &'a ScopeState,
+    pub scope: &'a mut ScopeState,
     pub findings: &'a mut Vec<Finding>,
 }
 
@@ -204,7 +150,8 @@ pub(super) fn validate_kani_assume_tokens(
         return Some("`kani::assume(...)` called outside `#[kani::proof]` or `#[cfg(kani)]` context");
     }
     if let Ok(expr) = syn::parse2::<Expr>(tokens.clone()) {
-        return validate_kani_assume_expr(&expr, in_kani_context, scope);
+        let mut local_scope = scope.clone();
+        return validate_kani_assume_expr(&expr, in_kani_context, &mut local_scope);
     }
     Some("`kani::assume(...)` inside macro does not constrain a valid symbolic expression")
 }
@@ -341,7 +288,7 @@ fn check_assume_call(
 fn validate_kani_assume_expr(
     expr: &Expr,
     in_kani_context: bool,
-    scope: &ScopeState,
+    scope: &mut ScopeState,
 ) -> Option<&'static str> {
     if !in_kani_context {
         return Some("`kani::assume(...)` called outside `#[kani::proof]` or `#[cfg(kani)]` context");
@@ -370,6 +317,22 @@ fn validate_kani_assume_expr(
         return Some(
             "`kani::assume(...)` references an unconstrained or non-symbolic variable",
         );
+    }
+    let mut conjuncts = Vec::new();
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        let inner = unwrap_expr_wrappers(cur);
+        if let Expr::Binary(bin) = inner
+            && matches!(bin.op, syn::BinOp::And(_))
+        {
+            stack.push(&bin.right);
+            stack.push(&bin.left);
+        } else {
+            conjuncts.push(inner);
+        }
+    }
+    if scope.constraints.apply_and_check(&conjuncts) {
+        return Some("cumulative `kani::assume(...)` constraints are contradictory (vacuous proof)");
     }
     None
 }
@@ -529,6 +492,7 @@ pub(super) fn clear_var_and_fields(prefix: &str, scope: &mut ScopeState) {
     scope
         .call_bound_vars
         .retain(|key| key != prefix && !key.starts_with(&dot_prefix));
+    scope.constraints.clear_var(prefix);
 }
 
 fn is_alias_of_call_bound(expr: &Expr, call_bound_vars: &BTreeSet<String>) -> bool {

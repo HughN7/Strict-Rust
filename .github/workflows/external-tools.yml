@@ -13,54 +13,12 @@ env:
   GIT_COMMITTER_EMAIL: ci@strict-rust.local
 
 jobs:
-  real-container-r19:
-    name: real-container-r19
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
-          components: clippy
-      - name: Build strict-check
-        run: cargo build --release --bin strict-check
-      - name: Prepare Linux container image tagged rust:1.99.1
-        run: |
-          docker pull rust:1.99.1 || (docker pull debian:bookworm-slim && docker tag debian:bookworm-slim rust:1.99.1)
-      - name: Run live R19 container mount and review isolation checks
-        run: |
-          set -euo pipefail
-          SC="$PWD/target/release/strict-check"
-          TMP="$(mktemp -d)"
-          trap 'rm -rf "$TMP"' EXIT
-          cd "$TMP"
-          git init -b main
-          "$SC" init --agents claude
-          mkdir -p review
-          touch review/2026-12-28-001.json review/spec-2026-12-28-001.json
-          "$SC" run --role builder --engine docker -- sh -eu -c '
-            echo "// ok" >> /workspace/crates/app-core/src/lib.rs
-            ! (echo "# bad" >> /workspace/Cargo.toml) 2>/dev/null
-            ! (echo "# bad" >> /workspace/strict-rust.toml) 2>/dev/null
-            ! (echo "// bad" >> /workspace/crates/app-core/tests/behaviour.rs) 2>/dev/null
-            ! (echo "// bad" >> /workspace/crates/app-core/src/tests.rs) 2>/dev/null
-            ! (mkdir /workspace/crates/evil) 2>/dev/null
-            echo "builder mount isolation ok"
-          '
-          set +e
-          "$SC" run --role reviewer --engine docker -- sh -eu -c 'touch /workspace/review/spec-bad.json'
-          rc=$?
-          set -e
-          test "$rc" -eq 1
-          test ! -e review/spec-bad.json
-          echo "reviewer sibling isolation ok"
-
   real-no-panic:
     name: real-no-panic
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy
@@ -76,7 +34,7 @@ jobs:
           TMP="$(mktemp -d)"
           trap 'rm -rf "$TMP"' EXIT
           python3 - "$TMP" "$SC" <<'PY'
-          import hashlib, json, pathlib, subprocess, sys, textwrap
+          import json, pathlib, subprocess, sys, textwrap
           root = pathlib.Path(sys.argv[1])
           sc = sys.argv[2]
           def write(rel, content):
@@ -86,9 +44,6 @@ jobs:
               p = root / rel
               p.parent.mkdir(parents=True, exist_ok=True)
               p.write_text(content, encoding="utf-8")
-          def sha(rel):
-              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
-              return "sha256:" + hashlib.sha256(data).hexdigest()
           def run(cmd, check=True):
               print(">", " ".join(cmd), flush=True)
               r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
@@ -219,22 +174,16 @@ jobs:
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
-          [spec]
-          require_review = true
           [hardened]
           no_panic_crates = ["app-core"]
           require_no_panic = true
           require_bolero = false
           [paths]
-          builder_writable = ["crates/*/src/**"]
-          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
-          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**"]
           [catalog]
           runtime = ["no-panic"]
           dev = []
           proc_macro = ["proc-macro2", "quote", "syn", "unicode-ident"]
-          [agents]
-          enabled = ["claude"]
           ''')
           write("deny.toml", '''[graph]
           all-features = true
@@ -251,22 +200,6 @@ jobs:
           [licenses]
           allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0"]
           ''')
-          write("review/spec-2026-12-28-001.json", json.dumps({
-              "schema": 1, "kind": "spec", "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
-              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
-          }, indent=2))
-          write("review/2026-12-28-001.json", json.dumps({
-              "schema": 1, "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "files": {
-                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
-                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
-              },
-              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_add"], "ok": True}],
-              "problems": [], "equivalent_mutants": []
-          }, indent=2))
           write("strict-rust.waivers.toml", '''[[waiver]]
           id = "SR-W-0001"
           file = "crates/app-core/src/lib.rs"
@@ -276,7 +209,6 @@ jobs:
           ''')
           run(["cargo", "generate-lockfile"])
           run(["cargo", "deny", "fetch", "db"])
-          run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline hardened no-panic"])
           r_pass = run([sc, "verify", "--base", "HEAD", "--format", "json"])
@@ -307,7 +239,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy
@@ -325,7 +257,7 @@ jobs:
           TMP="$(mktemp -d)"
           trap 'rm -rf "$TMP"' EXIT
           python3 - "$TMP" "$SC" <<'PY'
-          import hashlib, json, pathlib, subprocess, sys, textwrap
+          import json, pathlib, subprocess, sys, textwrap
           root = pathlib.Path(sys.argv[1])
           sc = sys.argv[2]
           def write(rel, content):
@@ -335,9 +267,6 @@ jobs:
               p = root / rel
               p.parent.mkdir(parents=True, exist_ok=True)
               p.write_text(content, encoding="utf-8")
-          def sha(rel):
-              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
-              return "sha256:" + hashlib.sha256(data).hexdigest()
           def run(cmd, check=True):
               print(">", " ".join(cmd), flush=True)
               r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
@@ -449,23 +378,17 @@ jobs:
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
-          [spec]
-          require_review = true
           [hardened]
           no_panic_crates = ["app-core"]
           bolero_harnesses = ["tests::sr_001_bolero_commutative"]
           require_bolero = true
           require_no_panic = true
           [paths]
-          builder_writable = ["crates/*/src/**"]
-          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
-          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**"]
           [catalog]
           runtime = ["no-panic"]
           dev = ["bolero"]
           proc_macro = ["proc-macro2", "quote", "syn", "unicode-ident", "bolero-generator-derive"]
-          [agents]
-          enabled = ["claude"]
           ''')
           write("deny.toml", '''[graph]
           all-features = true
@@ -485,21 +408,6 @@ jobs:
           [licenses]
           allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0", "ISC", "Zlib", "MIT-0", "Unlicense", "CC0-1.0"]
           ''')
-          write("review/spec-2026-12-28-001.json", json.dumps({
-              "schema": 1, "kind": "spec", "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
-              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
-          }, indent=2))
-          write("review/2026-12-28-001.json", json.dumps({
-              "schema": 1, "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "files": {
-                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
-              },
-              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "app_core::tests::sr_001_bolero_commutative"], "ok": True}],
-              "problems": [], "equivalent_mutants": []
-          }, indent=2))
           write("strict-rust.waivers.toml", '''[[waiver]]
           id = "SR-W-0001"
           file = "crates/app-core/src/lib.rs"
@@ -510,7 +418,6 @@ jobs:
           run(["cargo", "generate-lockfile"])
           run(["cargo", "deny", "fetch", "db"])
           run(["cargo", "deny", "check", "--hide-inclusion-graph"], check=False)
-          run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline hardened bolero"])
           r_ver = run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"], check=False)
@@ -528,7 +435,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy
@@ -549,7 +456,7 @@ jobs:
           TMP="$(mktemp -d)"
           trap 'rm -rf "$TMP"' EXIT
           python3 - "$TMP" "$SC" <<'PY'
-          import hashlib, json, pathlib, subprocess, sys, textwrap
+          import json, pathlib, subprocess, sys, textwrap
           root = pathlib.Path(sys.argv[1])
           sc = sys.argv[2]
           def write(rel, content):
@@ -559,9 +466,6 @@ jobs:
               p = root / rel
               p.parent.mkdir(parents=True, exist_ok=True)
               p.write_text(content, encoding="utf-8")
-          def sha(rel):
-              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
-              return "sha256:" + hashlib.sha256(data).hexdigest()
           def run(cmd, check=True):
               print(">", " ".join(cmd), flush=True)
               r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
@@ -697,8 +601,6 @@ jobs:
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
-          [spec]
-          require_review = true
           [hardened]
           require_bolero = false
           require_no_panic = false
@@ -707,15 +609,11 @@ jobs:
           core_crates = ["app-core"]
           allow_missing_tool = false
           [paths]
-          builder_writable = ["crates/*/src/**"]
-          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
-          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**"]
           [catalog]
           runtime = []
           dev = []
           proc_macro = []
-          [agents]
-          enabled = ["claude"]
           ''')
           write("deny.toml", '''[graph]
           all-features = true
@@ -732,25 +630,8 @@ jobs:
           [licenses]
           allow = ["MIT", "Apache-2.0"]
           ''')
-          write("review/spec-2026-12-28-001.json", json.dumps({
-              "schema": 1, "kind": "spec", "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
-              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
-          }, indent=2))
-          write("review/2026-12-28-001.json", json.dumps({
-              "schema": 1, "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "files": {
-                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
-                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
-              },
-              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_add"], "ok": True}],
-              "problems": [], "equivalent_mutants": []
-          }, indent=2))
           run(["cargo", "generate-lockfile"])
           run(["cargo", "deny", "fetch", "db"])
-          run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline critical kani"])
           run([sc, "verify", "--base", "HEAD", "--format", "json"])
@@ -761,13 +642,15 @@ jobs:
           assert receipt.get("proof_cheats_found") == 0, receipt
           print("kani PASS verified:", receipt["proof_status"], receipt["proofs_checked"])
           PY
+      - name: Verify strict-check own Kani proofs
+        run: cargo kani --lib -p strict-check
 
   real-verus:
     name: real-verus
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy
@@ -808,7 +691,7 @@ jobs:
           TMP="$(mktemp -d)"
           trap 'rm -rf "$TMP"' EXIT
           python3 - "$TMP" "$SC" <<'PY'
-          import hashlib, json, pathlib, subprocess, sys, textwrap
+          import json, pathlib, subprocess, sys, textwrap
           root = pathlib.Path(sys.argv[1])
           sc = sys.argv[2]
           def write(rel, content):
@@ -818,9 +701,6 @@ jobs:
               p = root / rel
               p.parent.mkdir(parents=True, exist_ok=True)
               p.write_text(content, encoding="utf-8")
-          def sha(rel):
-              data = (root / rel).read_bytes().replace(b"\r\n", b"\n")
-              return "sha256:" + hashlib.sha256(data).hexdigest()
           def run(cmd, check=True):
               print(">", " ".join(cmd), flush=True)
               r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
@@ -954,8 +834,6 @@ jobs:
           [mutation]
           unresolved_survivors_max = 0
           score_soft_floor = 0.80
-          [spec]
-          require_review = true
           [hardened]
           require_bolero = false
           require_no_panic = false
@@ -964,15 +842,11 @@ jobs:
           core_crates = ["app-core"]
           allow_missing_tool = false
           [paths]
-          builder_writable = ["crates/*/src/**"]
-          builder_never = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**"]
-          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**", "review/**"]
+          protected = ["crates/*/tests/**", "crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml", "rust-toolchain.toml", "strict-rust.*", "spec/**"]
           [catalog]
           runtime = []
           dev = []
           proc_macro = []
-          [agents]
-          enabled = ["claude"]
           ''')
           write("deny.toml", '''[graph]
           all-features = true
@@ -989,25 +863,8 @@ jobs:
           [licenses]
           allow = ["MIT", "Apache-2.0"]
           ''')
-          write("review/spec-2026-12-28-001.json", json.dumps({
-              "schema": 1, "kind": "spec", "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "spec_file": "spec/behaviour.md", "spec_hash": sha("spec/behaviour.md"),
-              "scenarios": [{"id": "SR-001", "ok": True}], "problems": []
-          }, indent=2))
-          write("review/2026-12-28-001.json", json.dumps({
-              "schema": 1, "verdict": "pass",
-              "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
-              "files": {
-                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
-                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
-              },
-              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "bolero_add::sr_001_bolero_add"], "ok": True}],
-              "problems": [], "equivalent_mutants": []
-          }, indent=2))
           run(["cargo", "generate-lockfile"])
           run(["cargo", "deny", "fetch", "db"])
-          run([sc, "lock"])
           run(["git", "add", "-A"])
           run(["git", "commit", "-m", "baseline critical verus"])
           run([sc, "verify", "--base", "HEAD", "--format", "json"])

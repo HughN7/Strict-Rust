@@ -5,9 +5,9 @@ use std::path::Path;
 use globset::GlobSet;
 use walkdir::WalkDir;
 
-use crate::config::{discover_workspace_members, normalize_line_endings, normalize_rel_path};
+use crate::config::{discover_workspace_members, normalize_rel_path};
 use crate::env_scrub::ScrubbedEnv;
-use crate::lock;
+use crate::verify_diff::build_protected_globset;
 use crate::verify_git::{resolve_merge_base, run_git_stdout_result};
 
 struct UntrackedScanCtx<'a> {
@@ -44,7 +44,15 @@ pub(crate) fn diff_has_code_lines(diff: &str) -> bool {
             return false;
         };
         let trimmed = content.trim();
-        !trimmed.is_empty() && !trimmed.starts_with("//")
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed == "*" || trimmed.starts_with("* ") {
+            return false;
+        }
+        if trimmed.starts_with("/*") {
+            return trimmed
+                .split_once("*/")
+                .is_some_and(|(_, rest)| !rest.trim().is_empty());
+        }
+        true
     })
 }
 
@@ -52,6 +60,7 @@ fn run_git_src_diff(root: &Path, env: &ScrubbedEnv, rev: &str) -> Result<String,
     let pathspecs = build_member_src_pathspecs(root);
     let mut args = vec![
         String::from("diff"),
+        String::from("--relative"),
         String::from("--no-ext-diff"),
         String::from("--no-color"),
         rev.to_owned(),
@@ -76,6 +85,7 @@ fn build_member_src_pathspecs(root: &Path) -> Vec<String> {
         if rel.is_empty() {
             specs.push(String::from("*.rs"));
             specs.push(String::from("**/*.rs"));
+            specs.push(String::from(":!tests.rs"));
             specs.push(String::from(":!tests/**"));
             specs.push(String::from(":!**/tests.rs"));
             specs.push(String::from(":!**/tests/**"));
@@ -83,7 +93,9 @@ fn build_member_src_pathspecs(root: &Path) -> Vec<String> {
             specs.push(String::from(":!examples/**"));
             specs.push(String::from(":!build.rs"));
         } else {
+            specs.push(format!("{rel}/*.rs"));
             specs.push(format!("{rel}/**/*.rs"));
+            specs.push(format!(":!{rel}/tests.rs"));
             specs.push(format!(":!{rel}/tests/**"));
             specs.push(format!(":!{rel}/**/tests.rs"));
             specs.push(format!(":!{rel}/**/tests/**"));
@@ -107,7 +119,7 @@ fn collect_untracked_src_diffs(root: &Path, env: &ScrubbedEnv) -> Result<String,
         .filter(|entry| !entry.is_empty())
         .map(|entry| entry.replace('\\', "/"))
         .collect();
-    let test_excludes = lock::build_globset(&[
+    let test_excludes = build_protected_globset(&[
         String::from("**/tests.rs"),
         String::from("**/tests/**"),
         String::from("tests.rs"),
@@ -146,10 +158,7 @@ fn collect_untracked_rs_in_dir(member_dir: &Path, src_dir: &Path, ctx: &mut Untr
     let walker = WalkDir::new(src_dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git" && name != "target"
-        });
+        .filter_entry(|entry| !crate::config::is_pruned_build_dir(ctx.root, entry.path()));
     for entry in walker.filter_map(Result::ok) {
         if !entry.file_type().is_file() {
             continue;
@@ -190,6 +199,18 @@ fn synthesize_new_file_diff(root: &Path, rel_path: &str) -> Result<Option<String
         patch.push('\n');
     }
     Ok(Some(patch))
+}
+
+fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut iter = bytes.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        if byte == b'\r' && iter.peek() == Some(&b'\n') {
+            continue;
+        }
+        out.push(byte);
+    }
+    out
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "forbid"
 static_mut_refs = "forbid"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

@@ -333,7 +333,7 @@ fn run_cargo_deny(root: &Path, env: &ScrubbedEnv, ci: bool, findings: &mut Vec<F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentsConfig, CatalogConfig, MutationConfig, PathsConfig};
+    use crate::config::{CatalogConfig, MutationConfig, PathsConfig};
     use crate::env_scrub::scrub_env_pairs;
 
     fn test_config() -> StrictRustConfig {
@@ -346,8 +346,6 @@ mod tests {
                 score_soft_floor: 0.8,
             },
             paths: PathsConfig {
-                builder_writable: Vec::new(),
-                builder_never: Vec::new(),
                 protected: Vec::new(),
             },
             catalog: CatalogConfig {
@@ -355,10 +353,6 @@ mod tests {
                 dev: vec![String::from("proptest")],
                 proc_macro: Vec::new(),
             },
-            agents: AgentsConfig {
-                enabled: vec![String::from("claude")],
-            },
-            spec: crate::config::SpecConfig::default(),
             hardened: crate::config::HardenedConfig::default(),
             proof: crate::config::ProofConfig::default(),
         }
