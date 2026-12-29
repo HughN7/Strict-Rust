@@ -405,8 +405,6 @@ jobs:
           version = "0.1.0"
           edition = "2024"
           license = "MIT OR Apache-2.0"
-          [lib]
-          test = false
           [lints]
           workspace = true
           [dependencies]
@@ -420,18 +418,21 @@ jobs:
           pub fn add_checked(a: u32, b: u32) -> Option<u32> {
               a.checked_add(b)
           }
+          #[cfg(test)]
+          mod tests;
           ''')
-          write("crates/app-core/tests/bolero_add.rs", '''#[test]
+          write("crates/app-core/src/tests.rs", '''use super::add_checked;
+          #[test]
           fn sr_001_adds_numbers() {
-              assert_eq!(app_core::add_checked(1, 2), Some(3));
-              assert_eq!(app_core::add_checked(u32::MAX, 1), None);
+              assert_eq!(add_checked(1, 2), Some(3));
+              assert_eq!(add_checked(u32::MAX, 1), None);
           }
           #[test]
           fn sr_001_bolero_commutative() {
               bolero::check!()
                   .with_type::<(u32, u32)>()
                   .for_each(|(a, b)| {
-                      assert_eq!(app_core::add_checked(*a, *b), app_core::add_checked(*b, *a));
+                      assert_eq!(add_checked(*a, *b), add_checked(*b, *a));
                   });
           }
           ''')
@@ -452,6 +453,7 @@ jobs:
           require_review = true
           [hardened]
           no_panic_crates = ["app-core"]
+          bolero_harnesses = ["tests::sr_001_bolero_commutative"]
           require_bolero = true
           require_no_panic = true
           [paths]
@@ -493,9 +495,9 @@ jobs:
               "schema": 1, "verdict": "pass",
               "reviewer": {"tool": "ci", "model": "ci", "fresh_session": True},
               "files": {
-                  "crates/app-core/tests/bolero_add.rs": sha("crates/app-core/tests/bolero_add.rs"),
+                  "crates/app-core/src/tests.rs": sha("crates/app-core/src/tests.rs"),
               },
-              "scenarios": [{"id": "SR-001", "tests": ["bolero_add::sr_001_adds_numbers", "bolero_add::sr_001_bolero_commutative"], "ok": True}],
+              "scenarios": [{"id": "SR-001", "tests": ["app_core::tests::sr_001_adds_numbers", "app_core::tests::sr_001_bolero_commutative"], "ok": True}],
               "problems": [], "equivalent_mutants": []
           }, indent=2))
           write("strict-rust.waivers.toml", '''[[waiver]]
@@ -513,7 +515,7 @@ jobs:
           run(["git", "commit", "-m", "baseline hardened bolero"])
           r_ver = run([sc, "verify", "--ci", "--base", "HEAD", "--format", "json"], check=False)
           if r_ver.returncode != 0:
-              run(["cargo", "bolero", "test", "--sanitizer", "NONE", "--runs", "1000", "-p", "app-core", "sr_001_bolero_commutative"], check=False)
+              run(["cargo", "bolero", "test", "--sanitizer", "NONE", "--runs", "1000", "-p", "app-core", "tests::sr_001_bolero_commutative"], check=False)
               raise SystemExit(r_ver.returncode)
           receipt = json.loads((root / "target/strict-rust/receipt.json").read_text())
           assert receipt.get("bolero_status") == "pass", receipt
